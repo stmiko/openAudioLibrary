@@ -1,0 +1,29 @@
+# Versioniert werden nur die App unter app/ und die Projektdateien im
+# Stamm. Alles andere im Arbeitsordner (Analysen, Aufnahmen, Bilder,
+# Notizen) bleibt lokal.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/LICENSE-MIT
+!/LICENSE-APACHE
+!/app/
+
+# Build-Ausgaben und lokale Ablagen
+/app/target/
+/app/builds/
+/app/shots/
+/app/app/
+
+# Aufnahmen, Protokolle, Debugsymbole, Zugangsdaten
+*.wav
+*.flac
+*.part
+*.log
+*.pdb
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
