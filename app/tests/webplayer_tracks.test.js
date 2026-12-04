@@ -54,7 +54,7 @@ function setup(hostname = "music.amazon.de", isTop = true, reducedMotion = false
     matchMedia: query => ({ matches: reducedMotion && query === "(prefers-reduced-motion: reduce)" })
   };
   vm.runInNewContext(script, context);
-  return { elements, messages, window, media, intervals, anchors, currentTracks, documentEvents, HTMLAnchorElement,
+  return { elements, messages, window, media, intervals, anchors, currentTracks, documentEvents, Element, HTMLAnchorElement,
     advance: milliseconds => { now += milliseconds; } };
 }
 
@@ -451,6 +451,36 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   addButton.events.click({ preventDefault() {}, stopPropagation() {} });
   assert.deepEqual(messages, []);
   documentEvents.pointerover({ composedPath: () => [anchors[3]] });
+  assert.equal(addButton.style.display, "none");
+}
+
+{
+  const { elements, messages, window, anchors, documentEvents, Element, HTMLAnchorElement } = setup();
+  const link = (id, title) => Object.assign(new HTMLAnchorElement(), {
+    href: `https://music.amazon.de/tracks/${id}`, innerText: title, textContent: title,
+    getAttribute: () => null, getClientRects: () => [1],
+    getBoundingClientRect: () => ({ left: 20, top: 220, width: 120, height: 20 })
+  });
+  const coverLink = link("A1", "");
+  const titleLink = link("A1", "Testtitel");
+  const otherLink = link("B2", "Anderer Titel");
+  anchors.push(coverLink, titleLink, otherLink);
+  const region = links => Object.assign(new Element(), {
+    getBoundingClientRect: () => ({ left: 10, top: 20, width: 180, height: 260 }),
+    querySelectorAll: () => links
+  });
+  const addButton = elements.find(element => element["aria-label"] === "Titel zur Aufgabenliste hinzufügen");
+  window.__audioLibrarySetRecognition(true);
+  documentEvents.pointerover({ composedPath: () => [region([coverLink, titleLink])] });
+  assert.equal(addButton.style.display, "block");
+  assert.equal(addButton.style.top, "20px");
+  messages.length = 0;
+  addButton.events.click({ preventDefault() {}, stopPropagation() {} });
+  assert.deepEqual(messages, [{ type: "add", track: { id: "A1", title: "Testtitel" } }]);
+  documentEvents.pointerover({ composedPath: () => [region([titleLink, otherLink])] });
+  assert.equal(addButton.style.display, "none");
+  window.__audioLibrarySetRecognition(false);
+  documentEvents.pointerover({ composedPath: () => [titleLink] });
   assert.equal(addButton.style.display, "none");
 }
 

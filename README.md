@@ -1,105 +1,105 @@
 # openAudioLibrary
 
-Windows-Desktop-App (Rust, egui) mit eingebettetem Amazon-Music-Webplayer,
-einer Aufgabenliste für vorgemerkte Titel und einer manuell gestarteten
-Aufnahme des Webplayer-Tons als WAV oder FLAC.
+Windows desktop app (Rust, egui) with an embedded Amazon Music web player,
+a task list for queued tracks, and manually started recording of web player
+audio as WAV or FLAC.
 
-## Funktionen
+## Features
 
-- **Musik:** Der offizielle Amazon-Music-Webplayer läuft in einer
-  WebView2-Ansicht mit Startseite, Zurück, Vorwärts und Neu laden. Die
-  Anmeldung erfolgt im Webplayer selbst.
-- **Titelerkennung:** Auf Wunsch erkennt die App Titellinks auf der
-  angezeigten Seite. Titel lassen sich einzeln oder über eine Seitenanalyse
-  in Mehrfachauswahl vormerken.
-- **Aufgaben:** Vorgemerkte Titel stehen in der Aufgabenansicht. Dort
-  erscheint auch der beobachtete Wiedergabezustand des Webplayers.
-- **Aufnahme:** In den Einstellungen startet und stoppt der Benutzer eine
-  Aufnahme. Aufgenommen wird der Ton des WebView2-Prozessbaums, nicht der
-  Systemmix. Lücken, Unterbrechungen und reine Stille gelten als Fehler und
-  werden mit Messwerten gemeldet.
-- **Ausgabe:** WAV oder FLAC in einem wählbaren Ordner. FLAC wird nach der
-  Kodierung mit der WAV verglichen.
-- **Verlauf:** Abgeschlossene Aufnahmen, durchsuchbar.
-- **Protokoll:** Ein eigenes Fenster zeigt Meldungen aller Bereiche mit
-  Uhrzeit, Stufe (INFO/DEBUG) und Bereich, filterbar und kopierbar.
+- **Music:** The official Amazon Music web player runs in a WebView2 view with
+  home, back, forward, and reload controls. Sign-in takes place in the player.
+- **Track recognition:** The app detects track links on the current page by
+  default; recognition can be disabled. Tracks can be queued individually or
+  selected together using page analysis.
+- **Tasks:** Queued tracks appear in the tasks view, along with the observed
+  playback state of the web player.
+- **Recording:** The user starts and stops recording in the music view or
+  settings. The app records audio from the WebView2 process tree, not the
+  system mix. Gaps, interruptions, and silence-only recordings are reported
+  as errors with measurements.
+- **Output:** WAV or FLAC in a selectable folder. FLAC is compared with the
+  WAV after encoding.
+- **History:** Searchable list of completed recordings.
+- **Log:** A separate window displays filterable, copyable messages from all
+  areas with time, level (INFO/DEBUG), and area. Media events show the track
+  name without its ID.
 
-## Grenzen
+## Limitations
 
-- Eine Aufnahme startet nur auf ausdrückliche Aktion des Benutzers. Es gibt
-  keine automatische Aufnahme vorgemerkter Titel.
-- Die App liest weder Zugangsdaten noch Streams aus und umgeht keine
-  Schutzmaßnahmen. Aufgenommen wird nur, was über die Audioausgabe läuft.
-- Titelanfang, -ende und -identität einer Aufnahme werden nicht automatisch
-  geprüft.
-- Die Titelerkennung hängt vom Aufbau der Webplayer-Seiten ab und ist nicht
-  auf allen Ansichten getestet.
+- Recording starts only when explicitly requested by the user. Queued tracks
+  are not recorded automatically.
+- The app does not read credentials or streams and does not circumvent
+  protection measures. It records only audio played through the audio output.
+- The start, end, and identity of a recorded track are not checked
+  automatically.
+- Track recognition depends on the structure of the web player pages and has
+  not been tested on every view.
 
-Ob und wofür Aufnahmen erlaubt sind, richtet sich nach den Nutzungsbedingungen
-des Dienstes und dem geltenden Recht. Das ist vom Benutzer selbst zu prüfen.
+Whether and for what purposes recording is permitted depends on the service's
+terms of use and applicable law. Users are responsible for checking this.
 
-## Voraussetzungen
+## Requirements
 
-- Windows 10 oder 11 mit Microsoft Edge WebView2 Runtime
-- Rust 1.99.1 (wird über `app/rust-toolchain.toml` automatisch gewählt)
-  mit `rustfmt` und `clippy`
-- Node.js für die JavaScript-Tests
-- `cargo-audit` und `cargo-deny` für die Abhängigkeitsprüfung
+- Windows 10 or 11 with Microsoft Edge WebView2 Runtime
+- Rust 1.99.1 (selected automatically via `app/rust-toolchain.toml`) with
+  `rustfmt` and `clippy`
+- Node.js for the JavaScript tests
+- `cargo-audit` and `cargo-deny` for dependency checks
 
-## Bauen und starten
+## Build and run
 
 ```cmd
 app\build.cmd
 ```
 
-Das Skript führt zuerst alle Prüfungen aus (`app\check.ps1`), schließt
-laufende Instanzen aus diesem Ordner regulär, erhöht die Patch-Version in
-`app/Cargo.toml` und legt die EXE unter
-`app\builds\openAudioLibrary-v<Version>.exe` ab. Die EXE bindet die
-C-Laufzeit fest ein und enthält keine lokalen Pfade des Build-Rechners.
+The script first runs all checks (`app\check.ps1`), closes running instances
+from this folder normally, increments the patch version in `app/Cargo.toml`,
+and places the executable at `app\builds\openAudioLibrary-v<Version>.exe`.
+The executable statically links the C runtime and contains no local paths
+from the build machine.
 
-Es läuft immer nur eine Instanz; eine zweite meldet das und endet.
+Only one instance can run at a time; a second instance reports this and exits.
 
-## Tests und Prüfungen
+## Tests and checks
 
 ```powershell
 powershell -NoProfile -File app\check.ps1
 ```
 
-Geprüft werden PowerShell- und JavaScript-Syntax, `cargo fmt --check`,
-`cargo clippy` mit `-D warnings`, die Rust-Tests, die JavaScript-Tests unter
-`app/tests/`, `cargo audit` und `cargo deny check`. Einige Aufnahmetests
-nutzen das echte Windows-Audiosystem.
+The checks cover PowerShell and JavaScript syntax, `cargo fmt --check`,
+`cargo clippy` with `-D warnings`, Rust tests, JavaScript tests in
+`app/tests/`, `cargo audit`, and `cargo deny check`. Some recording tests use
+the actual Windows audio system.
 
-## Daten
+## Data
 
-Alle Daten liegen lokal unter `%LOCALAPPDATA%\AudioLibrary`:
+All data is stored locally under `%LOCALAPPDATA%\AudioLibrary`:
 
-- `WebView2`, `WebView2-Recording`: Browserprofile des Webplayers. Sie
-  enthalten Anmeldedaten und gehören nicht weitergegeben.
-- `tasks.json`: vorgemerkte Titel
-- `history`: Verlauf der Aufnahmen
-- `output-folder.txt`, `output-format.txt`: Ausgabeeinstellungen
-- `instance.lock`: Sperre gegen eine zweite Instanz
+- `WebView2`, `WebView2-Recording`: web player browser profiles. These
+  contain sign-in data and must not be shared.
+- `tasks.json`: queued tracks
+- `history`: recording history
+- `output-folder.txt`, `output-format.txt`: output settings
+- `instance.lock`: lock preventing a second instance
 
-Das Protokoll wird nur im Arbeitsspeicher gehalten.
+The log is kept in memory only.
 
-## Projektstruktur
+## Project structure
 
-- `app/src/main.rs`, `app/src/app.rs`: Fenster, Ansichten, Bedienung
-- `app/src/tracks.rs`, `app/src/webplayer_tracks.js`: Anbindung des
-  Webplayers und Titelerkennung
-- `app/src/exclusive_webview.rs`, `app/src/recording_profile.rs`:
-  WebView2-Umgebung und Aufnahmeprofil
+- `app/src/main.rs`, `app/src/app.rs`: window, views, and controls
+- `app/src/tracks.rs`, `app/src/webplayer_tracks.js`: web player integration
+  and track recognition
+- `app/src/exclusive_webview.rs`, `app/src/recording_profile.rs`: WebView2
+  environment and recording profile
 - `app/src/process_capture/`, `app/src/process_loopback.rs`,
-  `app/src/loopback.rs`: Aufnahme über Windows-Audio-Loopback
-- `app/src/flac.rs`, `app/src/output_folder.rs`: Formate und Ausgabe
-- `app/src/task_store.rs`, `app/src/history_store.rs`: Speicherung
-- `app/src/app_log.rs`: Protokoll
-- `app/src/single_instance.rs`: Sperre gegen eine zweite Instanz
-- `app/tests/`: JavaScript-Tests des Webplayer-Skripts
+  `app/src/loopback.rs`: recording via Windows audio loopback
+- `app/src/flac.rs`, `app/src/output_folder.rs`: formats and output
+- `app/src/task_store.rs`, `app/src/history_store.rs`: storage
+- `app/src/app_log.rs`: logging
+- `app/src/single_instance.rs`: single-instance lock
+- `app/tests/`: JavaScript tests for the web player script
 
-## Lizenz
+## License
 
-Wahlweise unter der [MIT-Lizenz](LICENSE-MIT) oder der
-[Apache-Lizenz 2.0](LICENSE-APACHE). Ohne Gewährleistung.
+Available under either the [MIT License](LICENSE-MIT) or the
+[Apache License 2.0](LICENSE-APACHE). No warranty is provided.
