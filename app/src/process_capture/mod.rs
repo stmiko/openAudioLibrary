@@ -952,9 +952,28 @@ mod real_gaps {
         stalls: Vec<(Duration, Duration)>,
         began: Instant,
         packets: Vec<(u64, u32, timeline::Flags)>,
+        first: Option<Vec<Packet>>,
+        start: u64,
     }
 
     impl Stalling {
+        fn start_with_first_packet(&mut self) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                assert!(Instant::now() < deadline, "kein erstes Audiopaket");
+                match self.inner.next().expect("erstes Audiopaket") {
+                    Step::Data(packets) if !packets.is_empty() => {
+                        self.start = packets[0].time;
+                        self.first = Some(packets);
+                        self.began = Instant::now();
+                        break;
+                    }
+                    Step::Data(_) => {}
+                    Step::TargetExited(_) => panic!("Testprozess beendet"),
+                }
+            }
+        }
+
         fn log(&mut self, packets: &[Packet]) {
             for p in packets {
                 self.packets.push((p.time, p.frames, p.flags));
@@ -964,12 +983,16 @@ mod real_gaps {
 
     impl Source for Stalling {
         fn start_time(&self) -> u64 {
-            self.inner.start_time()
+            self.start
         }
         fn now(&self) -> u64 {
             self.inner.now()
         }
         fn next(&mut self) -> Result<Step, Error> {
+            if let Some(packets) = self.first.take() {
+                self.log(&packets);
+                return Ok(Step::Data(packets));
+            }
             if let Some(&(at, length)) = self.stalls.first() {
                 if self.began.elapsed() >= at {
                     std::thread::sleep(length);
@@ -996,11 +1019,14 @@ mod real_gaps {
         let result = std::thread::spawn(|| {
             let _com = wasapi::Com::start().unwrap();
             let target = target::open_own(std::process::id()).unwrap();
+            let inner = wasapi::LoopbackSource::open(target).unwrap();
             let mut source = Stalling {
-                inner: wasapi::LoopbackSource::open(target).unwrap(),
+                start: inner.start_time(),
+                inner,
                 stalls: Vec::new(),
                 began: Instant::now(),
                 packets: Vec::new(),
+                first: None,
             };
             let dir = tempfile::tempdir().unwrap();
             let stop = Arc::new(AtomicBool::new(false));
@@ -1053,15 +1079,19 @@ mod real_gaps {
         let result = std::thread::spawn(move || {
             let _com = wasapi::Com::start().unwrap();
             let target = target::open_own(std::process::id()).unwrap();
+            let inner = wasapi::LoopbackSource::open(target).unwrap();
             let mut source = Stalling {
-                inner: wasapi::LoopbackSource::open(target).unwrap(),
+                start: inner.start_time(),
+                inner,
                 stalls: stalls
                     .iter()
                     .map(|&(a, l)| (Duration::from_millis(a), Duration::from_millis(l)))
                     .collect(),
                 began: Instant::now(),
                 packets: Vec::new(),
+                first: None,
             };
+            source.start_with_first_packet();
             let dir =
                 std::env::temp_dir().join(format!("audio-capture-stall-{}", std::process::id()));
             std::fs::create_dir(&dir).unwrap();

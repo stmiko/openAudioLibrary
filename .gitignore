@@ -7,6 +7,8 @@
 !/README.md
 !/LICENSE-MIT
 !/LICENSE-APACHE
+!/git_deploy.sh
+!/git_deploy.cmd
 !/app/
 
 # Build-Ausgaben und lokale Ablagen

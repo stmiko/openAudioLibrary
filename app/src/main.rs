@@ -1,4 +1,4 @@
-#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
 use eframe::egui;
 use std::path::PathBuf;
@@ -31,6 +31,9 @@ const SIDEBAR: egui::Color32 = egui::Color32::from_rgb(22, 27, 35);
 const SURFACE: egui::Color32 = egui::Color32::from_rgb(35, 42, 52);
 const MUTED: egui::Color32 = egui::Color32::from_rgb(159, 172, 185);
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(80, 211, 176);
+/// Merker in `egui::Context::data`, ob das offene Protokollfenster seine
+/// dunkle Titelleiste schon angefordert hat.
+const LOG_DARK_TITLE: &str = "protokoll_dunkle_titelleiste";
 
 #[cfg(target_os = "windows")]
 fn set_window_title_bar(context: &eframe::CreationContext<'_>) -> Result<(), String> {
@@ -322,6 +325,7 @@ impl AudioLibraryApp {
                     format!("{} Verlaufseinträge geladen", history.len()),
                 ),
             }
+            app_log::info(Area::Recognition, "Titelerkennung beim Start eingeschaltet");
         }
         Self {
             page: Page::Music,
@@ -342,7 +346,7 @@ impl AudioLibraryApp {
             analysis_id: 0,
             analysis_started: None,
             analysis_error: String::new(),
-            recognition_enabled: false,
+            recognition_enabled: true,
             #[cfg(target_os = "windows")]
             title_bar_error: None,
             #[cfg(target_os = "windows")]
@@ -601,9 +605,9 @@ impl AudioLibraryApp {
                             self.browser_action(action);
                         }
                     }
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new("Amazon Music").color(MUTED));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        #[cfg(target_os = "windows")]
+                        self.render_webplayer_recording_button(ui, true);
                         self.render_recognition_toggle(ui);
                         #[cfg(target_os = "windows")]
                         if ui
@@ -612,9 +616,9 @@ impl AudioLibraryApp {
                                     && self.process_recording.is_none()
                                     && self.conversion.is_none(),
                                 egui::Button::new(if self.recording_profile.is_some() {
-                                    "Normaler Webplayer"
+                                    "Normalprofil"
                                 } else {
-                                    "Separates Aufnahmeprofil"
+                                    "Aufnahmeprofil"
                                 }),
                             )
                             .on_hover_text("Wechselt das Webplayer-Profil und beendet die aktuelle Wiedergabe. Im Aufnahmeprofil kann eine Anmeldung nötig sein.")
@@ -625,6 +629,10 @@ impl AudioLibraryApp {
                     });
                 });
             });
+        #[cfg(target_os = "windows")]
+        if !self.recording_status.is_empty() {
+            ui.label(&self.recording_status);
+        }
         if !self.track_status.is_empty() {
             ui.label(&self.track_status);
         }
@@ -1017,7 +1025,9 @@ impl AudioLibraryApp {
             return false;
         }
         self.tasks = updated;
-        self.track_status = format!("{count} Titel zur Aufgabenliste hinzugefügt.");
+        self.track_status = format!(
+            "{count} Titel zur Aufgabenliste hinzugefügt. Automatische Aufnahme ist noch nicht verfügbar."
+        );
         app_log::info(app_log::Area::Tasks, &self.track_status);
         app_log::debug(
             app_log::Area::Tasks,
@@ -1417,7 +1427,7 @@ impl AudioLibraryApp {
                     };
                     let track = track.filter(tracks::Track::valid).map_or_else(
                         || "ohne Titel".to_owned(),
-                        |track| format!("Titel {}", track.id),
+                        |track| format!("Titel „{}“", track.title),
                     );
                     app_log::debug(
                         app_log::Area::Webplayer,
@@ -1605,45 +1615,73 @@ impl AudioLibraryApp {
             )
             .color(MUTED),
         );
-        if self.process_recording.is_some() {
-            if ui
-                .add_enabled(
-                    !self.recording_stopping,
-                    egui::Button::new("Webplayer-Aufnahme stoppen"),
-                )
-                .clicked()
-            {
-                self.stop_recording();
-            }
-        } else {
-            let enabled = self.recording_profile.is_some()
-                && self.webview.is_some()
-                && self.recording.is_none()
-                && self.conversion.is_none()
-                && matches!(
-                    self.output_format,
-                    Some(output_folder::OutputFormat::Wav | output_folder::OutputFormat::Flac)
-                );
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(enabled, egui::Button::new("Webplayer-Aufnahme starten"))
-                    .on_hover_text("Benötigt das separate Aufnahmeprofil und einen Ausgabeordner.")
-                    .clicked()
-                {
-                    self.start_process_recording(false);
-                }
-                if ui
-                    .add_enabled(enabled, egui::Button::new("Diagnoseaufnahme starten"))
+        ui.horizontal(|ui| {
+            self.render_webplayer_recording_button(ui, false);
+            if self.process_recording.is_none()
+                && ui
+                    .add_enabled(
+                        self.webplayer_recording_can_start(),
+                        egui::Button::new("Diagnoseaufnahme starten"),
+                    )
                     .on_hover_text("WAV zur Diagnose behalten; keine FLAC und kein Verlauf.")
                     .clicked()
-                {
-                    self.start_process_recording(true);
-                }
-            });
-        }
+            {
+                self.start_process_recording(true);
+            }
+        });
         if !self.recording_status.is_empty() {
             ui.label(&self.recording_status);
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn webplayer_recording_can_start(&self) -> bool {
+        self.recording_profile.is_some()
+            && self.webview.is_some()
+            && self.recording.is_none()
+            && self.process_recording.is_none()
+            && self.conversion.is_none()
+            && matches!(
+                self.output_format,
+                Some(output_folder::OutputFormat::Wav | output_folder::OutputFormat::Flac)
+            )
+    }
+
+    #[cfg(target_os = "windows")]
+    fn render_webplayer_recording_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        compact: bool,
+    ) -> egui::Response {
+        let recording = self.process_recording.is_some();
+        let response = ui
+            .add_enabled(
+                if recording {
+                    !self.recording_stopping
+                } else {
+                    self.webplayer_recording_can_start()
+                },
+                egui::Button::new(if compact && recording {
+                    "Stopp"
+                } else if compact {
+                    "Aufnahme"
+                } else if recording {
+                    "Webplayer-Aufnahme stoppen"
+                } else {
+                    "Webplayer-Aufnahme starten"
+                }),
+            )
+            .on_hover_text(
+                "Aufnahme starten, Titel abspielen und selbst stoppen. Benötigt das separate Aufnahmeprofil und einen Ausgabeordner; alle Medien dieses Profils werden mitgeschnitten.",
+            );
+        if response.clicked() {
+            if recording {
+                self.stop_recording();
+            } else {
+                self.start_process_recording(false);
+            }
+        }
+        response
     }
 
     #[cfg(target_os = "windows")]
@@ -1896,7 +1934,7 @@ impl AudioLibraryApp {
         match result {
             Ok(summary) if format == Some(output_folder::OutputFormat::Flac) => {
                 let path = summary.info.path.clone();
-                if let Err(error) = self.start_flac_conversion(ctx, summary) {
+                if let Err(error) = self.start_flac_conversion(ctx, summary, None) {
                     self.finish_recording(
                         ctx,
                         Err(format!(
@@ -2004,6 +2042,7 @@ impl AudioLibraryApp {
         &mut self,
         ctx: &egui::Context,
         mut summary: loopback::RecordingSummary,
+        frames: Option<std::ops::Range<u32>>,
     ) -> Result<(), String> {
         let wav = summary.info.path.clone();
         let destination = wav.with_extension("flac");
@@ -2015,12 +2054,25 @@ impl AudioLibraryApp {
                 destination.display()
             ),
         );
+        if let Some(range) = &frames {
+            app_log::debug(
+                app_log::Area::Output,
+                format!(
+                    "FLAC-Framebereich: {} bis {} (Ende exklusiv)",
+                    range.start, range.end
+                ),
+            );
+        }
         let (sender, receiver) = std::sync::mpsc::channel();
         let repaint = ctx.clone();
         std::thread::Builder::new()
             .name("flac-conversion".into())
             .spawn(move || {
-                let result = flac::convert_wav(&wav, &destination)
+                let conversion = match &frames {
+                    Some(range) => flac::convert_wav_range(&wav, &destination, range.clone()),
+                    None => flac::convert_wav(&wav, &destination),
+                };
+                let result = conversion
                     .map_err(|error| {
                         format!(
                             "FLAC-Konvertierung fehlgeschlagen: {error}. WAV-Aufnahme bleibt erhalten: {}",
@@ -2029,6 +2081,9 @@ impl AudioLibraryApp {
                     })
                     .map(|()| {
                         summary.info.path = destination;
+                        if let Some(range) = frames {
+                            summary.frames = u64::from(range.end - range.start);
+                        }
                         summary
                     });
                 if sender.send(result).is_ok() {
@@ -2457,21 +2512,27 @@ impl AudioLibraryApp {
         let book = &mut self.logbook;
         // Merkt sich, ob das gerade offene Fenster schon die dunkle
         // Titelleiste erhalten hat; beim Schließen wird es zurückgesetzt.
-        let dark_title = egui::Id::unique("protokoll_dunkle_titelleiste");
+        let dark_title = egui::Id::unique(LOG_DARK_TITLE);
         let close = ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("protokoll"),
             egui::ViewportBuilder::default()
                 .with_title("Protokoll")
-                .with_inner_size([980.0, 560.0]),
+                .with_inner_size([980.0, 560.0])
+                .with_visible(false),
             |ui, _class| {
                 // Das Hauptfenster färbt seine Titelleiste beim Start über
                 // DWM; dieses Fenster entsteht später und bekommt den
-                // dunklen Modus einmalig über egui.
+                // dunklen Modus einmalig über egui. Es wird unsichtbar
+                // angelegt und erst nach dem Umschalten eingeblendet, sonst
+                // ist die helle Standardleiste kurz zu sehen. Die Befehle
+                // werden in dieser Reihenfolge ausgeführt.
                 let themed = ui.ctx().data(|data| data.get_temp::<bool>(dark_title));
                 if themed != Some(true) {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::SetTheme(
                         egui::SystemTheme::Dark,
                     ));
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ui.ctx().data_mut(|data| data.insert_temp(dark_title, true));
                     app_log::debug(
                         app_log::Area::App,
@@ -2620,6 +2681,11 @@ impl eframe::App for AudioLibraryApp {
         self.logbook.pull();
         if self.logbook.open {
             self.render_log_window(ctx);
+        } else {
+            // Gleich auf welchem Weg das Fenster geschlossen wurde: Beim
+            // nächsten Öffnen entsteht ein neues Fenster, das die dunkle
+            // Titelleiste erneut braucht.
+            ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::unique(LOG_DARK_TITLE)));
         }
 
         if self.screenshot_path.is_some() && !self.screenshot_requested {
@@ -2759,7 +2825,8 @@ mod ui_tests {
             }));
         };
         frame(&mut app, vec![], &mut rect);
-        for enabled in [true, false] {
+        assert!(app.recognition_enabled);
+        for enabled in [false, true, false] {
             let pos = rect.center();
             for pressed in [true, false] {
                 frame(
@@ -2799,6 +2866,20 @@ mod ui_tests {
             .unwrap();
         app.poll_tracks();
         assert!(app.detected_tracks.is_empty());
+    }
+
+    #[test]
+    fn music_recording_button_requires_recording_profile_and_webview() {
+        let ctx = egui::Context::default();
+        let mut app = AudioLibraryApp::new(Some(PathBuf::from("unused.png")));
+        let mut enabled = true;
+        discard_output(ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                enabled = app.render_webplayer_recording_button(ui, true).enabled();
+            });
+        }));
+        assert!(!enabled);
+        assert!(app.process_recording.is_none());
     }
 
     #[test]
@@ -3372,7 +3453,7 @@ mod ui_tests {
         };
         let mut app = AudioLibraryApp::new(Some(PathBuf::from("unused.png")));
         let ctx = egui::Context::default();
-        app.start_flac_conversion(&ctx, summary()).unwrap();
+        app.start_flac_conversion(&ctx, summary(), None).unwrap();
         let output = app
             .conversion
             .take()
@@ -3385,7 +3466,7 @@ mod ui_tests {
         assert_eq!(std::fs::read(&wav).unwrap(), original);
         let flac = std::fs::read(&output.info.path).unwrap();
 
-        app.start_flac_conversion(&ctx, summary()).unwrap();
+        app.start_flac_conversion(&ctx, summary(), None).unwrap();
         let error = app
             .conversion
             .take()
@@ -3396,6 +3477,64 @@ mod ui_tests {
         assert!(error.contains("WAV-Aufnahme bleibt erhalten"));
         assert_eq!(std::fs::read(&wav).unwrap(), original);
         assert_eq!(std::fs::read(&output.info.path).unwrap(), flac);
+    }
+
+    #[test]
+    fn flac_worker_publishes_only_requested_frames() {
+        let directory = tempfile::tempdir().unwrap();
+        let wav = directory.path().join("range.wav");
+        let mut writer = hound::WavWriter::create(
+            &wav,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for sample in [11_i16, 22, 33, 44, 55] {
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+        let original = std::fs::read(&wav).unwrap();
+        let summary = || loopback::RecordingSummary {
+            info: loopback::RecordingInfo {
+                path: wav.clone(),
+                sample_rate: 48_000,
+                channels: 1,
+            },
+            frames: 5,
+        };
+        let mut app = AudioLibraryApp::new(Some(PathBuf::from("unused.png")));
+        let ctx = egui::Context::default();
+        app.start_flac_conversion(&ctx, summary(), Some(4..6))
+            .unwrap();
+        let error = app
+            .conversion
+            .take()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .unwrap_err();
+        assert!(error.contains("FLAC-Konvertierung fehlgeschlagen"));
+        assert!(!wav.with_extension("flac").exists());
+        assert_eq!(std::fs::read(&wav).unwrap(), original);
+
+        app.start_flac_conversion(&ctx, summary(), Some(1..4))
+            .unwrap();
+        let output = app
+            .conversion
+            .take()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.frames, 3);
+        let mut reader = claxon::FlacReader::open(&output.info.path).unwrap();
+        let samples: Vec<_> = reader.samples().map(Result::unwrap).collect();
+        assert_eq!(samples, [22, 33, 44]);
+        assert_eq!(std::fs::read(&wav).unwrap(), original);
     }
 
     #[test]

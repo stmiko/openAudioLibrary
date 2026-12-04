@@ -370,9 +370,10 @@
       for (const node of path) {
         if (!(node instanceof Element) || node === button) continue;
         const rect = node.getBoundingClientRect();
-        if (rect.width > 600 || rect.height > 200) continue;
-        const links = node.querySelectorAll("a[href*='/tracks/']");
-        if (links.length === 1) {
+        if (rect.width > 600 || rect.height > 400) continue;
+        const links = Array.from(node.querySelectorAll("a[href*='/tracks/']"))
+          .filter(link => trackId(link));
+        if (links.length && links.every(link => trackId(link) === trackId(links[0]))) {
           anchor = links[0];
           region = node;
           break;
@@ -394,9 +395,9 @@
     }
     active = track;
     activeRegion = region;
-    const rect = anchor.getBoundingClientRect();
+    const rect = region.getBoundingClientRect();
     button.style.left = `${Math.max(0, Math.min(rect.left, innerWidth - 120))}px`;
-    button.style.top = `${Math.max(0, rect.top - 28)}px`;
+    button.style.top = `${Math.max(0, rect.top)}px`;
     button.style.display = "block";
   }, true);
   document.addEventListener("pointerout", event => {
