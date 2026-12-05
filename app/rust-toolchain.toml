@@ -1,5 +1,0 @@
-# Die Toolchain ist hier festgeschrieben. Ein
-# Wechsel geschieht bewusst und für sich, nicht nebenbei.
-[toolchain]
-channel = "1.99.1"
-components = ["rustfmt", "clippy"]
