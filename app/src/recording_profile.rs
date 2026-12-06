@@ -37,8 +37,13 @@ mod tests {
     #[test]
     fn profile_lease_excludes_other_app_instances_and_can_be_reacquired() {
         let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("WebView2-Recording");
+        std::fs::create_dir(&existing).unwrap();
+        let marker = existing.join("existing-data");
+        std::fs::write(&marker, b"preserved").unwrap();
         let first = RecordingProfile::acquire(dir.path()).unwrap();
-        assert!(first.path().is_dir());
+        assert_eq!(first.path(), existing);
+        assert_eq!(std::fs::read(marker).unwrap(), b"preserved");
         assert!(RecordingProfile::acquire(dir.path()).is_err());
         drop(first);
         assert!(RecordingProfile::acquire(dir.path()).is_ok());

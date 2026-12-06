@@ -51,8 +51,82 @@ pub enum Message {
     AnalysisResult {
         id: u32,
         tracks: Vec<Track>,
+        /// Nur für Playlist-Zeilen vorhanden; fehlt bei anderen Seiten.
+        #[serde(default)]
+        details: Vec<TrackDetails>,
+    },
+    /// Coverbild eines Titels aus einer Seitenanalyse, als JPEG-Bytes.
+    Cover {
+        analysis: u32,
+        track: String,
+        bytes: Vec<u8>,
     },
     OpenAnalysis,
+}
+
+/// Zusatzangaben einer Playlist-Zeile für die Titelauswahl.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct TrackDetails {
+    pub id: String,
+    #[serde(default)]
+    pub artist: Option<String>,
+    #[serde(default)]
+    pub album: Option<String>,
+    #[serde(default)]
+    pub duration: Option<String>,
+}
+
+impl TrackDetails {
+    /// Verwirft eine ungültige ID ganz und einzelne Angaben, die zu lang
+    /// sind, Steuerzeichen enthalten oder bei der Dauer nicht die Form
+    /// `M:SS`, `MM:SS` oder `H:MM:SS` haben.
+    pub fn checked(self) -> Option<Self> {
+        let id_ok = !self.id.is_empty()
+            && self.id.len() <= 64
+            && self.id.chars().all(|c| c.is_ascii_alphanumeric());
+        if !id_ok {
+            return None;
+        }
+        let text = |value: Option<String>| {
+            value
+                .map(|value| value.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|value| {
+                    !value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+                })
+        };
+        let duration = self.duration.filter(|value| duration_form(value));
+        Some(Self {
+            id: self.id,
+            artist: text(self.artist),
+            album: text(self.album),
+            duration,
+        })
+    }
+}
+
+/// Sekunden aus einer Dauer der Form `M:SS`, `MM:SS` oder `H:MM:SS`.
+pub fn duration_seconds(value: &str) -> Option<f64> {
+    if !duration_form(value) {
+        return None;
+    }
+    let seconds = value.split(':').try_fold(0_u32, |total, part| {
+        Some(total * 60 + part.parse::<u32>().ok()?)
+    })?;
+    (seconds > 0).then_some(f64::from(seconds))
+}
+
+fn duration_form(value: &str) -> bool {
+    let parts: Vec<&str> = value.split(':').collect();
+    let digits = |part: &str, min: usize, max: usize| {
+        (min..=max).contains(&part.len()) && part.chars().all(|c| c.is_ascii_digit())
+    };
+    match parts.as_slice() {
+        [minutes, seconds] => digits(minutes, 1, 2) && digits(seconds, 2, 2),
+        [hours, minutes, seconds] => {
+            digits(hours, 1, 2) && digits(minutes, 2, 2) && digits(seconds, 2, 2)
+        }
+        _ => false,
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -70,7 +144,7 @@ pub enum TrackBoundary {
     Interrupted,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum InterruptionReason {
     ElementRemoved,
@@ -216,6 +290,106 @@ pub fn add_unique(tasks: &mut Vec<Track>, track: Track) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn analysis_result_carries_checked_details_and_covers() {
+        let message: Message = serde_json::from_str(
+            r#"{"type":"analysis_result","id":3,"tracks":[{"id":"B0A","title":"Eins"}],
+                "details":[{"id":"B0A","artist":"  Minuit   Machine ","album":"Infrarouge","duration":"04:22"}]}"#,
+        )
+        .unwrap();
+        let Message::AnalysisResult {
+            id,
+            tracks,
+            details,
+        } = message
+        else {
+            panic!("falscher Nachrichtentyp");
+        };
+        assert_eq!((id, tracks.len()), (3, 1));
+        assert_eq!(
+            details.into_iter().next().unwrap().checked(),
+            Some(TrackDetails {
+                id: "B0A".into(),
+                artist: Some("Minuit Machine".into()),
+                album: Some("Infrarouge".into()),
+                duration: Some("04:22".into()),
+            })
+        );
+        // Ältere Meldungen ohne Details bleiben gültig.
+        let message: Message =
+            serde_json::from_str(r#"{"type":"analysis_result","id":1,"tracks":[]}"#).unwrap();
+        assert!(matches!(message, Message::AnalysisResult { details, .. } if details.is_empty()));
+        let message: Message = serde_json::from_str(
+            r#"{"type":"cover","analysis":3,"track":"B0A","bytes":[255,216,255]}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(message, Message::Cover { analysis: 3, bytes, .. } if bytes == [255, 216, 255])
+        );
+    }
+
+    #[test]
+    fn durations_convert_to_seconds() {
+        assert_eq!(duration_seconds("5:00"), Some(300.0));
+        assert_eq!(duration_seconds("07:55"), Some(475.0));
+        assert_eq!(duration_seconds("1:02:03"), Some(3723.0));
+        assert_eq!(duration_seconds("0:00"), None);
+        assert_eq!(duration_seconds("5:0"), None);
+        assert_eq!(duration_seconds("abc"), None);
+    }
+
+    #[test]
+    fn details_drop_invalid_parts() {
+        let details = |id: &str, duration: &str, album: &str| TrackDetails {
+            id: id.into(),
+            artist: None,
+            album: Some(album.into()),
+            duration: Some(duration.into()),
+        };
+        assert_eq!(details("B0/A", "04:22", "A").checked(), None);
+        assert_eq!(details("", "04:22", "A").checked(), None);
+        for good in ["4:22", "04:22", "1:02:03"] {
+            assert_eq!(
+                details("B0A", good, "A")
+                    .checked()
+                    .unwrap()
+                    .duration
+                    .as_deref(),
+                Some(good)
+            );
+        }
+        for bad in [
+            "",
+            "4",
+            "422",
+            "04:2",
+            "04:220",
+            "x4:22",
+            "1:2:03",
+            "123:00",
+            "1:02:03:04",
+        ] {
+            assert_eq!(
+                details("B0A", bad, "A").checked().unwrap().duration,
+                None,
+                "{bad}"
+            );
+        }
+        let checked = details("B0A", "04:22", "Al\u{7}bum").checked().unwrap();
+        assert_eq!(checked.album, None);
+        assert_eq!(
+            details("B0A", "04:22", &"x".repeat(513))
+                .checked()
+                .unwrap()
+                .album,
+            None
+        );
+        assert_eq!(
+            details("B0A", "04:22", "   ").checked().unwrap().album,
+            None
+        );
+    }
 
     #[test]
     fn validates_and_deduplicates_tasks() {

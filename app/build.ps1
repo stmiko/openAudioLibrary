@@ -1,5 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $buildLock = $null
+$buildTime = [System.Diagnostics.Stopwatch]::StartNew()
 
 function Close-AppInstances {
     param([string]$AppRoot)
@@ -86,47 +87,30 @@ try {
         throw 'Codepruefung fehlgeschlagen; Build und Versionsvergabe abgebrochen.'
     }
 
-    Close-AppInstances -AppRoot $PSScriptRoot
+    $closeTime = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        Close-AppInstances -AppRoot $PSScriptRoot
+    } finally {
+        Write-Host ('App-Instanzen schliessen: {0:N2} s' -f $closeTime.Elapsed.TotalSeconds)
+    }
 
     $patchStart = $package.Index + $version.Groups[3].Index
     $updated = $manifest.Remove($patchStart, $version.Groups[3].Length).Insert($patchStart, ($patch + 1).ToString())
     [System.IO.File]::WriteAllText($manifestPath, $updated, [System.Text.UTF8Encoding]::new($false))
+    # Cargo.lock enthaelt die Version der App selbst. Nur dieser Eintrag wird
+    # nachgezogen; der Release-Bau mit --locked verlangt eine passende Datei.
+    & cargo update --workspace --offline --manifest-path $manifestPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "Cargo.lock konnte nicht auf Version $newVersion gebracht werden. Die Version bleibt reserviert."
+    }
     Write-Host "Baue Version $newVersion ..."
 
-    $previousRustFlags = $env:RUSTFLAGS
-    try {
-        # Die C-Laufzeit wird fest eingebunden, damit die EXE ohne
-        # Visual-C++-Redistributable laeuft. Rust legt Quellpfade in der EXE
-        # ab (Panic-Meldungen, Debuginfo); Projektordner, Cargo- und
-        # Rustup-Verzeichnis werden deshalb auf neutrale Namen umgeschrieben,
-        # damit kein Benutzername in der weitergegebenen Datei steht. Der
-        # Linker speichert von der PDB nur den Dateinamen.
-        $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
-        $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
-        $env:RUSTFLAGS = @(
-            $previousRustFlags,
-            '-Dwarnings',
-            '-C target-feature=+crt-static',
-            "--remap-path-prefix=$PSScriptRoot=src",
-            "--remap-path-prefix=$cargoHome=cargo",
-            "--remap-path-prefix=$rustupHome=rustup",
-            '-C link-arg=/PDBALTPATH:%_PDB%'
-        ) -join ' '
-        & cargo build --release --manifest-path $manifestPath --target-dir $targetDir
-    } finally {
-        $env:RUSTFLAGS = $previousRustFlags
-    }
+    # Lokal wird nur die App inkrementell uebersetzt; das verkuerzt einen
+    # Release-Bau nach kleinen Aenderungen von etwa 20 s auf wenige Sekunden.
+    & powershell.exe -NoProfile -File (Join-Path $PSScriptRoot 'package.ps1') -OutputPath $outputPath -Incremental
     if ($LASTEXITCODE -ne 0) {
-        throw "Cargo-Build fehlgeschlagen (Exitcode $LASTEXITCODE). Die Version $newVersion bleibt reserviert."
+        throw "Release-Bau fehlgeschlagen. Die Version $newVersion bleibt reserviert."
     }
-
-    $executable = Join-Path $targetDir 'release\openAudioLibrary.exe'
-    if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
-        throw "Die erwartete ausfuehrbare Datei fehlt: $executable"
-    }
-    New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
-    [System.IO.File]::Copy($executable, $outputPath, $false)
-    Write-Host "Build erfolgreich: $outputPath"
 } catch {
     [Console]::Error.WriteLine("Build-Fehler: $($_.Exception.Message)")
     exit 1
@@ -134,4 +118,5 @@ try {
     if ($null -ne $buildLock) {
         $buildLock.Dispose()
     }
+    Write-Host ('Build gesamt: {0:N2} s' -f $buildTime.Elapsed.TotalSeconds)
 }

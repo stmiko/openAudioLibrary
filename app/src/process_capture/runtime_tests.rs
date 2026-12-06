@@ -29,6 +29,9 @@ fn spawn_helper(hz: u32, grandchild_hz: Option<u32>, millis: u64) -> Child {
         .env("PL_HELPER_HZ", hz.to_string())
         .env("PL_HELPER_MS", millis.to_string())
         .env_remove("PL_HELPER_CHILD_HZ")
+        .env_remove("PL_HELPER_CHILD_MS")
+        .env_remove("PL_HELPER_SILENT_RENDER")
+        .env_remove("PL_HELPER_WAIT_FOR_STDIN")
         .stdout(Stdio::null());
     if let Some(child) = grandchild_hz {
         command.env("PL_HELPER_CHILD_HZ", child.to_string());
@@ -55,10 +58,17 @@ fn helper_process() {
     };
     let hz: u32 = hz.parse().unwrap();
     let millis: u64 = std::env::var("PL_HELPER_MS").unwrap().parse().unwrap();
-    let _grandchild = std::env::var("PL_HELPER_CHILD_HZ")
-        .ok()
-        .map(|child| Owned(spawn_helper(child.parse().unwrap(), None, millis)));
-    if hz == 0 {
+    let _grandchild = std::env::var("PL_HELPER_CHILD_HZ").ok().map(|child| {
+        let child_millis = std::env::var("PL_HELPER_CHILD_MS")
+            .map(|value| value.parse().unwrap())
+            .unwrap_or(millis);
+        Owned(spawn_helper(child.parse().unwrap(), None, child_millis))
+    });
+    if std::env::var_os("PL_HELPER_WAIT_FOR_STDIN").is_some() {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+    }
+    if hz == 0 && std::env::var_os("PL_HELPER_SILENT_RENDER").is_none() {
         std::thread::sleep(Duration::from_millis(millis));
     } else {
         play(f64::from(hz), Duration::from_millis(millis));
@@ -203,6 +213,29 @@ fn parent_pid() -> u32 {
     }
 }
 
+fn child_pid(parent: u32) -> u32 {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    // SAFETY: Schnappschuss mit gesetzter Strukturgröße, danach geschlossen.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).unwrap();
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut more = Process32FirstW(snapshot, &mut entry);
+        let mut found = None;
+        while more.is_ok() {
+            if entry.th32ParentProcessID == parent {
+                found = Some(entry.th32ProcessID);
+                break;
+            }
+            more = Process32NextW(snapshot, &mut entry);
+        }
+        windows::Win32::Foundation::CloseHandle(snapshot).unwrap();
+        found.expect("eigener Testkindprozess")
+    }
+}
+
 #[test]
 fn silent_target_start_stop_writes_valid_wav() {
     let dir = temp_dir("stop");
@@ -227,6 +260,206 @@ fn silent_target_start_stop_writes_valid_wav() {
     let again = Recording::start(helper.0.id(), &path).map(|_| ());
     assert!(matches!(again, Err(Error::Io(_))), "{again:?}");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn silent_render_helper(tone_hz: Option<u32>) -> Owned {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "process_capture::runtime_tests::helper_process",
+            "--exact",
+            "--ignored",
+        ])
+        .env("PL_HELPER_HZ", "0")
+        .env(
+            "PL_HELPER_MS",
+            if tone_hz.is_some() { "4000" } else { "2000" },
+        )
+        .env("PL_HELPER_SILENT_RENDER", "1")
+        .env("PL_HELPER_WAIT_FOR_STDIN", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null());
+    if let Some(hz) = tone_hz {
+        command.env("PL_HELPER_CHILD_HZ", hz.to_string());
+        command.env("PL_HELPER_CHILD_MS", "8000");
+    } else {
+        command.env_remove("PL_HELPER_CHILD_HZ");
+        command.env_remove("PL_HELPER_CHILD_MS");
+    }
+    let child = command.spawn().unwrap();
+    Owned(child)
+}
+
+fn run_silent_render(helper: &mut Owned) {
+    use std::io::Write;
+
+    std::thread::sleep(Duration::from_millis(500));
+    helper
+        .0
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"start\n")
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = helper.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "Render-Hilfsprozess hängt");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        status.success(),
+        "Render-Hilfsprozess fehlgeschlagen: {status}"
+    );
+}
+
+#[test]
+#[ignore = "Windows-Laufzeittest mit stummem Renderstream"]
+fn silent_render_start_reports_capture_gaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("silent-render.wav");
+    let mut helper = silent_render_helper(None);
+    let recording = Recording::start(helper.0.id(), &path).expect("Aufnahmestart");
+    run_silent_render(&mut helper);
+    let summary = recording.stop().expect("Aufnahmestopp");
+    let samples = read_left(&path);
+    assert!(samples.iter().all(|sample| sample.abs() <= 1.0));
+    println!("Stummer Renderstart: {summary:?}");
+}
+
+#[test]
+#[ignore = "Windows-Laufzeittest mit stummem Renderstream und kurzer Wartezeit"]
+fn silent_render_start_with_short_wait_reports_capture_gaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("silent-render-short-wait.wav");
+    let mut helper = silent_render_helper(None);
+    let pid = helper.0.id();
+    let output = path.clone();
+    let (ready, started) = std::sync::mpsc::sync_channel(1);
+    let worker = std::thread::spawn(move || {
+        let _com = wasapi::Com::start().unwrap();
+        let target = target::open_own(pid).unwrap();
+        let mut source = wasapi::LoopbackSource::open(target).unwrap();
+        source.set_wait_timeout(5);
+        let wav = WavFile::create(&output).unwrap();
+        ready.send(()).unwrap();
+        pump(&mut source, &AtomicBool::new(false), wav)
+    });
+    started
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Aufnahmestart");
+    run_silent_render(&mut helper);
+    let summary = worker.join().unwrap().expect("Aufnahmestopp");
+    let samples = read_left(&path);
+    assert!(samples.iter().all(|sample| sample.abs() <= 1.0));
+    println!("Stummer Renderstart, 5 ms Wartezeit: {summary:?}");
+}
+
+#[test]
+#[ignore = "Windows-Laufzeittest mit sehr leisem Testton und zweitem Renderstream"]
+fn render_start_while_tone_is_playing() {
+    const HZ: u32 = 937;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("render-start-tone.wav");
+    let mut helper = silent_render_helper(Some(HZ));
+    std::thread::sleep(Duration::from_secs(1));
+    let recording = Recording::start(helper.0.id(), &path).expect("Aufnahmestart");
+    let first_start = recording.start_time();
+    let second_path = dir.path().join("render-start-tone-second.wav");
+    let second = Recording::start(child_pid(helper.0.id()), &second_path)
+        .expect("Aufnahmestart des tongebenden Kindprozesses");
+    let second_start = second.start_time();
+    run_silent_render(&mut helper);
+    let summary = recording.stop().expect("Aufnahmestopp");
+    let second_summary = second.stop().expect("Zweiter Aufnahmestopp");
+    let samples = read_left(&path);
+    let second_samples = read_left(&second_path);
+    let tone_amplitude = amplitude(&samples, f64::from(HZ));
+    assert!(
+        tone_amplitude >= PRESENT_AT_LEAST,
+        "Testton fehlt: {tone_amplitude}"
+    );
+    let child_amplitude = amplitude(&second_samples, f64::from(HZ));
+    assert!(
+        child_amplitude >= PRESENT_AT_LEAST,
+        "Testton in Kindprozessaufnahme fehlt: {child_amplitude}"
+    );
+    println!("Renderstart mit Testton: {summary:?}, Amplitude {tone_amplitude:.2}");
+    println!(
+        "Aufnahme nur des tongebenden Kindprozesses: {second_summary:?}; Amplitude {child_amplitude:.2}, Startabstand {} Ticks",
+        second_start.abs_diff(first_start)
+    );
+
+    if summary.timeline.gaps == 1 {
+        let (start, end) = summary.timeline.gap_span.unwrap();
+        let start = usize::try_from(start).unwrap();
+        let end = usize::try_from(end).unwrap();
+        const WINDOW: usize = 960;
+        if start >= WINDOW && end + 3 * WINDOW <= samples.len() {
+            let omega = TAU * f64::from(HZ) / 48_000.0;
+            let (mut ss, mut cc, mut sc, mut sy, mut cy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            for (index, value) in samples.iter().enumerate().take(start).skip(start - WINDOW) {
+                let (s, c) = (omega * index as f64).sin_cos();
+                ss += s * s;
+                cc += c * c;
+                sc += s * c;
+                sy += s * value;
+                cy += c * value;
+            }
+            let determinant = ss * cc - sc * sc;
+            let sine = (sy * cc - cy * sc) / determinant;
+            let cosine = (cy * ss - sy * sc) / determinant;
+            let error = |shift: usize| {
+                let squared: f64 = samples
+                    .iter()
+                    .enumerate()
+                    .skip(end + 2 * WINDOW)
+                    .take(WINDOW)
+                    .map(|(index, value)| {
+                        let (s, c) = (omega * (index - shift) as f64).sin_cos();
+                        (value - (sine * s + cosine * c)).powi(2)
+                    })
+                    .sum();
+                (squared / WINDOW as f64).sqrt()
+            };
+            println!(
+                "Tonphase 40 ms nach Lücke [{start}, {end}): RMS mit Lücke {:.2}, ohne Lücke {:.2}",
+                error(0),
+                error(end - start)
+            );
+            let second_offset =
+                ((i128::from(first_start) - i128::from(second_start)) * 48_000 / 10_000_000) as i64;
+            println!("Relativer Frameabstand der zweiten Aufnahme: {second_offset}");
+            for block in 0..10 {
+                let begin = end + block * WINDOW;
+                let limit = (begin + WINDOW).min(samples.len());
+                if begin >= limit {
+                    break;
+                }
+                let rms = (samples[begin..limit]
+                    .iter()
+                    .map(|value| value * value)
+                    .sum::<f64>()
+                    / (limit - begin) as f64)
+                    .sqrt();
+                let second_begin = i64::try_from(begin).unwrap() + second_offset;
+                let count = limit - begin;
+                let second_rms = usize::try_from(second_begin)
+                    .ok()
+                    .and_then(|begin| second_samples.get(begin..begin + count))
+                    .map(|block| {
+                        (block.iter().map(|value| value * value).sum::<f64>() / block.len() as f64)
+                            .sqrt()
+                    });
+                println!(
+                    "RMS nach Lücke, +{} ms: {rms:.2}, zweite Aufnahme {second_rms:?}",
+                    block * 20
+                );
+            }
+        }
+    }
 }
 
 #[test]
