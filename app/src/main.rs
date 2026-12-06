@@ -5,6 +5,10 @@ use std::path::PathBuf;
 
 mod app_log;
 #[cfg(target_os = "windows")]
+mod automatic_recording;
+#[cfg(target_os = "windows")]
+mod convert;
+#[cfg(target_os = "windows")]
 mod exclusive_webview;
 #[cfg(target_os = "windows")]
 mod flac;
@@ -30,10 +34,12 @@ const BACKGROUND: egui::Color32 = egui::Color32::from_rgb(15, 19, 25);
 const SIDEBAR: egui::Color32 = egui::Color32::from_rgb(22, 27, 35);
 const SURFACE: egui::Color32 = egui::Color32::from_rgb(35, 42, 52);
 const MUTED: egui::Color32 = egui::Color32::from_rgb(159, 172, 185);
+const TASK_PROGRESS: egui::Color32 = egui::Color32::from_rgb(34, 112, 78);
+const TASK_DONE: egui::Color32 = egui::Color32::from_rgb(110, 210, 150);
+/// Abbruchgrund, wenn der Benutzer die automatische Aufnahme beendet.
+const USER_ABORT: &str = "Vom Benutzer abgebrochen";
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(80, 211, 176);
-/// Merker in `egui::Context::data`, ob das offene Protokollfenster seine
-/// dunkle Titelleiste schon angefordert hat.
-const LOG_DARK_TITLE: &str = "protokoll_dunkle_titelleiste";
+const CAPTION_ICONS: &str = "windows_caption_icons";
 
 #[cfg(target_os = "windows")]
 fn set_window_title_bar(context: &eframe::CreationContext<'_>) -> Result<(), String> {
@@ -83,7 +89,7 @@ enum Page {
     Music,
     Tasks,
     History,
-    Tools,
+    Convert,
     Settings,
 }
 
@@ -100,6 +106,40 @@ struct TrackBoundaryObservation {
     start_received_frame: Option<u64>,
     end_received_frame: Option<u64>,
     media_origin: Option<MediaOrigin>,
+}
+
+/// Position und Dauer für die Fortschrittsanzeige der laufenden
+/// Titelbeobachtung. Nach dem Ende steht die Anzeige auf der Endposition;
+/// Positionen anderer Titel werden nicht verwendet.
+#[cfg(target_os = "windows")]
+fn track_progress(
+    observation: &TrackBoundaryObservation,
+    latest: Option<&(String, f64)>,
+) -> Option<(f64, f64)> {
+    let duration = observation.duration;
+    if !duration.is_finite() || duration <= 0.0 {
+        return None;
+    }
+    let position = match (observation.end, latest) {
+        (Some(end), _) => end,
+        (None, Some((id, position))) if *id == observation.track.id => *position,
+        (None, _) => observation.start,
+    };
+    if !position.is_finite() {
+        return None;
+    }
+    Some((position.clamp(0.0, duration), duration))
+}
+
+/// Sekunden als `m:ss` oder `h:mm:ss`.
+fn clock(seconds: f64) -> String {
+    let total = seconds.max(0.0) as u64;
+    let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -138,6 +178,292 @@ fn received_frame(started: Option<u64>, received: Option<u64>) -> Option<u64> {
         .ok()
 }
 
+/// Spaltenaufteilung der Titelauswahl: Auswahlkästchen, rechtsbündige
+/// Nummer, Cover, Titel mit Künstler darunter, Album und rechts die Dauer.
+const SELECTION_ROW_HEIGHT: f32 = 50.0;
+const SELECTION_CHECK_X: f32 = 10.0;
+const SELECTION_NUMBER_RIGHT: f32 = 56.0;
+const SELECTION_COVER_X: f32 = 66.0;
+const SELECTION_COVER_SIZE: f32 = 40.0;
+const SELECTION_TITLE_X: f32 = 116.0;
+const SELECTION_DURATION_WIDTH: f32 = 52.0;
+
+/// Linke Kante der Albumspalte und rechte Kante der Dauer.
+fn selection_columns(rect: egui::Rect) -> (f32, f32) {
+    let duration_right = rect.right() - 12.0;
+    let album_x = (rect.left() + rect.width() * 0.58)
+        .max(rect.left() + SELECTION_TITLE_X + 160.0)
+        .min(duration_right - SELECTION_DURATION_WIDTH - 80.0);
+    (album_x, duration_right)
+}
+
+/// Höchstgröße eines Coverbilds: Die Seite liefert 64 × 64 Pixel mit
+/// knapp 1 KB; alles deutlich darüber wird nicht entschlüsselt.
+const COVER_MAX_BYTES: usize = 64 * 1024;
+const COVER_MAX_SIDE: u32 = 256;
+
+fn decode_cover(bytes: &[u8]) -> Result<egui::ColorImage, String> {
+    if bytes.is_empty() || bytes.len() > COVER_MAX_BYTES {
+        return Err(format!("{} Bytes", bytes.len()));
+    }
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(COVER_MAX_SIDE);
+    limits.max_image_height = Some(COVER_MAX_SIDE);
+    limits.max_alloc = Some(4 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader
+        .decode()
+        .map_err(|error| error.to_string())?
+        .to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        size,
+        image.as_raw(),
+    ))
+}
+
+/// Einzeiliger Text, bei Überlänge mit Auslassungszeichen gekürzt.
+fn one_line(
+    painter: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat::simple(font, color),
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_width.max(0.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    painter.layout_job(job)
+}
+
+fn selection_header(ui: &mut egui::Ui) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 22.0), egui::Sense::hover());
+    let painter = ui.painter();
+    let font = egui::FontId::proportional(11.5);
+    let y = rect.center().y;
+    let (album_x, duration_right) = selection_columns(rect);
+    for (x, align, text) in [
+        (
+            rect.left() + SELECTION_NUMBER_RIGHT,
+            egui::Align2::RIGHT_CENTER,
+            "#",
+        ),
+        (
+            rect.left() + SELECTION_TITLE_X,
+            egui::Align2::LEFT_CENTER,
+            "TITEL",
+        ),
+        (album_x, egui::Align2::LEFT_CENTER, "ALBUM"),
+        (duration_right, egui::Align2::RIGHT_CENTER, "DAUER"),
+    ] {
+        painter.text(egui::pos2(x, y), align, text, font.clone(), MUTED);
+    }
+    painter.hline(
+        rect.x_range(),
+        rect.bottom(),
+        egui::Stroke::new(1.0, SURFACE),
+    );
+}
+
+/// Eine Zeile der Titelauswahl. Die ganze Zeile schaltet die Auswahl um.
+fn selection_row(
+    ui: &mut egui::Ui,
+    number: usize,
+    track: &tracks::Track,
+    details: Option<&tracks::TrackDetails>,
+    cover: Option<&egui::TextureHandle>,
+    selected: &mut bool,
+) {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, SELECTION_ROW_HEIGHT),
+        egui::Sense::click(),
+    );
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.clicked() {
+        *selected = !*selected;
+    }
+    let checked = *selected;
+    let artist = details.and_then(|details| details.artist.as_deref());
+    let album = details.and_then(|details| details.album.as_deref());
+    let duration = details.and_then(|details| details.duration.as_deref());
+    let label = match artist {
+        Some(artist) => format!("{} – {artist}", track.title),
+        None => track.title.clone(),
+    };
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, checked, &label));
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(rect, 4.0, SURFACE);
+    } else if checked {
+        painter.rect_filled(
+            rect,
+            4.0,
+            egui::Color32::from_rgba_unmultiplied(80, 211, 176, 14),
+        );
+    }
+    let y = rect.center().y;
+
+    let check = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + SELECTION_CHECK_X + 7.0, y),
+        egui::vec2(14.0, 14.0),
+    );
+    if checked {
+        painter.rect_filled(check, 3.0, ACCENT);
+        let mark = egui::Stroke::new(2.0, BACKGROUND);
+        let bend = check.center_bottom() + egui::vec2(-1.0, -3.5);
+        painter.line_segment([check.left_center() + egui::vec2(3.0, 0.0), bend], mark);
+        painter.line_segment([bend, check.right_top() + egui::vec2(-3.0, 3.5)], mark);
+    } else {
+        painter.rect_stroke(
+            check,
+            3.0,
+            egui::Stroke::new(1.0, MUTED),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    painter.text(
+        egui::pos2(rect.left() + SELECTION_NUMBER_RIGHT, y),
+        egui::Align2::RIGHT_CENTER,
+        number.to_string(),
+        egui::FontId::proportional(12.5),
+        MUTED,
+    );
+
+    let cover_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            rect.left() + SELECTION_COVER_X,
+            y - SELECTION_COVER_SIZE / 2.0,
+        ),
+        egui::vec2(SELECTION_COVER_SIZE, SELECTION_COVER_SIZE),
+    );
+    match cover {
+        Some(texture) => {
+            painter.image(
+                texture.id(),
+                cover_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        }
+        None => {
+            painter.rect_filled(cover_rect, 3.0, SURFACE);
+        }
+    }
+
+    let (album_x, duration_right) = selection_columns(rect);
+    let title_x = rect.left() + SELECTION_TITLE_X;
+    let text_width = album_x - 12.0 - title_x;
+    let strong = ui.visuals().strong_text_color();
+    let title = one_line(
+        painter,
+        &track.title,
+        egui::FontId::proportional(13.5),
+        strong,
+        text_width,
+    );
+    match artist {
+        Some(artist) => {
+            let artist = one_line(
+                painter,
+                artist,
+                egui::FontId::proportional(12.0),
+                MUTED,
+                text_width,
+            );
+            painter.galley(egui::pos2(title_x, y - 1.0 - title.size().y), title, strong);
+            painter.galley(egui::pos2(title_x, y + 1.0), artist, MUTED);
+        }
+        None => painter.galley(egui::pos2(title_x, y - title.size().y / 2.0), title, strong),
+    }
+    if let Some(album) = album {
+        let width = duration_right - SELECTION_DURATION_WIDTH - 12.0 - album_x;
+        let album = one_line(
+            painter,
+            album,
+            egui::FontId::proportional(12.5),
+            MUTED,
+            width,
+        );
+        painter.galley(egui::pos2(album_x, y - album.size().y / 2.0), album, MUTED);
+    }
+    if let Some(duration) = duration {
+        painter.text(
+            egui::pos2(duration_right, y),
+            egui::Align2::RIGHT_CENTER,
+            duration,
+            egui::FontId::proportional(12.5),
+            MUTED,
+        );
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn jpeg(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let pixels = vec![128u8; (width * height * 3) as usize];
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+            .encode(&pixels, width, height, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn cover_is_decoded_only_within_limits() {
+        assert_eq!(decode_cover(&jpeg(64, 64)).unwrap().resolution(), [64, 64]);
+        assert!(decode_cover(&jpeg(COVER_MAX_SIDE + 1, 8)).is_err());
+        assert!(decode_cover(&[]).is_err());
+        assert!(decode_cover(&[0xff, 0xd8, 0xff, 0x00]).is_err());
+        assert!(decode_cover(&vec![0u8; COVER_MAX_BYTES + 1]).is_err());
+        // PNG-Daten gelten nicht als Cover.
+        let mut png = Vec::new();
+        image::RgbImage::new(4, 4)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert!(decode_cover(&png).is_err());
+    }
+
+    #[test]
+    fn columns_stay_in_order_for_narrow_and_wide_windows() {
+        for width in [420.0, 700.0, 1400.0] {
+            let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, 50.0));
+            let (album_x, duration_right) = selection_columns(rect);
+            assert!(album_x > SELECTION_TITLE_X, "{width}");
+            assert!(
+                album_x < duration_right - SELECTION_DURATION_WIDTH,
+                "{width}"
+            );
+        }
+    }
+}
+
+/// Löschvorgang, der noch auf die Entscheidung im Dialog wartet.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Debug, PartialEq)]
+enum DeleteRequest {
+    /// Eine oder mehrere Aufgaben, nach Titel-ID.
+    Tasks(Vec<String>),
+    /// Ein Verlaufseintrag, erkannt an seiner Datei im Verlaufsordner.
+    HistoryEntry(PathBuf),
+    /// Der gesamte Verlauf.
+    History,
+}
+
 struct AudioLibraryApp {
     page: Page,
     logbook: app_log::Logbook,
@@ -146,13 +472,44 @@ struct AudioLibraryApp {
     screenshot_requested: bool,
     detected_tracks: Vec<tracks::Track>,
     tasks: Vec<tracks::Track>,
+    /// In der Aufgabenliste angehakte Titel-IDs.
+    task_selection: std::collections::HashSet<String>,
     #[cfg(target_os = "windows")]
     tasks_load_error: Option<String>,
+    #[cfg(target_os = "windows")]
+    task_outputs_path: Option<PathBuf>,
+    #[cfg(target_os = "windows")]
+    task_outputs: task_store::Outputs,
+    #[cfg(target_os = "windows")]
+    task_outputs_error: Option<String>,
+    #[cfg(target_os = "windows")]
+    task_aborts_path: Option<PathBuf>,
+    #[cfg(target_os = "windows")]
+    task_aborts: task_store::Aborts,
+    #[cfg(target_os = "windows")]
+    task_aborts_error: Option<String>,
+    /// Laufzeiten der vorgemerkten Titel; `None` als Pfad, wenn die Datei
+    /// nicht gelesen werden konnte und deshalb nicht überschrieben wird.
+    #[cfg(target_os = "windows")]
+    task_durations_path: Option<PathBuf>,
+    #[cfg(target_os = "windows")]
+    task_durations: task_store::Durations,
     #[cfg(target_os = "windows")]
     history: Vec<history_store::Entry>,
     #[cfg(target_os = "windows")]
     history_error: Option<String>,
+    #[cfg(target_os = "windows")]
+    delete_request: Option<DeleteRequest>,
+    #[cfg(target_os = "windows")]
+    history_status: String,
+    #[cfg(target_os = "windows")]
+    convert_page: convert::ConvertPage,
     selection: Vec<(tracks::Track, bool)>,
+    /// Künstler, Album und Dauer der Auswahl, nach Titel-ID.
+    selection_details: std::collections::HashMap<String, tracks::TrackDetails>,
+    /// Entschlüsselte Coverbilder, die beim nächsten Zeichnen zu Texturen werden.
+    selection_cover_images: Vec<(String, egui::ColorImage)>,
+    selection_covers: std::collections::HashMap<String, egui::TextureHandle>,
     selection_open: bool,
     analysis_id: u32,
     analysis_started: Option<std::time::Instant>,
@@ -188,6 +545,8 @@ struct AudioLibraryApp {
     #[cfg(target_os = "windows")]
     process_recording: Option<process_loopback::ProcessRecording>,
     #[cfg(target_os = "windows")]
+    automatic_recording: Option<automatic_recording::Run>,
+    #[cfg(target_os = "windows")]
     process_recording_path: Option<PathBuf>,
     #[cfg(target_os = "windows")]
     process_recording_started: Option<u64>,
@@ -198,6 +557,8 @@ struct AudioLibraryApp {
     #[cfg(target_os = "windows")]
     conversion: Option<std::sync::mpsc::Receiver<Result<loopback::RecordingSummary, String>>>,
     #[cfg(target_os = "windows")]
+    conversion_warning: Option<String>,
+    #[cfg(target_os = "windows")]
     playing_title: Option<String>,
     #[cfg(target_os = "windows")]
     current_track: Option<tracks::Track>,
@@ -207,6 +568,14 @@ struct AudioLibraryApp {
     track_boundary: Option<TrackBoundaryObservation>,
     #[cfg(target_os = "windows")]
     previous_track_boundary: Option<TrackBoundaryObservation>,
+    /// Zuletzt gemeldete Wiedergabeposition (Titel-ID, Sekunden); nur für
+    /// die Fortschrittsanzeige.
+    #[cfg(target_os = "windows")]
+    media_progress: Option<(String, f64)>,
+    /// Abbruchgrund je Titel-ID für die Anzeige in der Aufgabenliste; wird
+    /// nicht gespeichert.
+    #[cfg(target_os = "windows")]
+    task_errors: std::collections::HashMap<String, String>,
     #[cfg(target_os = "windows")]
     output_folder: Option<PathBuf>,
     #[cfg(target_os = "windows")]
@@ -225,6 +594,25 @@ struct AudioLibraryApp {
 
 impl AudioLibraryApp {
     fn configure_style(ctx: &egui::Context) {
+        let system_icons = std::env::var_os("WINDIR").and_then(|windows_dir| {
+            let fonts = PathBuf::from(windows_dir).join("Fonts");
+            ["SegoeIcons.ttf", "segmdl2.ttf"]
+                .iter()
+                .find_map(|name| std::fs::read(fonts.join(name)).ok())
+        });
+        if let Some(bytes) = system_icons {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                CAPTION_ICONS.to_owned(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            fonts.families.insert(
+                egui::FontFamily::Name(CAPTION_ICONS.into()),
+                vec![CAPTION_ICONS.to_owned()],
+            );
+            ctx.set_fonts(fonts);
+            ctx.data_mut(|data| data.insert_temp(egui::Id::unique(CAPTION_ICONS), true));
+        }
         ctx.set_theme(egui::Theme::Dark);
         let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
         style.visuals = egui::Visuals::dark();
@@ -287,6 +675,43 @@ impl AudioLibraryApp {
             ),
         };
         #[cfg(target_os = "windows")]
+        let (task_outputs_path, task_outputs, task_outputs_error) = match task_store::outputs_path()
+            .and_then(|path| task_store::load_outputs(&path).map(|outputs| (path, outputs)))
+        {
+            Ok((path, outputs)) => (Some(path), outputs, None),
+            Err(error) => (
+                None,
+                task_store::Outputs::new(),
+                Some(format!(
+                    "Aufgabenausgaben konnten nicht geladen werden: {error}"
+                )),
+            ),
+        };
+        #[cfg(target_os = "windows")]
+        let (task_aborts_path, task_aborts, task_aborts_error) = match task_store::aborts_path()
+            .and_then(|path| task_store::load_aborts(&path).map(|aborts| (path, aborts)))
+        {
+            Ok((path, aborts)) => (Some(path), aborts, None),
+            Err(error) => {
+                let message = format!("Abbruchdiagnosen konnten nicht geladen werden: {error}");
+                app_log::info(app_log::Area::Tasks, &message);
+                (None, task_store::Aborts::new(), Some(message))
+            }
+        };
+        #[cfg(target_os = "windows")]
+        let (task_durations_path, task_durations) = match task_store::durations_path()
+            .and_then(|path| task_store::load_durations(&path).map(|durations| (path, durations)))
+        {
+            Ok((path, durations)) => (Some(path), durations),
+            Err(error) => {
+                app_log::info(
+                    app_log::Area::Tasks,
+                    format!("Laufzeiten der Aufgaben konnten nicht geladen werden: {error}"),
+                );
+                (None, task_store::Durations::new())
+            }
+        };
+        #[cfg(target_os = "windows")]
         let (history, history_error) = match history_store::load() {
             Ok(history) => (history, None),
             Err(error) => (
@@ -318,6 +743,9 @@ impl AudioLibraryApp {
                 Some(error) => app_log::info(Area::Tasks, error),
                 None => app_log::info(Area::Tasks, format!("{} Aufgaben geladen", tasks.len())),
             }
+            if let Some(error) = &task_outputs_error {
+                app_log::info(Area::Tasks, error);
+            }
             match &history_error {
                 Some(error) => app_log::info(Area::History, error),
                 None => app_log::debug(
@@ -335,13 +763,39 @@ impl AudioLibraryApp {
             screenshot_requested: false,
             detected_tracks: Vec::new(),
             tasks,
+            task_selection: std::collections::HashSet::new(),
             #[cfg(target_os = "windows")]
             tasks_load_error,
+            #[cfg(target_os = "windows")]
+            task_outputs_path,
+            #[cfg(target_os = "windows")]
+            task_outputs,
+            #[cfg(target_os = "windows")]
+            task_outputs_error,
+            #[cfg(target_os = "windows")]
+            task_aborts_path,
+            #[cfg(target_os = "windows")]
+            task_aborts,
+            #[cfg(target_os = "windows")]
+            task_aborts_error,
+            #[cfg(target_os = "windows")]
+            task_durations_path,
+            #[cfg(target_os = "windows")]
+            task_durations,
             #[cfg(target_os = "windows")]
             history,
             #[cfg(target_os = "windows")]
             history_error,
+            #[cfg(target_os = "windows")]
+            delete_request: None,
+            #[cfg(target_os = "windows")]
+            history_status: String::new(),
+            #[cfg(target_os = "windows")]
+            convert_page: convert::ConvertPage::default(),
             selection: Vec::new(),
+            selection_details: std::collections::HashMap::new(),
+            selection_cover_images: Vec::new(),
+            selection_covers: std::collections::HashMap::new(),
             selection_open: false,
             analysis_id: 0,
             analysis_started: None,
@@ -375,6 +829,8 @@ impl AudioLibraryApp {
             #[cfg(target_os = "windows")]
             process_recording: None,
             #[cfg(target_os = "windows")]
+            automatic_recording: None,
+            #[cfg(target_os = "windows")]
             process_recording_path: None,
             #[cfg(target_os = "windows")]
             process_recording_started: None,
@@ -385,6 +841,8 @@ impl AudioLibraryApp {
             #[cfg(target_os = "windows")]
             conversion: None,
             #[cfg(target_os = "windows")]
+            conversion_warning: None,
+            #[cfg(target_os = "windows")]
             playing_title: None,
             #[cfg(target_os = "windows")]
             current_track: None,
@@ -394,6 +852,10 @@ impl AudioLibraryApp {
             track_boundary: None,
             #[cfg(target_os = "windows")]
             previous_track_boundary: None,
+            #[cfg(target_os = "windows")]
+            media_progress: None,
+            #[cfg(target_os = "windows")]
+            task_errors: Default::default(),
             #[cfg(target_os = "windows")]
             output_folder,
             #[cfg(target_os = "windows")]
@@ -451,7 +913,7 @@ impl AudioLibraryApp {
                     (Page::Music, "Musik"),
                     (Page::Tasks, "Aufgaben"),
                     (Page::History, "Verlauf"),
-                    (Page::Tools, "Werkzeuge"),
+                    (Page::Convert, "Konvertierung"),
                 ] {
                     let selected = self.page == page;
                     if ui
@@ -522,7 +984,7 @@ impl AudioLibraryApp {
                             Page::Music => "Amazon Music Webplayer",
                             Page::Tasks => "Aufgaben",
                             Page::History => "Verlauf",
-                            Page::Tools => "Werkzeuge",
+                            Page::Convert => "Konvertierung",
                             Page::Settings => "Einstellungen",
                         })
                         .size(16.0)
@@ -551,7 +1013,7 @@ impl AudioLibraryApp {
                         let status = if self.recording.is_some() || self.process_recording.is_some()
                         {
                             "Aufnahme aktiv"
-                        } else if self.conversion.is_some() {
+                        } else if self.conversion.is_some() || self.convert_page.running() {
                             "Konvertierung läuft"
                         } else {
                             "Bereit"
@@ -576,7 +1038,7 @@ impl AudioLibraryApp {
                 Page::Music => self.render_music(ui),
                 Page::Tasks => self.render_tasks(ui),
                 Page::History => self.render_history(ui),
-                Page::Tools => Self::render_tools(ui),
+                Page::Convert => self.render_convert(ui),
                 Page::Settings => self.render_settings(ui),
             });
     }
@@ -609,23 +1071,6 @@ impl AudioLibraryApp {
                         #[cfg(target_os = "windows")]
                         self.render_webplayer_recording_button(ui, true);
                         self.render_recognition_toggle(ui);
-                        #[cfg(target_os = "windows")]
-                        if ui
-                            .add_enabled(
-                                self.recording.is_none()
-                                    && self.process_recording.is_none()
-                                    && self.conversion.is_none(),
-                                egui::Button::new(if self.recording_profile.is_some() {
-                                    "Normalprofil"
-                                } else {
-                                    "Aufnahmeprofil"
-                                }),
-                            )
-                            .on_hover_text("Wechselt das Webplayer-Profil und beendet die aktuelle Wiedergabe. Im Aufnahmeprofil kann eine Anmeldung nötig sein.")
-                            .clicked()
-                        {
-                            self.switch_recording_profile();
-                        }
                     });
                 });
             });
@@ -684,56 +1129,6 @@ impl AudioLibraryApp {
         let _ = action;
     }
 
-    #[cfg(target_os = "windows")]
-    fn switch_recording_profile(&mut self) {
-        let profile = if self.recording_profile.is_none() {
-            match output_folder::app_data_dir()
-                .and_then(|base| recording_profile::RecordingProfile::acquire(&base))
-            {
-                Ok(profile) => Some(profile),
-                Err(error) => {
-                    self.track_status =
-                        format!("Aufnahmeprofil konnte nicht geöffnet werden: {error}");
-                    app_log::info(app_log::Area::Webplayer, &self.track_status);
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        self.webview = None;
-        self.webview_context = None;
-        self.pending_recording_environment = None;
-        self.recording_environment = None;
-        (self.track_sender, self.track_receiver) = std::sync::mpsc::channel();
-        self.recording_profile = profile;
-        self.webview_error = None;
-        self.playing_title = None;
-        self.current_track = None;
-        self.playback_state = None;
-        self.track_boundary = None;
-        self.previous_track_boundary = None;
-        self.detected_tracks.clear();
-        self.analysis_started = None;
-        self.selection.clear();
-        self.selection_open = false;
-        self.analysis_error.clear();
-        self.recognition_needs_sync = true;
-        self.track_status = if self.recording_profile.is_some() {
-            "Separates Aufnahmeprofil ausgewählt. Webplayer wird geöffnet; die automatische Aufnahme ist noch nicht verfügbar.".into()
-        } else {
-            "Normaler Webplayer geöffnet.".into()
-        };
-        app_log::info(
-            app_log::Area::Webplayer,
-            if self.recording_profile.is_some() {
-                "Profilwechsel: separates Aufnahmeprofil"
-            } else {
-                "Profilwechsel: normaler Webplayer"
-            },
-        );
-    }
-
     fn start_analysis(&mut self) {
         self.analysis_id = self.analysis_id.wrapping_add(1);
         self.selection.clear();
@@ -773,7 +1168,7 @@ impl AudioLibraryApp {
         }
     }
 
-    fn render_tasks(&self, ui: &mut egui::Ui) {
+    fn render_tasks(&mut self, ui: &mut egui::Ui) {
         #[cfg(target_os = "windows")]
         if let Some(error) = &self.tasks_load_error {
             ui.heading("Aufgaben");
@@ -789,12 +1184,35 @@ impl AudioLibraryApp {
             return;
         }
         ui.heading("Aufgaben");
-        ui.label(
-            egui::RichText::new(
-                "Automatische Aufnahme blockiert: Webplayer-Audioisolation und vollständige Titelgrenzen sind noch nicht nachgewiesen.",
-            )
-            .color(MUTED),
-        );
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(error) = &self.task_outputs_error {
+                ui.label(egui::RichText::new(error).color(egui::Color32::LIGHT_RED));
+            }
+            if let Some(error) = &self.task_aborts_error {
+                ui.label(egui::RichText::new(error).color(egui::Color32::LIGHT_RED));
+            }
+            if self.automatic_recording.is_some() {
+                if ui.button("Automatische Aufnahme abbrechen").clicked() {
+                    self.abort_automatic_recording(USER_ABORT);
+                }
+            } else if ui.button("Aufgaben aufnehmen").clicked() {
+                self.start_automatic_recording(None);
+            }
+            if self.automatic_recording.is_none()
+                && self
+                    .tasks
+                    .iter()
+                    .any(|track| self.task_outputs.contains_key(&track.id))
+                && ui.button("Aufgenommene Titel erneut vormerken").clicked()
+            {
+                self.retry_unverified_tasks();
+            }
+        }
+        ui.label(egui::RichText::new("Titelgrenzen sind nicht samplegenau geprüft.").color(MUTED));
+        if !self.track_status.is_empty() {
+            ui.label(&self.track_status);
+        }
         #[cfg(target_os = "windows")]
         ui.label(
             egui::RichText::new(format!(
@@ -889,41 +1307,414 @@ impl AudioLibraryApp {
             }
         }
         ui.separator();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for track in &self.tasks {
-                Self::render_task_row(ui, track);
+        #[cfg(target_os = "windows")]
+        let mut start = None;
+        #[cfg(target_os = "windows")]
+        let mut reset: Option<String> = None;
+        let mut remove: Option<Vec<String>> = None;
+        #[cfg(target_os = "windows")]
+        let removable = self.automatic_recording.is_none();
+        #[cfg(not(target_os = "windows"))]
+        let removable = true;
+        let tasks = &self.tasks;
+        self.task_selection
+            .retain(|id| tasks.iter().any(|track| &track.id == id));
+        #[cfg(target_os = "windows")]
+        self.task_errors
+            .retain(|id, _| tasks.iter().any(|track| &track.id == id));
+        let selected = self.task_selection.len();
+        // Fortschritt der Zeile, deren Titel gerade läuft und aufgenommen wird.
+        #[cfg(target_os = "windows")]
+        let recorded = self.recorded_track_progress();
+        #[cfg(not(target_os = "windows"))]
+        let recorded: Option<(String, f64, f64)> = None;
+        if recorded.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        ui.horizontal(|ui| {
+            let mut all = selected == self.tasks.len();
+            if ui
+                .add_enabled(removable, egui::Checkbox::new(&mut all, "Alle auswählen"))
+                .changed()
+            {
+                self.task_selection = if all {
+                    self.tasks.iter().map(|track| track.id.clone()).collect()
+                } else {
+                    Default::default()
+                };
+            }
+            if ui
+                .add_enabled(
+                    removable && selected > 0,
+                    egui::Button::new(format!("Auswahl entfernen ({selected})")),
+                )
+                .clicked()
+            {
+                remove = Some(
+                    self.tasks
+                        .iter()
+                        .filter(|track| self.task_selection.contains(&track.id))
+                        .map(|track| track.id.clone())
+                        .collect(),
+                );
+            }
+            if ui
+                .add_enabled(removable, egui::Button::new("Alle entfernen"))
+                .clicked()
+            {
+                remove = Some(self.tasks.iter().map(|track| track.id.clone()).collect());
             }
         });
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for track in &self.tasks {
+                #[cfg(target_os = "windows")]
+                let output = self.task_outputs.get(&track.id);
+                #[cfg(not(target_os = "windows"))]
+                let output: Option<&PathBuf> = None;
+                ui.horizontal(|ui| {
+                    let mut checked = self.task_selection.contains(&track.id);
+                    if ui
+                        .add_enabled(removable, egui::Checkbox::without_text(&mut checked))
+                        .changed()
+                    {
+                        if checked {
+                            self.task_selection.insert(track.id.clone());
+                        } else {
+                            self.task_selection.remove(&track.id);
+                        }
+                    }
+                    #[cfg(target_os = "windows")]
+                    if ui
+                        .add_enabled(
+                            output.is_none() && self.automatic_recording.is_none(),
+                            egui::Button::new("Aufnehmen"),
+                        )
+                        .clicked()
+                    {
+                        start = Some(track.id.clone());
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        let resettable = output.is_some()
+                            || self.task_errors.contains_key(&track.id)
+                            || self.task_aborts.contains_key(&track.id);
+                        let hint = if !removable {
+                            "Während der automatischen Aufnahme nicht möglich"
+                        } else if resettable {
+                            "Wieder auf „Vorgemerkt“ setzen; vorhandene Dateien bleiben erhalten"
+                        } else {
+                            "Die Aufgabe ist bereits vorgemerkt"
+                        };
+                        if ui
+                            .add_enabled(removable && resettable, egui::Button::new("Zurücksetzen"))
+                            .on_hover_text(hint)
+                            .on_disabled_hover_text(hint)
+                            .clicked()
+                        {
+                            reset = Some(track.id.clone());
+                        }
+                    }
+                    let hint = if removable {
+                        "Aufgabe entfernen"
+                    } else {
+                        "Während der automatischen Aufnahme nicht möglich"
+                    };
+                    if ui
+                        .add_enabled(removable, egui::Button::new("Entfernen"))
+                        .on_hover_text(hint)
+                        .on_disabled_hover_text(hint)
+                        .clicked()
+                    {
+                        remove = Some(vec![track.id.clone()]);
+                    }
+                    let progress = recorded
+                        .as_ref()
+                        .filter(|(id, _, _)| *id == track.id)
+                        .map(|(_, position, duration)| (*position, *duration));
+                    #[cfg(target_os = "windows")]
+                    let error = self.task_errors.get(&track.id).map(String::as_str);
+                    #[cfg(not(target_os = "windows"))]
+                    let error: Option<&str> = None;
+                    #[cfg(target_os = "windows")]
+                    let diagnosis = self.task_aborts.get(&track.id).filter(|_| {
+                        output.is_none()
+                            && error.is_none()
+                            && self
+                                .automatic_recording
+                                .as_ref()
+                                .is_none_or(|run| run.track().id != track.id)
+                    });
+                    #[cfg(target_os = "windows")]
+                    let diagnosis =
+                        diagnosis.map(|abort| (abort.summary(), abort.details(&track.id)));
+                    #[cfg(not(target_os = "windows"))]
+                    let diagnosis = None;
+                    #[cfg(target_os = "windows")]
+                    let length = self.task_durations.get(&track.id).copied();
+                    #[cfg(not(target_os = "windows"))]
+                    let length = None;
+                    Self::render_task_row(ui, track, output, length, progress, error, diagnosis);
+                });
+            }
+        });
+        #[cfg(target_os = "windows")]
+        if let Some(id) = start {
+            self.start_automatic_recording(Some(&id));
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(id) = reset {
+            self.reset_task(&id);
+        }
+        if let Some(ids) = remove {
+            // Mehrere Aufgaben oder eine mit vorhandener Ausgabe gehen über
+            // den Dialog; eine einzelne vorgemerkte Aufgabe wird direkt entfernt.
+            #[cfg(target_os = "windows")]
+            if ids.len() > 1 || ids.iter().any(|id| self.task_outputs.contains_key(id)) {
+                self.delete_request = Some(DeleteRequest::Tasks(ids));
+                return;
+            }
+            self.remove_tasks(&ids, false);
+        }
     }
 
-    fn render_task_row(ui: &mut egui::Ui, track: &tracks::Track) -> egui::Response {
-        egui::Frame::default()
-            .fill(SURFACE)
+    /// Nimmt Titel aus der Aufgabenliste. Bereits erzeugte Ausgabedateien
+    /// werden nur mit `with_audio` gelöscht, sonst verfällt nur ihr Status.
+    /// Lässt sich eine Datei nicht löschen, bleibt ihre Aufgabe bestehen.
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+    fn remove_tasks(&mut self, ids: &[String], with_audio: bool) {
+        #[cfg(target_os = "windows")]
+        {
+            if self.automatic_recording.is_some() {
+                self.track_status =
+                    "Aufgaben können während der automatischen Aufnahme nicht entfernt werden."
+                        .into();
+                app_log::info(app_log::Area::Tasks, &self.track_status);
+                return;
+            }
+            if let Some(error) = &self.tasks_load_error {
+                self.track_status = format!("{error} Es wurde nichts entfernt.");
+                app_log::info(app_log::Area::Tasks, &self.track_status);
+                return;
+            }
+        }
+        let mut targets: Vec<&String> = ids
+            .iter()
+            .filter(|id| self.tasks.iter().any(|track| &track.id == *id))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        #[allow(unused_mut)]
+        let mut notes: Vec<String> = Vec::new();
+        #[cfg(target_os = "windows")]
+        if with_audio {
+            let mut deleted = 0;
+            let mut missing = 0;
+            let mut failed = Vec::new();
+            for id in &targets {
+                let Some(output) = self.task_outputs.get(*id) else {
+                    continue;
+                };
+                match history_store::remove_audio_file(output) {
+                    Ok(true) => deleted += 1,
+                    Ok(false) => missing += 1,
+                    Err(error) => {
+                        failed.push((*id).clone());
+                        app_log::info(
+                            app_log::Area::Tasks,
+                            format!(
+                                "Audiodatei {} konnte nicht gelöscht werden: {error}",
+                                output.display()
+                            ),
+                        );
+                    }
+                }
+            }
+            targets.retain(|id| !failed.contains(id));
+            notes.push(format!("{deleted} Audiodatei(en) gelöscht"));
+            if missing > 0 {
+                notes.push(format!("{missing} war(en) nicht mehr vorhanden"));
+            }
+            if !failed.is_empty() {
+                notes.push(format!(
+                    "{} Aufgabe(n) bleiben, weil ihre Audiodatei nicht gelöscht werden konnte (siehe Protokoll)",
+                    failed.len()
+                ));
+            }
+        }
+        let updated: Vec<tracks::Track> = self
+            .tasks
+            .iter()
+            .filter(|track| !targets.contains(&&track.id))
+            .cloned()
+            .collect();
+        let removed = self.tasks.len() - updated.len();
+        #[cfg(target_os = "windows")]
+        {
+            if let Err(error) = task_store::save(&updated) {
+                self.track_status =
+                    format!("Aufgabenliste konnte nicht gespeichert werden: {error}");
+                app_log::info(app_log::Area::Tasks, &self.track_status);
+                return;
+            }
+            if targets.iter().any(|id| self.task_outputs.contains_key(*id)) {
+                let mut outputs = self.task_outputs.clone();
+                outputs.retain(|id, _| !targets.contains(&id));
+                let saved = self
+                    .task_outputs_path
+                    .as_ref()
+                    .ok_or_else(|| "Aufgabenstatus ist nicht verfügbar".to_owned())
+                    .and_then(|path| {
+                        task_store::save_outputs(path, &outputs).map_err(|error| error.to_string())
+                    });
+                match saved {
+                    Ok(()) => self.task_outputs = outputs,
+                    Err(error) => app_log::info(
+                        app_log::Area::Tasks,
+                        format!("Aufgabenstatus konnte nicht gespeichert werden: {error}"),
+                    ),
+                }
+            }
+            let before = self.task_aborts.len();
+            self.task_aborts.retain(|id, _| !targets.contains(&id));
+            if self.task_aborts.len() != before {
+                self.save_task_aborts();
+            }
+            let before = self.task_durations.len();
+            self.task_durations.retain(|id, _| !targets.contains(&id));
+            let changed = self.task_durations.len() != before;
+            self.save_task_durations(changed);
+        }
+        let removed_ids: Vec<String> = targets.iter().map(|id| (*id).clone()).collect();
+        self.tasks = updated;
+        for id in &removed_ids {
+            self.task_selection.remove(id);
+        }
+        let mut status = format!("{removed} Aufgabe(n) entfernt");
+        for note in notes {
+            status.push_str(", ");
+            status.push_str(&note);
+        }
+        status.push('.');
+        self.track_status = status;
+        app_log::info(app_log::Area::Tasks, &self.track_status);
+        app_log::debug(
+            app_log::Area::Tasks,
+            format!("Entfernte Titel-IDs: {}", removed_ids.join(", ")),
+        );
+    }
+
+    /// Zeichnet eine Aufgabenzeile. Hinter dem Titel steht in Klammern die
+    /// bekannte Laufzeit (`length`, Sekunden). `progress` (Abspielposition und
+    /// Dauer) füllt den Zeilengrund von links grün, solange der Titel gerade
+    /// aufgenommen wird; dann stehen beide Zeiten in der Klammer. Rechts steht
+    /// „Aufgenommen“ (Ausgabe vorhanden), „Fehler“, der Abbruchgrund oder
+    /// „Vorgemerkt“.
+    fn render_task_row(
+        ui: &mut egui::Ui,
+        track: &tracks::Track,
+        output: Option<&PathBuf>,
+        length: Option<f64>,
+        progress: Option<(f64, f64)>,
+        error: Option<&str>,
+        diagnosis: Option<(&str, String)>,
+    ) -> egui::Response {
+        let recording = progress.is_some();
+        let times = match (progress, length) {
+            (Some((position, duration)), _) => Some(format!(
+                "{} ({} von {})",
+                track.title,
+                clock(position),
+                clock(duration)
+            )),
+            (None, Some(length)) => Some(format!("{} ({})", track.title, clock(length))),
+            (None, None) => None,
+        };
+        let progress = progress.map(|(position, duration)| (position / duration) as f32);
+        // Der Grund wird nach dem Inhalt gesetzt, liegt aber dahinter.
+        let background = ui.painter().add(egui::Shape::Noop);
+        let response = egui::Frame::default()
             .corner_radius(7)
             .inner_margin(egui::Margin::symmetric(12, 5))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let spacing = ui.spacing().item_spacing.x;
-                    let status_width = (ui.available_width() - spacing).clamp(0.0, 100.0);
-                    let title_width = (ui.available_width() - spacing - status_width).max(0.0);
-                    ui.add_sized(
-                        [title_width, 28.0],
-                        egui::Label::new(egui::RichText::new(&track.title).strong()).truncate(),
-                    )
-                    .on_hover_text(&track.title);
-                    ui.add_sized(
-                        [status_width, 28.0],
-                        egui::Label::new(egui::RichText::new("Vorgemerkt").color(MUTED))
-                            .truncate()
-                            .halign(egui::Align::RIGHT),
-                    );
+                // Die Zeile steht in der Aufgabenliste in einer waagerechten
+                // Anordnung; der Inhalt bekommt deshalb eine eigene Zeile.
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        let spacing = ui.spacing().item_spacing.x;
+                        // Abbruchgründe sind länger als die übrigen Zustände.
+                        let wide = progress.is_none()
+                            && output.is_none()
+                            && (error == Some(USER_ABORT)
+                                || (error.is_none() && diagnosis.is_some()));
+                        let status_max = if wide { 240.0 } else { 100.0 };
+                        let status_width = (ui.available_width() - spacing).clamp(0.0, status_max);
+                        let title_width = (ui.available_width() - spacing - status_width).max(0.0);
+                        // Während der Aufnahme gibt es keinen Hinweistext; sonst
+                        // zeigt er den vollen Titel, falls er abgeschnitten ist.
+                        let title = ui.add_sized(
+                            [title_width, 28.0],
+                            egui::Label::new(
+                                egui::RichText::new(times.as_deref().unwrap_or(&track.title))
+                                    .strong(),
+                            )
+                            .truncate(),
+                        );
+                        if !recording {
+                            title.on_hover_text(times.as_deref().unwrap_or(&track.title));
+                        }
+                        let (label, hint) = match (progress, output, error) {
+                            (Some(fraction), _, _) => (
+                                egui::RichText::new(format!("Aufnahme {:.0} %", fraction * 100.0))
+                                    .strong(),
+                                None,
+                            ),
+                            (None, Some(path), _) => (
+                                egui::RichText::new("Aufgenommen").color(TASK_DONE),
+                                Some(format!("Ausgabe: {}", path.display())),
+                            ),
+                            (None, None, Some(USER_ABORT)) => {
+                                (egui::RichText::new(USER_ABORT).color(MUTED), None)
+                            }
+                            (None, None, Some(reason)) => (
+                                egui::RichText::new("Fehler").color(egui::Color32::LIGHT_RED),
+                                Some(reason.to_owned()),
+                            ),
+                            (None, None, None) => match &diagnosis {
+                                Some((reason, details)) => (
+                                    egui::RichText::new(*reason).color(egui::Color32::LIGHT_RED),
+                                    Some(details.clone()),
+                                ),
+                                None => (egui::RichText::new("Vorgemerkt").color(MUTED), None),
+                            },
+                        };
+                        let response = ui.add_sized(
+                            [status_width, 28.0],
+                            egui::Label::new(label)
+                                .truncate()
+                                .halign(egui::Align::RIGHT),
+                        );
+                        if let Some(hint) = hint {
+                            response.on_hover_text(hint);
+                        }
+                    });
                 });
             })
-            .response
+            .response;
+        let rect = response.rect;
+        let mut shapes = vec![egui::Shape::rect_filled(rect, 7, SURFACE)];
+        if let Some(fraction) = progress {
+            let mut filled = rect;
+            filled.set_width(rect.width() * fraction.clamp(0.0, 1.0));
+            shapes.push(egui::Shape::rect_filled(filled, 7, TASK_PROGRESS));
+        }
+        ui.painter().set(background, egui::Shape::Vec(shapes));
+        response
     }
 
-    fn render_history(&self, ui: &mut egui::Ui) {
+    fn render_history(&mut self, ui: &mut egui::Ui) {
         #[cfg(target_os = "windows")]
         {
             if let Some(error) = &self.history_error {
@@ -933,10 +1724,21 @@ impl AudioLibraryApp {
             }
             if !self.history.is_empty() {
                 ui.heading("Verlauf");
-                ui.label(egui::RichText::new("Abgeschlossene Aufnahmen").color(MUTED));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Abgeschlossene Aufnahmen").color(MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Verlauf leeren").clicked() {
+                            self.delete_request = Some(DeleteRequest::History);
+                        }
+                    });
+                });
+                if !self.history_status.is_empty() {
+                    ui.label(&self.history_status);
+                }
                 ui.separator();
                 let query = self.search.trim().to_lowercase();
                 let mut count = 0;
+                let mut remove = None;
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for entry in &self.history {
                         let name = entry
@@ -949,7 +1751,17 @@ impl AudioLibraryApp {
                         }
                         count += 1;
                         ui.group(|ui| {
-                            ui.label(egui::RichText::new(name).strong());
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(name).strong());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button("Entfernen").clicked() {
+                                            remove = Some(entry.file.clone());
+                                        }
+                                    },
+                                );
+                            });
                             ui.label(entry.path.display().to_string());
                             ui.label(
                                 egui::RichText::new(format!(
@@ -972,6 +1784,9 @@ impl AudioLibraryApp {
                 if count == 0 {
                     ui.label("Keine passenden Aufnahmen.");
                 }
+                if let Some(file) = remove {
+                    self.delete_request = Some(DeleteRequest::HistoryEntry(file));
+                }
                 return;
             }
         }
@@ -980,6 +1795,218 @@ impl AudioLibraryApp {
             "Noch kein Verlauf",
             "Abgeschlossene Vorgänge werden hier angezeigt.",
         );
+    }
+
+    fn render_convert(&mut self, ui: &mut egui::Ui) {
+        #[cfg(target_os = "windows")]
+        {
+            let recording = self.recording.is_some()
+                || self.process_recording.is_some()
+                || self.automatic_recording.is_some();
+            self.convert_page
+                .show(ui, self.output_folder.as_deref(), recording, MUTED);
+        }
+        #[cfg(not(target_os = "windows"))]
+        Self::render_empty_state(
+            ui,
+            "Konvertierung",
+            "Die Umwandlung ist nur unter Windows verfügbar.",
+        );
+    }
+
+    /// Entfernt einen Verlaufseintrag (`only`) oder alle. Mit `with_audio`
+    /// wird vorher die Aufnahme gelöscht; scheitert das, bleibt der Eintrag
+    /// stehen, damit die Datei weiter auffindbar ist.
+    #[cfg(target_os = "windows")]
+    fn remove_history(&mut self, only: Option<&std::path::Path>, with_audio: bool) {
+        let mut kept = Vec::new();
+        let mut removed = 0;
+        let mut audio_removed = 0;
+        let mut audio_missing = 0;
+        let mut errors = Vec::new();
+        for entry in std::mem::take(&mut self.history) {
+            if only.is_some_and(|file| file != entry.file) {
+                kept.push(entry);
+                continue;
+            }
+            if with_audio {
+                match history_store::remove_audio_file(&entry.path) {
+                    Ok(true) => audio_removed += 1,
+                    Ok(false) => audio_missing += 1,
+                    Err(error) => {
+                        errors.push(format!("{}: {error}", entry.path.display()));
+                        kept.push(entry);
+                        continue;
+                    }
+                }
+            }
+            match history_store::remove(&entry) {
+                Ok(()) => removed += 1,
+                Err(error) => {
+                    errors.push(format!("{}: {error}", entry.file.display()));
+                    kept.push(entry);
+                }
+            }
+        }
+        self.history = kept;
+        let mut status = format!("{removed} Verlaufseintrag/-einträge entfernt");
+        if with_audio {
+            status.push_str(&format!(", {audio_removed} Audiodatei(en) gelöscht"));
+            if audio_missing > 0 {
+                status.push_str(&format!(", {audio_missing} war(en) nicht mehr vorhanden"));
+            }
+        } else {
+            status.push_str(", Audiodateien bleiben erhalten");
+        }
+        status.push('.');
+        if let Some(first) = errors.first() {
+            status.push_str(&format!(" {} Fehler, zuerst: {first}", errors.len()));
+        }
+        self.history_status = status;
+        app_log::info(app_log::Area::History, &self.history_status);
+        for error in errors.iter().skip(1) {
+            app_log::debug(app_log::Area::History, error);
+        }
+    }
+
+    /// Fragt nach, was gelöscht werden soll: nur der Eintrag oder auch die
+    /// Aufnahme. Ohne Entscheidung passiert nichts.
+    #[cfg(target_os = "windows")]
+    fn render_delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some(request) = self.delete_request.clone() else {
+            return;
+        };
+        let (title, subject, audio): (&str, String, Vec<PathBuf>) = match &request {
+            DeleteRequest::Tasks(ids) => {
+                let names: Vec<&str> = self
+                    .tasks
+                    .iter()
+                    .filter(|track| ids.contains(&track.id))
+                    .map(|track| track.title.as_str())
+                    .collect();
+                let subject = match names.as_slice() {
+                    [] => {
+                        self.delete_request = None;
+                        return;
+                    }
+                    [name] => format!("„{name}“"),
+                    names => format!("{} Aufgaben", names.len()),
+                };
+                let audio = ids
+                    .iter()
+                    .filter_map(|id| self.task_outputs.get(id).cloned())
+                    .collect();
+                let title = if names.len() == 1 {
+                    "Aufgabe entfernen"
+                } else {
+                    "Aufgaben entfernen"
+                };
+                (title, subject, audio)
+            }
+            DeleteRequest::HistoryEntry(file) => {
+                let Some(entry) = self.history.iter().find(|entry| &entry.file == file) else {
+                    self.delete_request = None;
+                    return;
+                };
+                let name = entry
+                    .path
+                    .file_name()
+                    .unwrap_or(entry.path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned();
+                (
+                    "Verlaufseintrag entfernen",
+                    format!("„{name}“"),
+                    vec![entry.path.clone()],
+                )
+            }
+            DeleteRequest::History => (
+                "Verlauf leeren",
+                format!("Alle {} Verlaufseinträge", self.history.len()),
+                self.history
+                    .iter()
+                    .map(|entry| entry.path.clone())
+                    .collect(),
+            ),
+        };
+        // Nur Aufnahmen, die tatsächlich noch auf dem Datenträger liegen,
+        // können mitgelöscht werden.
+        let present = audio.iter().filter(|path| path.is_file()).count();
+        let tasks = matches!(request, DeleteRequest::Tasks(_));
+        let mut choice = None;
+        let response = egui::Modal::new(egui::Id::unique("delete_dialog")).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.heading(title);
+            if audio.is_empty() {
+                ui.label(format!("{subject} entfernen?"));
+            } else {
+                ui.label(format!("{subject} – was soll gelöscht werden?"));
+                ui.add_space(6.0);
+                let missing = audio.len() - present;
+                let text = match audio.as_slice() {
+                    [path] if present == 1 => path.display().to_string(),
+                    [path] => format!("{} (nicht mehr vorhanden)", path.display()),
+                    paths if missing > 0 => format!(
+                        "{} Audiodateien, davon {missing} nicht mehr vorhanden",
+                        paths.len()
+                    ),
+                    paths => format!("{} Audiodateien", paths.len()),
+                };
+                ui.label(egui::RichText::new(text).color(MUTED));
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let only = match (audio.is_empty(), tasks) {
+                    (true, _) => "Entfernen",
+                    (false, true) => "Nur Aufgabe",
+                    (false, false) => "Nur Eintrag",
+                };
+                let keep = ui.button(only);
+                let keep = if audio.is_empty() {
+                    keep
+                } else {
+                    keep.on_hover_text("Die Audiodatei bleibt erhalten.")
+                };
+                if keep.clicked() {
+                    choice = Some(false);
+                }
+                if !audio.is_empty() {
+                    let label = if present == 1 {
+                        "Auch Audiodatei löschen"
+                    } else {
+                        "Auch Audiodateien löschen"
+                    };
+                    if ui
+                        .add_enabled(
+                            present > 0,
+                            egui::Button::new(
+                                egui::RichText::new(label).color(egui::Color32::LIGHT_RED),
+                            ),
+                        )
+                        .on_hover_text("Löscht die Aufnahme endgültig vom Datenträger.")
+                        .on_disabled_hover_text("Die Audiodatei ist nicht mehr vorhanden.")
+                        .clicked()
+                    {
+                        choice = Some(true);
+                    }
+                }
+                if ui.button("Abbrechen").clicked() {
+                    self.delete_request = None;
+                }
+            });
+        });
+        if response.should_close() {
+            self.delete_request = None;
+        }
+        let Some(with_audio) = choice else {
+            return;
+        };
+        self.delete_request = None;
+        match request {
+            DeleteRequest::Tasks(ids) => self.remove_tasks(&ids, with_audio),
+            DeleteRequest::HistoryEntry(file) => self.remove_history(Some(&file), with_audio),
+            DeleteRequest::History => self.remove_history(None, with_audio),
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -1025,9 +2052,26 @@ impl AudioLibraryApp {
             return false;
         }
         self.tasks = updated;
-        self.track_status = format!(
-            "{count} Titel zur Aufgabenliste hinzugefügt. Automatische Aufnahme ist noch nicht verfügbar."
-        );
+        // Laufzeiten aus der Seitenanalyse, soweit die Seite sie angezeigt hat.
+        #[cfg(target_os = "windows")]
+        {
+            let known: Vec<(String, f64)> = added
+                .iter()
+                .filter_map(|id| {
+                    let details = self.selection_details.get(id)?;
+                    let seconds = tracks::duration_seconds(details.duration.as_deref()?)?;
+                    Some((id.clone(), seconds))
+                })
+                .collect();
+            self.remember_durations(known);
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(run) = &mut self.automatic_recording {
+            for track in self.tasks.iter().filter(|track| added.contains(&track.id)) {
+                run.add(track.clone());
+            }
+        }
+        self.track_status = format!("{count} Titel zur Aufgabenliste hinzugefügt.");
         app_log::info(app_log::Area::Tasks, &self.track_status);
         app_log::debug(
             app_log::Area::Tasks,
@@ -1040,6 +2084,11 @@ impl AudioLibraryApp {
         if !self.selection_open {
             return;
         }
+        for (id, image) in self.selection_cover_images.drain(..) {
+            let texture =
+                ctx.load_texture(format!("cover-{id}"), image, egui::TextureOptions::LINEAR);
+            self.selection_covers.insert(id, texture);
+        }
         let mut open = true;
         let mut add = false;
         let mut cancel = false;
@@ -1051,7 +2100,7 @@ impl AudioLibraryApp {
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
-        .default_width(700.0)
+        .default_width(780.0)
         .show(ctx, |ui| {
             if self.analysis_started.is_some() {
                 ui.label("music.amazon.de – aktuelle Seite");
@@ -1085,18 +2134,21 @@ impl AudioLibraryApp {
                         *selected = all;
                     }
                 }
-                ui.horizontal(|ui| {
-                    ui.label("TITEL");
-                    ui.label(
-                        egui::RichText::new("KÜNSTLER / ALBUM / DAUER: nicht verfügbar")
-                            .color(MUTED),
-                    );
-                });
+                selection_header(ui);
                 egui::ScrollArea::vertical()
-                    .max_height(380.0)
+                    .max_height(420.0)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for (track, selected) in &mut self.selection {
-                            ui.checkbox(selected, &track.title);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for (index, (track, selected)) in self.selection.iter_mut().enumerate() {
+                            selection_row(
+                                ui,
+                                index + 1,
+                                track,
+                                self.selection_details.get(&track.id),
+                                self.selection_covers.get(&track.id),
+                                selected,
+                            );
                         }
                     });
             }
@@ -1190,7 +2242,11 @@ impl AudioLibraryApp {
                         app_log::Area::Tasks,
                         format!("Titel {} über den Webplayer vorgemerkt", track.id),
                     );
-                    self.add_tracks(std::iter::once(track));
+                    let id = track.id.clone();
+                    if self.add_tracks(std::iter::once(track)) && self.automatic_recording.is_none()
+                    {
+                        self.start_automatic_recording(Some(&id));
+                    }
                 }
                 Ok(tracks::Message::NowPlaying { title }) => {
                     let title = title.filter(|title| {
@@ -1232,6 +2288,21 @@ impl AudioLibraryApp {
                         self.previous_track_boundary = None;
                     }
                     self.playback_state = state;
+                    if state == Some(tracks::PlaybackState::Playing) {
+                        match self.automatic_recording.as_ref().map(|run| run.phase()) {
+                            Some(automatic_recording::Phase::Preroll(_)) => {
+                                self.abort_automatic_recording(
+                                    "Während des Vorlaufs wurde eine Wiedergabe gestartet",
+                                );
+                            }
+                            Some(automatic_recording::Phase::WaitingForSilence { .. }) => {
+                                if let Err(error) = self.pause_webplayer() {
+                                    self.abort_automatic_recording(&error);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 Ok(tracks::Message::MediaPosition {
                     track,
@@ -1247,6 +2318,7 @@ impl AudioLibraryApp {
                         );
                         continue;
                     }
+                    self.media_progress = Some((track.id.clone(), position));
                     if let (Some(observation), Some(origin)) = (&mut self.track_boundary, origin) {
                         if observation.track.id == track.id
                             && observation.track.title == track.title
@@ -1319,8 +2391,45 @@ impl AudioLibraryApp {
                         );
                     }
                     if valid {
+                        let stop = match (self.automatic_recording.as_mut(), boundary) {
+                            (Some(run), tracks::TrackBoundary::Start) => {
+                                if !run.playback_started(
+                                    &track,
+                                    std::time::Instant::now(),
+                                    duration,
+                                ) && matches!(
+                                    run.phase(),
+                                    automatic_recording::Phase::WaitingForPlayback(_)
+                                        | automatic_recording::Phase::Playing(_)
+                                ) {
+                                    self.abort_automatic_recording(
+                                        "Wiedergabe gehört nicht zur aktuellen Aufgabe",
+                                    );
+                                }
+                                false
+                            }
+                            (Some(run), tracks::TrackBoundary::End) => run.playback_ended(&track),
+                            (Some(run), tracks::TrackBoundary::Interrupted)
+                                if run.interrupted(&track) =>
+                            {
+                                self.abort_automatic_recording_with_media(
+                                    "Wiedergabe wurde vor dem Titelende unterbrochen",
+                                    Some((reason, trigger.as_ref())),
+                                );
+                                false
+                            }
+                            _ => false,
+                        };
+                        if stop {
+                            if let Err(error) = self.pause_webplayer() {
+                                self.abort_automatic_recording(&error);
+                            } else {
+                                self.stop_recording();
+                            }
+                        }
                         match boundary {
                             tracks::TrackBoundary::Start => {
+                                self.remember_durations([(track.id.clone(), duration)]);
                                 self.previous_track_boundary =
                                     self.track_boundary.replace(TrackBoundaryObservation {
                                         track,
@@ -1447,6 +2556,7 @@ impl AudioLibraryApp {
                     );
                     self.track_boundary = None;
                     self.previous_track_boundary = None;
+                    self.media_progress = None;
                     self.recognition_needs_sync = true;
                 }
                 Ok(tracks::Message::OpenAnalysis) => {
@@ -1456,7 +2566,11 @@ impl AudioLibraryApp {
                     );
                     self.start_analysis();
                 }
-                Ok(tracks::Message::AnalysisResult { id, tracks }) => {
+                Ok(tracks::Message::AnalysisResult {
+                    id,
+                    tracks,
+                    details,
+                }) => {
                     if self.selection_open
                         && self.analysis_started.is_some()
                         && self.analysis_id == id
@@ -1472,6 +2586,14 @@ impl AudioLibraryApp {
                             app_log::Area::Recognition,
                             format!("Seitenanalyse {id}: {} Titel gefunden", unique.len()),
                         );
+                        self.selection_details = details
+                            .into_iter()
+                            .filter_map(tracks::TrackDetails::checked)
+                            .filter(|details| ids.contains(&details.id))
+                            .map(|details| (details.id.clone(), details))
+                            .collect();
+                        self.selection_cover_images.clear();
+                        self.selection_covers.clear();
                         self.selection = unique.into_iter().map(|track| (track, true)).collect();
                         self.analysis_started = None;
                     } else {
@@ -1479,6 +2601,26 @@ impl AudioLibraryApp {
                             app_log::Area::Recognition,
                             format!("Veraltetes Ergebnis der Seitenanalyse {id} verworfen"),
                         );
+                    }
+                }
+                Ok(tracks::Message::Cover {
+                    analysis,
+                    track,
+                    bytes,
+                }) => {
+                    let current = self.selection_open
+                        && self.analysis_started.is_none()
+                        && self.analysis_id == analysis
+                        && self.selection.iter().any(|(known, _)| known.id == track);
+                    if !current {
+                        continue;
+                    }
+                    match decode_cover(&bytes) {
+                        Ok(image) => self.selection_cover_images.push((track, image)),
+                        Err(error) => app_log::debug(
+                            app_log::Area::Recognition,
+                            format!("Coverbild für Titel {track} verworfen: {error}"),
+                        ),
                     }
                 }
                 Err(error) => {
@@ -1524,6 +2666,7 @@ impl AudioLibraryApp {
                     .add_enabled(
                         self.process_recording.is_none()
                             && self.conversion.is_none()
+                            && !self.convert_page.running()
                             && matches!(
                                 self.output_format,
                                 Some(
@@ -1611,7 +2754,7 @@ impl AudioLibraryApp {
         ui.separator();
         ui.label(
             egui::RichText::new(
-                "Manuelle Webplayer-Aufnahme: Browserprozess des separaten Aufnahmeprofils. Andere Medien im selben Profil können mit aufgenommen werden. Titelstart und -ende müssen manuell gesteuert werden.",
+                "Manuelle Webplayer-Aufnahme: Browserprozess des Webplayers. Andere Medien im selben Profil können mit aufgenommen werden. Titelstart und -ende müssen manuell gesteuert werden.",
             )
             .color(MUTED),
         );
@@ -1632,6 +2775,57 @@ impl AudioLibraryApp {
         if !self.recording_status.is_empty() {
             ui.label(&self.recording_status);
         }
+        self.render_track_progress(ui);
+    }
+
+    /// Titel-ID, Abspielposition und Dauer (Sekunden) des Titels, der während
+    /// einer laufenden Aufnahme gerade wiedergegeben wird.
+    #[cfg(target_os = "windows")]
+    fn recorded_track_progress(&self) -> Option<(String, f64, f64)> {
+        if self.recording.is_none() && self.process_recording.is_none() {
+            return None;
+        }
+        let observation = self.track_boundary.as_ref()?;
+        let (position, duration) = track_progress(observation, self.media_progress.as_ref())?;
+        Some((observation.track.id.clone(), position, duration))
+    }
+
+    /// Balken mit Wiedergabefortschritt des aktuellen Titels, solange eine
+    /// Aufnahme läuft. Die Werte stammen aus den Meldungen des Webplayers
+    /// und sagen nichts über den Inhalt der Aufnahme aus.
+    #[cfg(target_os = "windows")]
+    fn render_track_progress(&self, ui: &mut egui::Ui) {
+        if self.recording.is_none() && self.process_recording.is_none() {
+            return;
+        }
+        let progress = self.track_boundary.as_ref().and_then(|observation| {
+            track_progress(observation, self.media_progress.as_ref())
+                .map(|values| (observation, values))
+        });
+        let Some((observation, (position, duration))) = progress else {
+            ui.label(egui::RichText::new("Fortschritt: noch kein Titelstart erkannt").color(MUTED));
+            return;
+        };
+        let fraction = (position / duration) as f32;
+        let running = observation.end.is_none() && !observation.interrupted;
+        ui.add(
+            egui::ProgressBar::new(fraction)
+                .desired_width(ui.available_width())
+                .fill(TASK_PROGRESS)
+                .text(format!(
+                    "{} – {} von {} – {:.0} %",
+                    observation.track.title,
+                    clock(position),
+                    clock(duration),
+                    fraction * 100.0
+                ))
+                .animate(running),
+        );
+        if observation.interrupted {
+            ui.label(
+                egui::RichText::new("Wiedergabe unterbrochen; der Fortschritt steht.").color(MUTED),
+            );
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -1641,10 +2835,335 @@ impl AudioLibraryApp {
             && self.recording.is_none()
             && self.process_recording.is_none()
             && self.conversion.is_none()
+            && !self.convert_page.running()
             && matches!(
                 self.output_format,
                 Some(output_folder::OutputFormat::Wav | output_folder::OutputFormat::Flac)
             )
+    }
+
+    #[cfg(target_os = "windows")]
+    fn pause_webplayer(&self) -> Result<(), String> {
+        self.webview
+            .as_ref()
+            .ok_or_else(|| "Webplayer ist nicht verfügbar".to_owned())?
+            .evaluate_script(
+                "document.querySelectorAll('audio,video').forEach(element => element.pause());",
+            )
+            .map_err(|error| format!("Wiedergabe konnte nicht angehalten werden: {error}"))
+    }
+
+    #[cfg(target_os = "windows")]
+    fn retry_unverified_tasks(&mut self) {
+        let Some(path) = &self.task_outputs_path else {
+            self.track_status = "Aufgabenausgaben sind nicht verfügbar.".into();
+            app_log::info(app_log::Area::Tasks, &self.track_status);
+            return;
+        };
+        let mut outputs = self.task_outputs.clone();
+        outputs.retain(|id, _| !self.tasks.iter().any(|track| &track.id == id));
+        match task_store::save_outputs(path, &outputs) {
+            Ok(()) => {
+                self.task_outputs = outputs;
+                self.task_errors.clear();
+                let before = self.task_aborts.len();
+                self.task_aborts
+                    .retain(|id, _| !self.tasks.iter().any(|track| &track.id == id));
+                if self.task_aborts.len() != before {
+                    self.save_task_aborts();
+                }
+                self.track_status =
+                    "Aufgenommene Titel erneut vorgemerkt; Dateien bleiben erhalten.".into();
+            }
+            Err(error) => {
+                self.track_status =
+                    format!("Aufgabenstatus konnte nicht gespeichert werden: {error}");
+            }
+        }
+        app_log::info(app_log::Area::Tasks, &self.track_status);
+    }
+
+    /// Setzt eine Aufgabe auf „Vorgemerkt“ zurück: Ausgabestatus und
+    /// Fehleranzeige verfallen, vorhandene Dateien bleiben erhalten.
+    #[cfg(target_os = "windows")]
+    fn reset_task(&mut self, id: &str) {
+        if self.automatic_recording.is_some() {
+            self.track_status =
+                "Aufgaben können während der automatischen Aufnahme nicht zurückgesetzt werden."
+                    .into();
+            app_log::info(app_log::Area::Tasks, &self.track_status);
+            return;
+        }
+        let title = self
+            .tasks
+            .iter()
+            .find(|track| track.id == id)
+            .map_or_else(|| id.to_owned(), |track| track.title.clone());
+        if self.task_outputs.contains_key(id) {
+            let Some(path) = &self.task_outputs_path else {
+                self.track_status = "Aufgabenausgaben sind nicht verfügbar.".into();
+                app_log::info(app_log::Area::Tasks, &self.track_status);
+                return;
+            };
+            let mut outputs = self.task_outputs.clone();
+            outputs.remove(id);
+            if let Err(error) = task_store::save_outputs(path, &outputs) {
+                self.track_status =
+                    format!("Aufgabenstatus konnte nicht gespeichert werden: {error}");
+                app_log::info(app_log::Area::Tasks, &self.track_status);
+                return;
+            }
+            self.task_outputs = outputs;
+        }
+        self.task_errors.remove(id);
+        if self.task_aborts.remove(id).is_some() {
+            self.save_task_aborts();
+        }
+        self.track_status =
+            format!("„{title}“ zurückgesetzt; vorhandene Dateien bleiben erhalten.");
+        app_log::info(app_log::Area::Tasks, &self.track_status);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn start_automatic_recording(&mut self, preferred: Option<&str>) {
+        let error = if self.automatic_recording.is_some() {
+            Some("Eine automatische Aufnahme läuft bereits.")
+        } else if self.convert_page.running() {
+            Some("Eine Konvertierung läuft; bitte warten oder sie abbrechen.")
+        } else if self.tasks_load_error.is_some() {
+            Some("Die Aufgabenliste konnte nicht geladen werden.")
+        } else if self.task_outputs_error.is_some() || self.task_outputs_path.is_none() {
+            Some("Der Status der Aufgabenausgaben konnte nicht geladen werden.")
+        } else if self.tasks.is_empty() {
+            Some("Es sind keine Titel vorgemerkt.")
+        } else if self
+            .tasks
+            .iter()
+            .all(|track| self.task_outputs.contains_key(&track.id))
+        {
+            Some("Keine offenen Aufgaben; aufgenommene Titel können erneut vorgemerkt werden.")
+        } else if !self.webplayer_recording_can_start() || self.output_folder.is_none() {
+            Some("Webplayer, Ausgabeordner und WAV oder FLAC werden benötigt.")
+        } else if !self.recognition_enabled {
+            Some("Die Titelerkennung muss eingeschaltet sein.")
+        } else if !matches!(
+            self.playback_state,
+            Some(
+                tracks::PlaybackState::Paused
+                    | tracks::PlaybackState::Ended
+                    | tracks::PlaybackState::NoMedia
+            )
+        ) {
+            Some("Wiedergabe zuerst pausieren und auf den Webplayer warten.")
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            self.track_status = format!("Automatische Aufnahme nicht gestartet: {error}");
+            app_log::info(app_log::Area::Tasks, &self.track_status);
+            return;
+        }
+        let mut pending: Vec<_> = self
+            .tasks
+            .iter()
+            .filter(|track| !self.task_outputs.contains_key(&track.id))
+            .cloned()
+            .collect();
+        if let Some(id) = preferred {
+            if let Some(index) = pending.iter().position(|track| track.id == id) {
+                let track = pending.remove(index);
+                pending.insert(0, track);
+            } else {
+                self.track_status = "Für diesen Titel liegt bereits eine Aufnahme vor; bitte zuerst erneut vormerken.".into();
+                app_log::info(app_log::Area::Tasks, &self.track_status);
+                return;
+            }
+        }
+        let Some(run) = automatic_recording::Run::new(pending) else {
+            self.track_status = "Automatische Aufnahme: ungültige Aufgabenliste.".into();
+            app_log::info(app_log::Area::Tasks, &self.track_status);
+            return;
+        };
+        self.track_status = format!("Automatische Aufnahme startet: {}", run.track().title);
+        app_log::info(app_log::Area::Tasks, &self.track_status);
+        let run_track_id = run.track().id.clone();
+        self.automatic_recording = Some(run);
+        self.page = Page::Music;
+        self.task_errors.remove(&run_track_id);
+        self.start_process_recording(false);
+        if self.process_recording.is_none() {
+            self.automatic_recording = None;
+            self.track_status = self.recording_status.clone();
+            self.task_errors
+                .insert(run_track_id, self.recording_status.clone());
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn abort_automatic_recording(&mut self, reason: &str) {
+        self.abort_automatic_recording_with_media(reason, None);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn abort_automatic_recording_with_media(
+        &mut self,
+        reason: &str,
+        media: Option<(
+            Option<tracks::InterruptionReason>,
+            Option<&tracks::InterruptionTrigger>,
+        )>,
+    ) {
+        let Some(run) = self.automatic_recording.take() else {
+            return;
+        };
+        let id = &run.track().id;
+        let diagnosis = if matches!(
+            run.phase(),
+            automatic_recording::Phase::StartingCapture
+                | automatic_recording::Phase::Preroll(_)
+                | automatic_recording::Phase::WaitingForPlayback(_)
+                | automatic_recording::Phase::Playing(_)
+        ) {
+            let utc_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|duration| u64::try_from(duration.as_millis()).ok());
+            let (media_reason, trigger) = media.unwrap_or_default();
+            self.task_errors.remove(id);
+            Some(task_store::Abort::new(
+                utc_ms,
+                media_reason,
+                media.is_none().then_some(reason),
+                trigger,
+            ))
+        } else {
+            self.task_errors.insert(id.clone(), reason.to_owned());
+            None
+        };
+        let pause_error = self.pause_webplayer().err();
+        self.track_status = format!("Automatische Aufnahme abgebrochen: {reason}");
+        if let Some(error) = pause_error {
+            self.track_status.push_str(&format!("; {error}"));
+        }
+        app_log::info(app_log::Area::Tasks, &self.track_status);
+        if self.process_recording.is_some() && !self.recording_stopping {
+            self.process_diagnostic = true;
+            self.stop_recording();
+        }
+        if let Some(diagnosis) = diagnosis {
+            self.task_aborts.insert(id.clone(), diagnosis);
+            self.save_task_aborts();
+        }
+    }
+
+    /// Merkt sich Laufzeiten vorgemerkter Titel und speichert sie, wenn sich
+    /// etwas geändert hat. Titel außerhalb der Aufgabenliste und ungültige
+    /// Werte werden übergangen.
+    #[cfg(target_os = "windows")]
+    fn remember_durations(&mut self, durations: impl IntoIterator<Item = (String, f64)>) {
+        let mut changed = false;
+        for (id, seconds) in durations {
+            let usable = seconds.is_finite() && seconds > 0.0 && seconds < 86_400.0;
+            if !usable || !self.tasks.iter().any(|track| track.id == id) {
+                continue;
+            }
+            let known = self
+                .task_durations
+                .get(&id)
+                .is_some_and(|value| (value - seconds).abs() < 0.5);
+            if !known {
+                self.task_durations.insert(id, seconds);
+                changed = true;
+            }
+        }
+        self.save_task_durations(changed);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn save_task_durations(&mut self, changed: bool) {
+        let Some(path) = self.task_durations_path.as_deref().filter(|_| changed) else {
+            return;
+        };
+        if let Err(error) = task_store::save_durations(path, &self.task_durations) {
+            app_log::info(
+                app_log::Area::Tasks,
+                format!("Laufzeiten der Aufgaben konnten nicht gespeichert werden: {error}"),
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn save_task_aborts(&mut self) {
+        let Some(path) = self.task_aborts_path.as_deref() else {
+            return;
+        };
+        self.task_aborts_error =
+            task_store::save_aborts(path, &self.task_aborts)
+                .err()
+                .map(|error| {
+                    let message =
+                        format!("Abbruchdiagnosen konnten nicht gespeichert werden: {error}");
+                    app_log::info(app_log::Area::Tasks, &message);
+                    message
+                });
+    }
+
+    #[cfg(target_os = "windows")]
+    fn drive_automatic_recording(&mut self, ctx: &egui::Context) {
+        let now = std::time::Instant::now();
+        let paused = matches!(
+            self.playback_state,
+            Some(
+                tracks::PlaybackState::Paused
+                    | tracks::PlaybackState::Ended
+                    | tracks::PlaybackState::NoMedia
+            )
+        );
+        let Some(run) = self.automatic_recording.as_mut() else {
+            return;
+        };
+        match run.ready_for_capture(now, paused) {
+            Ok(true) => {
+                self.track_status = format!("Automatische Aufnahme startet: {}", run.track().title);
+                app_log::info(app_log::Area::Tasks, &self.track_status);
+                self.start_process_recording(false);
+                if self.process_recording.is_none() {
+                    self.abort_automatic_recording("Aufnahme konnte nicht gestartet werden");
+                }
+                return;
+            }
+            Err(()) => {
+                self.abort_automatic_recording("Wiedergabe wurde nicht angehalten");
+                return;
+            }
+            Ok(false) => {}
+        }
+        if run.playback_timed_out(now) {
+            self.abort_automatic_recording("Wiedergabestart oder Titelende wurde nicht bestätigt");
+            return;
+        }
+        if run.start_playback(now) {
+            let track = run.track().clone();
+            let script = format!(
+                "(() => {{ const a = document.createElement('a'); a.href = '/tracks/{}?do=play'; document.body.appendChild(a); a.click(); a.remove(); }})();",
+                track.id
+            );
+            let result = self
+                .webview
+                .as_ref()
+                .ok_or_else(|| "Webplayer ist nicht verfügbar".to_owned())
+                .and_then(|view| {
+                    view.evaluate_script(&script)
+                        .map_err(|error| error.to_string())
+                });
+            if let Err(error) = result {
+                self.abort_automatic_recording(&format!("Wiedergabestart fehlgeschlagen: {error}"));
+                return;
+            }
+            self.track_status = format!("Wiedergabestart angefordert: {}", track.title);
+            app_log::info(app_log::Area::Tasks, &self.track_status);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 
     #[cfg(target_os = "windows")]
@@ -1672,7 +3191,7 @@ impl AudioLibraryApp {
                 }),
             )
             .on_hover_text(
-                "Aufnahme starten, Titel abspielen und selbst stoppen. Benötigt das separate Aufnahmeprofil und einen Ausgabeordner; alle Medien dieses Profils werden mitgeschnitten.",
+                "Aufnahme starten, Titel abspielen und selbst stoppen. Benötigt den Webplayer und einen Ausgabeordner; alle Medien dieses Profils werden mitgeschnitten.",
             );
         if response.clicked() {
             if recording {
@@ -1687,12 +3206,15 @@ impl AudioLibraryApp {
     #[cfg(target_os = "windows")]
     fn start_process_recording(&mut self, diagnostic: bool) {
         let result = (|| {
+            if self.convert_page.running() {
+                return Err("Eine Konvertierung läuft; bitte warten oder sie abbrechen".to_owned());
+            }
             let webview = self
                 .webview
                 .as_ref()
                 .ok_or("Webplayer ist nicht verfügbar")?;
             if self.recording_profile.is_none() {
-                return Err("Separates Aufnahmeprofil ist nicht geöffnet".to_owned());
+                return Err("Webplayer-Profil ist nicht geöffnet".to_owned());
             }
             let folder = self
                 .output_folder
@@ -1707,18 +3229,23 @@ impl AudioLibraryApp {
             ) {
                 return Err("Für Webplayer-Aufnahmen WAV oder FLAC wählen".to_owned());
             }
-            let time = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|error| error.to_string())?;
-            let path = folder.join(format!(
-                "Webplayer-Aufnahme-{}-{}.wav",
-                time.as_nanos(),
-                std::process::id()
-            ));
+            let path = if let Some(run) = &self.automatic_recording {
+                output_folder::recording_path(folder, &run.track().title, format)
+                    .map_err(|error| error.to_string())?
+            } else {
+                let time = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|error| error.to_string())?;
+                folder.join(format!(
+                    "Webplayer-Aufnahme-{}-{}.wav",
+                    time.as_nanos(),
+                    std::process::id()
+                ))
+            };
             let pid = process_loopback::browser_process_id(webview)?;
             app_log::debug(
                 app_log::Area::Recording,
-                format!("Browserprozess des Aufnahmeprofils: PID {pid}"),
+                format!("Browserprozess des Webplayers: PID {pid}"),
             );
             let recording = process_loopback::ProcessRecording::start(pid, path.clone())
                 .map_err(|error| error.to_string())?;
@@ -1964,10 +3491,27 @@ impl AudioLibraryApp {
     fn finish_process_capture(
         &mut self,
         ctx: &egui::Context,
-        result: Result<loopback::RecordingSummary, String>,
+        result: Result<process_loopback::CaptureResult, String>,
     ) {
         if !std::mem::take(&mut self.process_diagnostic) {
-            self.finish_capture(ctx, result);
+            match result {
+                Ok(result) => {
+                    let mut warning = result.warning;
+                    if self.automatic_recording.is_some() {
+                        let boundaries = "Titelanfang und -ende sind nicht samplegenau geprüft.";
+                        match &mut warning {
+                            Some(existing) => {
+                                existing.push(' ');
+                                existing.push_str(boundaries);
+                            }
+                            None => warning = Some(boundaries.into()),
+                        }
+                    }
+                    self.conversion_warning = warning;
+                    self.finish_capture(ctx, Ok(result.summary));
+                }
+                Err(error) => self.finish_capture(ctx, Err(error)),
+            }
             return;
         }
         self.recording_format = None;
@@ -1975,11 +3519,14 @@ impl AudioLibraryApp {
         self.close_after_recording = false;
         self.page = Page::Settings;
         self.recording_status = match result {
-            Ok(summary) => format!(
-                "Diagnose beendet; WAV zur Prüfung: {} ({} Frames). Keine FLAC, kein Verlauf, kein Aufgabenabschluss.",
-                summary.info.path.display(),
-                summary.frames
-            ),
+            Ok(result) => match result.warning {
+                Some(warning) => format!("Diagnose fehlgeschlagen: {warning}"),
+                None => format!(
+                    "Diagnose beendet; WAV zur Prüfung: {} ({} Frames). Keine FLAC, kein Verlauf, kein Aufgabenabschluss.",
+                    result.summary.info.path.display(),
+                    result.summary.frames
+                ),
+            },
             Err(error) => format!("Diagnose fehlgeschlagen: {error}"),
         };
         app_log::info(app_log::Area::Recording, &self.recording_status);
@@ -1991,8 +3538,22 @@ impl AudioLibraryApp {
         ctx: &egui::Context,
         result: Result<loopback::RecordingSummary, String>,
     ) {
-        let (success, status) = match result {
-            Ok(summary) => {
+        let output_path = result
+            .as_ref()
+            .ok()
+            .map(|summary| summary.info.path.clone());
+        let warning = self.conversion_warning.take();
+        let (success, status) = match (result, warning) {
+            (Ok(summary), Some(warning)) => (
+                false,
+                format!(
+                    "Ausgabe: {} ({} Frames). {warning} Kein Verlaufseintrag.",
+                    summary.info.path.display(),
+                    summary.frames
+                ),
+            ),
+            (Err(error), Some(warning)) => (false, format!("{error}. {warning}")),
+            (Ok(summary), None) => {
                 let saved = format!(
                     "Gespeichert: {} ({} Frames)",
                     summary.info.path.display(),
@@ -2015,7 +3576,7 @@ impl AudioLibraryApp {
                     ),
                 }
             }
-            Err(error) => (false, error),
+            (Err(error), None) => (false, error),
         };
         app_log::info(
             app_log::Area::Output,
@@ -2026,7 +3587,59 @@ impl AudioLibraryApp {
             },
         );
         self.recording_status = status;
-        if !success {
+        if self.automatic_recording.is_some() {
+            if let Some(output) = output_path {
+                let saved = self
+                    .automatic_recording
+                    .as_ref()
+                    .zip(self.task_outputs_path.as_ref())
+                    .ok_or_else(|| "Aufgabenstatus ist nicht verfügbar".to_owned())
+                    .and_then(|(run, path)| {
+                        let mut outputs = self.task_outputs.clone();
+                        outputs.insert(run.track().id.clone(), output);
+                        task_store::save_outputs(path, &outputs)
+                            .map_err(|error| error.to_string())?;
+                        Ok(outputs)
+                    });
+                match saved {
+                    Ok(outputs) => {
+                        self.task_outputs = outputs;
+                        if let Some(run) = &self.automatic_recording {
+                            self.task_errors.remove(&run.track().id);
+                        }
+                        let advanced = self
+                            .automatic_recording
+                            .as_mut()
+                            .is_some_and(|run| run.advance(std::time::Instant::now()));
+                        if advanced {
+                            self.track_status =
+                                "Ausgabe gespeichert; nächster Titel wird vorbereitet.".into();
+                            self.page = Page::Music;
+                            if self.playback_state == Some(tracks::PlaybackState::Playing) {
+                                if let Err(error) = self.pause_webplayer() {
+                                    self.abort_automatic_recording(&error);
+                                }
+                            }
+                        } else {
+                            self.automatic_recording = None;
+                            self.track_status = "Aufgaben bearbeitet.".into();
+                        }
+                        app_log::info(app_log::Area::Tasks, &self.track_status);
+                    }
+                    Err(error) => {
+                        self.recording_status.push_str(&format!(
+                            " Aufgabenstatus konnte nicht gespeichert werden: {error}"
+                        ));
+                        self.abort_automatic_recording(
+                            "Aufgabenstatus konnte nicht gespeichert werden",
+                        );
+                    }
+                }
+            } else {
+                self.abort_automatic_recording("Ausgabe konnte nicht erstellt werden");
+            }
+        }
+        if !success && self.automatic_recording.is_none() {
             self.page = Page::Settings;
         }
         if self.close_after_recording {
@@ -2045,7 +3658,16 @@ impl AudioLibraryApp {
         frames: Option<std::ops::Range<u32>>,
     ) -> Result<(), String> {
         let wav = summary.info.path.clone();
-        let destination = wav.with_extension("flac");
+        let destination = if wav.extension().is_some_and(|ext| ext == "part") {
+            let mut filename = wav
+                .file_name()
+                .ok_or("Teilaufnahme hat keinen Dateinamen")?
+                .to_os_string();
+            filename.push(".flac");
+            wav.with_file_name(filename)
+        } else {
+            wav.with_extension("flac")
+        };
         app_log::info(
             app_log::Area::Output,
             format!(
@@ -2154,13 +3776,53 @@ impl AudioLibraryApp {
                             format!("Aufnahmebeginn QPC {started} (100 ns)"),
                         );
                         self.process_recording_started = Some(started);
+                        if let Some(run) = &mut self.automatic_recording {
+                            run.capture_started(std::time::Instant::now());
+                        }
                         if !self.recording_stopping {
                             self.recording_status = "Webplayer-Aufnahme läuft.".into();
                         }
                     }
-                    Ok(process_loopback::Event::Finished(result)) => {
-                        Self::log_capture_result("Webplayer-Aufnahme", &result);
+                    Ok(process_loopback::Event::Finished(mut result)) => {
+                        match &result {
+                            Ok(result) => {
+                                app_log::info(
+                                    app_log::Area::Recording,
+                                    format!(
+                                        "Webplayer-Aufnahme beendet: {} ({} Frames)",
+                                        result.summary.info.path.display(),
+                                        result.summary.frames
+                                    ),
+                                );
+                                if let Some(warning) = &result.warning {
+                                    app_log::info(app_log::Area::Recording, warning);
+                                }
+                            }
+                            Err(error) => app_log::info(
+                                app_log::Area::Recording,
+                                format!("Webplayer-Aufnahme fehlgeschlagen: {error}"),
+                            ),
+                        }
+                        let interrupted_automatic =
+                            self.automatic_recording.as_ref().is_some_and(|run| {
+                                run.phase() != automatic_recording::Phase::Stopping
+                                    || result.as_ref().map_or(true, |capture| capture.incomplete)
+                            });
                         self.process_recording = None;
+                        if interrupted_automatic {
+                            if let Ok(capture) = &mut result {
+                                let message =
+                                    "Automatische Aufnahme vor dem bestätigten Titelende beendet.";
+                                match &mut capture.warning {
+                                    Some(warning) => {
+                                        warning.push(' ');
+                                        warning.push_str(message);
+                                    }
+                                    None => capture.warning = Some(message.into()),
+                                }
+                            }
+                            self.abort_automatic_recording("Aufnahme wurde vorzeitig beendet");
+                        }
                         self.process_recording_path = None;
                         self.process_recording_started = None;
                         let result = result
@@ -2170,6 +3832,7 @@ impl AudioLibraryApp {
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
+                        self.abort_automatic_recording("Aufnahmearbeiter unerwartet beendet");
                         self.process_recording = None;
                         self.process_recording_started = None;
                         self.process_diagnostic = false;
@@ -2215,14 +3878,33 @@ impl AudioLibraryApp {
 
     #[cfg(target_os = "windows")]
     fn prepare_recording_environment(&mut self, ctx: &egui::Context) -> bool {
-        let Some(profile) = &self.recording_profile else {
-            return true;
-        };
+        if self.recording_profile.is_none() {
+            match output_folder::app_data_dir()
+                .and_then(|base| recording_profile::RecordingProfile::acquire(&base))
+            {
+                Ok(profile) => {
+                    self.recording_profile = Some(profile);
+                    app_log::debug(app_log::Area::Webplayer, "Webplayer-Profil gesperrt");
+                }
+                Err(error) => {
+                    let message = format!("Webplayer-Profil konnte nicht geöffnet werden: {error}");
+                    app_log::info(app_log::Area::Webplayer, &message);
+                    self.webview_error = Some(message);
+                    return false;
+                }
+            }
+        }
         if self.recording_environment.is_some() {
             return true;
         }
         if self.pending_recording_environment.is_none() {
             let started = std::time::Instant::now();
+            let Some(profile) = &self.recording_profile else {
+                let message = "Webplayer-Profil ist nicht verfügbar.".to_owned();
+                app_log::info(app_log::Area::Webplayer, &message);
+                self.webview_error = Some(message);
+                return false;
+            };
             match exclusive_webview::PendingEnvironment::start(profile.path(), ctx.clone(), started)
             {
                 Ok(pending) => {
@@ -2233,7 +3915,7 @@ impl AudioLibraryApp {
                     );
                 }
                 Err(error) => {
-                    let message = format!("Aufnahmeprofil konnte nicht geöffnet werden: {error}");
+                    let message = format!("Webplayer-Profil konnte nicht geöffnet werden: {error}");
                     app_log::info(app_log::Area::Webplayer, &message);
                     self.webview_error = Some(message);
                     ctx.request_repaint();
@@ -2260,7 +3942,7 @@ impl AudioLibraryApp {
             }
             Err(error) => {
                 self.pending_recording_environment = None;
-                let message = format!("Aufnahmeprofil konnte nicht geöffnet werden: {error}");
+                let message = format!("Webplayer-Profil konnte nicht geöffnet werden: {error}");
                 app_log::info(app_log::Area::Webplayer, &message);
                 self.webview_error = Some(message);
                 ctx.request_repaint();
@@ -2302,27 +3984,14 @@ impl AudioLibraryApp {
                         return;
                     }
                     if self.webview_context.is_none() {
-                        let context = output_folder::app_data_dir().and_then(|base| {
-                            let profile = self
-                                .recording_profile
-                                .as_ref()
-                                .map(|profile| profile.path().to_path_buf())
-                                .unwrap_or_else(|| base.join("WebView2"));
-                            std::fs::create_dir_all(&profile)?;
-                            Ok(wry::WebContext::new(Some(profile)))
-                        });
-                        match context {
-                            Ok(context) => self.webview_context = Some(context),
-                            Err(error) => {
-                                let message = format!(
-                                    "Webplayer-Profil konnte nicht geöffnet werden: {error}"
-                                );
-                                app_log::info(app_log::Area::Webplayer, &message);
-                                self.webview_error = Some(message);
-                                ctx.request_repaint();
-                                return;
-                            }
-                        }
+                        let Some(profile) = &self.recording_profile else {
+                            let message = "Webplayer-Profil ist nicht verfügbar.".to_owned();
+                            app_log::info(app_log::Area::Webplayer, &message);
+                            self.webview_error = Some(message);
+                            return;
+                        };
+                        self.webview_context =
+                            Some(wry::WebContext::new(Some(profile.path().to_path_buf())));
                     }
                     let Some(context) = self.webview_context.as_mut() else {
                         self.webview_error = Some("Webplayer-Profil ist nicht verfügbar.".into());
@@ -2333,21 +4002,16 @@ impl AudioLibraryApp {
                     let navigation_sender = self.track_sender.clone();
                     let repaint = ctx.clone();
                     let navigation_repaint = ctx.clone();
-                    app_log::info(
-                        app_log::Area::Webplayer,
-                        if self.recording_profile.is_some() {
-                            "Webansicht wird mit dem separaten Aufnahmeprofil erzeugt"
-                        } else {
-                            "Webansicht wird mit dem normalen Profil erzeugt"
-                        },
-                    );
-                    let builder = wry::WebViewBuilder::new_with_web_context(context);
-                    let builder = if let Some(environment) = &self.recording_environment {
-                        builder.with_environment(environment.clone())
-                    } else {
-                        builder
+                    app_log::info(app_log::Area::Webplayer, "Webansicht wird erzeugt");
+                    let Some(environment) = &self.recording_environment else {
+                        let message =
+                            "Exklusive Webplayer-Umgebung ist nicht verfügbar.".to_owned();
+                        app_log::info(app_log::Area::Webplayer, &message);
+                        self.webview_error = Some(message);
+                        return;
                     };
-                    builder
+                    wry::WebViewBuilder::new_with_web_context(context)
+                        .with_environment(environment.clone())
                         .with_url("https://music.amazon.de/")
                         .with_bounds(bounds)
                         .with_navigation_handler(move |_| {
@@ -2466,28 +4130,6 @@ impl AudioLibraryApp {
         });
     }
 
-    fn render_tools(ui: &mut egui::Ui) {
-        ui.add_space(20.0);
-        ui.horizontal_wrapped(|ui| {
-            for name in [
-                "Audio konvertieren",
-                "CD erstellen",
-                "Audio bearbeiten",
-                "Tags bearbeiten",
-            ] {
-                ui.group(|ui| {
-                    ui.set_min_size(egui::vec2(235.0, 150.0));
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(22.0);
-                        ui.label(egui::RichText::new("◉").size(32.0).color(ACCENT));
-                        ui.add_space(10.0);
-                        ui.label(egui::RichText::new(name).size(17.0));
-                    });
-                });
-            }
-        });
-    }
-
     fn render_settings(&mut self, ui: &mut egui::Ui) {
         ui.add_space(24.0);
         ui.vertical(|ui| {
@@ -2510,34 +4152,24 @@ impl AudioLibraryApp {
     /// dahinter.
     fn render_log_window(&mut self, ctx: &egui::Context) {
         let book = &mut self.logbook;
-        // Merkt sich, ob das gerade offene Fenster schon die dunkle
-        // Titelleiste erhalten hat; beim Schließen wird es zurückgesetzt.
-        let dark_title = egui::Id::unique(LOG_DARK_TITLE);
+        let level = |pinned| {
+            if pinned {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            }
+        };
         let close = ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("protokoll"),
             egui::ViewportBuilder::default()
                 .with_title("Protokoll")
                 .with_inner_size([980.0, 560.0])
-                .with_visible(false),
-            |ui, _class| {
-                // Das Hauptfenster färbt seine Titelleiste beim Start über
-                // DWM; dieses Fenster entsteht später und bekommt den
-                // dunklen Modus einmalig über egui. Es wird unsichtbar
-                // angelegt und erst nach dem Umschalten eingeblendet, sonst
-                // ist die helle Standardleiste kurz zu sehen. Die Befehle
-                // werden in dieser Reihenfolge ausgeführt.
-                let themed = ui.ctx().data(|data| data.get_temp::<bool>(dark_title));
-                if themed != Some(true) {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::SetTheme(
-                        egui::SystemTheme::Dark,
-                    ));
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ui.ctx().data_mut(|data| data.insert_temp(dark_title, true));
-                    app_log::debug(
-                        app_log::Area::App,
-                        "Protokollfenster: dunkle Titelleiste angefordert",
-                    );
+                .with_min_inner_size([320.0, 180.0])
+                .with_decorations(false)
+                .with_window_level(level(book.pinned)),
+            |ui, class| {
+                if class != egui::ViewportClass::EmbeddedWindow {
+                    Self::render_log_title_bar(ui, &mut book.pinned, level);
                 }
                 egui::CentralPanel::default()
                     .frame(
@@ -2546,14 +4178,201 @@ impl AudioLibraryApp {
                             .inner_margin(egui::Margin::same(12)),
                     )
                     .show(ui, |ui| Self::render_log(ui, book));
+                if class != egui::ViewportClass::EmbeddedWindow
+                    && ui.input(|input| input.viewport().maximized != Some(true))
+                {
+                    Self::render_log_resize_border(ui);
+                }
                 ui.ctx().input(|input| input.viewport().close_requested())
             },
         );
         if close {
             self.logbook.open = false;
-            ctx.data_mut(|data| data.remove_temp::<bool>(dark_title));
             app_log::debug(app_log::Area::App, "Protokollfenster geschlossen");
         }
+    }
+
+    fn render_log_resize_border(ui: &egui::Ui) {
+        use egui::viewport::ResizeDirection::*;
+        use egui::CursorIcon::{ResizeHorizontal, ResizeNeSw, ResizeNwSe, ResizeVertical};
+
+        let rect = ui.ctx().viewport_rect();
+        let border = 6.0;
+        let [left, right, top, bottom] = [rect.left(), rect.right(), rect.top(), rect.bottom()];
+        let (inner_left, inner_right) = (left + border, right - border);
+        let (inner_top, inner_bottom) = (top + border, bottom - border);
+        let regions = [
+            ([left, top], [inner_left, inner_top], NorthWest, ResizeNwSe),
+            (
+                [inner_left, top],
+                [inner_right, inner_top],
+                North,
+                ResizeVertical,
+            ),
+            (
+                [inner_right, top],
+                [right, inner_top],
+                NorthEast,
+                ResizeNeSw,
+            ),
+            (
+                [left, inner_top],
+                [inner_left, inner_bottom],
+                West,
+                ResizeHorizontal,
+            ),
+            (
+                [inner_right, inner_top],
+                [right, inner_bottom],
+                East,
+                ResizeHorizontal,
+            ),
+            (
+                [left, inner_bottom],
+                [inner_left, bottom],
+                SouthWest,
+                ResizeNeSw,
+            ),
+            (
+                [inner_left, inner_bottom],
+                [inner_right, bottom],
+                South,
+                ResizeVertical,
+            ),
+            (
+                [inner_right, inner_bottom],
+                [right, bottom],
+                SouthEast,
+                ResizeNwSe,
+            ),
+        ];
+        for (index, (min, max, direction, cursor)) in regions.into_iter().enumerate() {
+            let edge = ui.interact(
+                egui::Rect::from_min_max(min.into(), max.into()),
+                ui.scope_id().with(("log_resize", index)),
+                egui::Sense::drag(),
+            );
+            if edge
+                .on_hover_cursor(cursor)
+                .drag_started_by(egui::PointerButton::Primary)
+            {
+                // egui-winit reicht BeginResize an Window::drag_resize_window weiter.
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+                app_log::debug(
+                    app_log::Area::App,
+                    "Protokollfenster: Größenänderung gestartet",
+                );
+            }
+        }
+    }
+
+    fn render_log_title_bar(
+        ui: &mut egui::Ui,
+        pinned: &mut bool,
+        level: impl Fn(bool) -> egui::WindowLevel,
+    ) {
+        egui::Panel::top("log_title_bar")
+            .exact_size(32.0)
+            .frame(egui::Frame::default().fill(SIDEBAR))
+            .show(ui, |ui| {
+                let maximized = ui.input(|input| input.viewport().maximized.unwrap_or(false));
+                let ctx = ui.ctx().clone();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let send = |command| ctx.send_viewport_cmd(command);
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    // Glyphen: Microsoft Learn, Segoe Fluent Icons, Abschnitt Chrome.
+                    if Self::log_caption_button(ui, "\u{e8bb}", "×", "Schließen", None, true)
+                        .clicked()
+                    {
+                        send(egui::ViewportCommand::Close);
+                    }
+                    let (symbol, fallback, hint) = if maximized {
+                        ("\u{e923}", "❐", "Wiederherstellen")
+                    } else {
+                        ("\u{e922}", "□", "Maximieren")
+                    };
+                    if Self::log_caption_button(ui, symbol, fallback, hint, None, false).clicked() {
+                        send(egui::ViewportCommand::Maximized(!maximized));
+                    }
+                    if Self::log_caption_button(ui, "\u{e921}", "−", "Minimieren", None, false)
+                        .clicked()
+                    {
+                        send(egui::ViewportCommand::Minimized(true));
+                    }
+                    let hint = if *pinned {
+                        "Anheften lösen"
+                    } else {
+                        "Immer im Vordergrund"
+                    };
+                    let symbol = if *pinned { "\u{e77a}" } else { "\u{e718}" };
+                    if Self::log_caption_button(ui, symbol, "•", hint, Some(*pinned), false)
+                        .clicked()
+                    {
+                        *pinned = !*pinned;
+                        send(egui::ViewportCommand::WindowLevel(level(*pinned)));
+                    }
+                    let title =
+                        ui.allocate_response(ui.available_size(), egui::Sense::click_and_drag());
+                    ui.painter().text(
+                        title.rect.left_center() + egui::vec2(12.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        "Protokoll",
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        ui.visuals().text_color(),
+                    );
+                    if title.double_clicked() {
+                        send(egui::ViewportCommand::Maximized(!maximized));
+                    } else if title.drag_started_by(egui::PointerButton::Primary) {
+                        send(egui::ViewportCommand::StartDrag);
+                    }
+                });
+            });
+    }
+
+    fn log_caption_button(
+        ui: &mut egui::Ui,
+        symbol: &str,
+        fallback: &str,
+        label: &str,
+        selected: Option<bool>,
+        close: bool,
+    ) -> egui::Response {
+        let response = ui.allocate_response(egui::vec2(46.0, 32.0), egui::Sense::click());
+        response.widget_info(|| match selected {
+            Some(value) => egui::WidgetInfo::selected(egui::Role::CheckBox, true, value, label),
+            None => egui::WidgetInfo::labeled(egui::Role::Button, true, label),
+        });
+        if response.hovered() || response.has_focus() {
+            let fill = if close {
+                egui::Color32::from_rgb(196, 43, 28)
+            } else {
+                SURFACE
+            };
+            ui.painter().rect_filled(response.rect, 0, fill);
+        }
+        let system_icons = ui.data(|data| data.get_temp::<bool>(egui::Id::unique(CAPTION_ICONS)));
+        let (text, font) = if system_icons == Some(true) {
+            (
+                symbol,
+                egui::FontId::new(10.0, egui::FontFamily::Name(CAPTION_ICONS.into())),
+            )
+        } else {
+            (fallback, egui::FontId::proportional(14.0))
+        };
+        let color = if selected == Some(true) {
+            ACCENT
+        } else {
+            ui.visuals().text_color()
+        };
+        ui.painter().text(
+            response.rect.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            font,
+            color,
+        );
+        response.on_hover_text(label)
     }
 
     fn render_log(ui: &mut egui::Ui, book: &mut app_log::Logbook) {
@@ -2591,24 +4410,69 @@ impl AudioLibraryApp {
             );
         });
         ui.separator();
-        let entries: Vec<&app_log::Entry> = book.visible().collect();
-        let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
-        let mut scroll = egui::ScrollArea::both().auto_shrink([false, false]);
+        let font = egui::TextStyle::Monospace.resolve(ui.style());
+        let mut layout = egui::text::LayoutJob::default();
+        for entry in book.visible() {
+            let color = match entry.level {
+                app_log::Level::Info => egui::Color32::from_gray(225),
+                app_log::Level::Debug => MUTED,
+            };
+            if !layout.text.is_empty() {
+                layout.append("\n", 0.0, egui::TextFormat::simple(font.clone(), color));
+            }
+            layout.append(
+                &app_log::line(entry, app_log::local_clock),
+                0.0,
+                egui::TextFormat::simple(font.clone(), color),
+            );
+        }
+        // Lange Meldungen brechen an der Fensterbreite um; deshalb wird nur
+        // senkrecht gescrollt.
+        let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
         // Die neueste Meldung steht oben; Mitlaufen hält die Ansicht dort.
         if book.follow {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
-        scroll.show_rows(ui, row_height, entries.len(), |ui, rows| {
-            for entry in entries.get(rows).unwrap_or_default() {
-                let color = match entry.level {
-                    app_log::Level::Info => egui::Color32::from_gray(225),
-                    app_log::Level::Debug => MUTED,
-                };
-                ui.label(
-                    egui::RichText::new(app_log::line(entry, app_log::local_clock))
-                        .monospace()
-                        .color(color),
-                );
+        scroll.show(ui, |ui| {
+            let id = ui.make_persistent_id("log_text");
+            let layout_id = id.with("layout");
+            let selecting = egui::TextEdit::load_state(ui.ctx(), id)
+                .and_then(|state| state.cursor.char_range())
+                .is_some_and(|range| !range.is_empty());
+            // Neue Meldungen stehen oben. Solange Text markiert ist, muss
+            // die Auswahl auf dieselbe Textfassung zeigen.
+            let layout = if selecting {
+                ui.data_mut(|data| {
+                    data.get_temp::<std::sync::Arc<egui::text::LayoutJob>>(layout_id)
+                })
+            } else {
+                None
+            }
+            .unwrap_or_else(|| std::sync::Arc::new(layout));
+            ui.data_mut(|data| data.insert_temp(layout_id, layout.clone()));
+            let text = layout.text.as_str();
+            let mut read_only = text;
+            let mut layouter = |ui: &egui::Ui, _: &dyn egui::TextBuffer, wrap_width: f32| {
+                let mut job = (*layout).clone();
+                job.wrap.max_width = wrap_width;
+                ui.fonts_mut(|fonts| fonts.layout_job(job))
+            };
+            let mut output = egui::TextEdit::multiline(&mut read_only)
+                .id(id)
+                .font(egui::TextStyle::Monospace)
+                .frame(egui::Frame::NONE)
+                .desired_rows(1)
+                .desired_width(f32::INFINITY)
+                .layouter(&mut layouter)
+                .show(ui);
+            if let Some(range) = output
+                .cursor_range
+                .filter(|range| output.response.secondary_clicked() && !range.is_empty())
+            {
+                ui.ctx().copy_text(range.slice_str(text).to_owned());
+                output.state.cursor.set_char_range(None);
+                output.state.store(ui.ctx(), output.response.id);
+                ui.ctx().request_repaint();
             }
         });
     }
@@ -2642,6 +4506,7 @@ impl eframe::App for AudioLibraryApp {
         {
             self.poll_recording(ctx);
             self.poll_tracks();
+            self.drive_automatic_recording(ctx);
             if (self.recording.is_some()
                 || self.process_recording.is_some()
                 || self.conversion.is_some())
@@ -2675,17 +4540,14 @@ impl eframe::App for AudioLibraryApp {
         }
         self.render_track_selection(ctx);
         #[cfg(target_os = "windows")]
+        self.render_delete_dialog(ctx);
+        #[cfg(target_os = "windows")]
         self.update_webview(ctx, _frame);
         // Jede neue Meldung fordert über `app_log::connect` ein Neuzeichnen
         // an, auch wenn sie aus einem anderen Thread stammt.
         self.logbook.pull();
         if self.logbook.open {
             self.render_log_window(ctx);
-        } else {
-            // Gleich auf welchem Weg das Fenster geschlossen wurde: Beim
-            // nächsten Öffnen entsteht ein neues Fenster, das die dunkle
-            // Titelleiste erneut braucht.
-            ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::unique(LOG_DARK_TITLE)));
         }
 
         if self.screenshot_path.is_some() && !self.screenshot_requested {
@@ -2736,8 +4598,12 @@ fn main() -> Result<(), eframe::Error> {
         .into_rgba8();
     let (width, height) = icon.dimensions();
     let options = eframe::NativeOptions {
+        // Feste Startlage auf dem Hauptbildschirm: links neben der Mitte,
+        // knapp unter dem oberen Rand. Die Position bezieht sich auf den
+        // äußeren Fensterrahmen.
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1400.0, 980.0])
+            .with_inner_size([1400.0, 908.0])
+            .with_position([201.0, 68.0])
             .with_icon(egui::IconData {
                 rgba: icon.into_raw(),
                 width,
@@ -2802,6 +4668,89 @@ mod ui_tests {
     // egui verlangt, dass sie dann ausdrücklich verworfen werden.
     fn discard_output(mut output: egui::FullOutput) {
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn track_progress_follows_only_the_observed_track() {
+        let mut observation = TrackBoundaryObservation {
+            track: tracks::Track {
+                id: "A1".into(),
+                title: "Titel".into(),
+            },
+            start: 0.02,
+            end: None,
+            duration: 200.0,
+            interrupted: false,
+            interruption_reason: None,
+            interruption_trigger: None,
+            capture_started: None,
+            start_received_frame: None,
+            end_received_frame: None,
+            media_origin: None,
+        };
+        assert_eq!(track_progress(&observation, None), Some((0.02, 200.0)));
+        let latest = ("A1".to_owned(), 50.0);
+        assert_eq!(
+            track_progress(&observation, Some(&latest)),
+            Some((50.0, 200.0))
+        );
+        let other = ("B2".to_owned(), 150.0);
+        assert_eq!(
+            track_progress(&observation, Some(&other)),
+            Some((0.02, 200.0))
+        );
+        let beyond = ("A1".to_owned(), 250.0);
+        assert_eq!(
+            track_progress(&observation, Some(&beyond)),
+            Some((200.0, 200.0))
+        );
+        observation.end = Some(199.9);
+        assert_eq!(
+            track_progress(&observation, Some(&latest)),
+            Some((199.9, 200.0))
+        );
+        observation.duration = f64::NAN;
+        assert_eq!(track_progress(&observation, Some(&latest)), None);
+        assert_eq!(clock(59.9), "0:59");
+        assert_eq!(clock(259.0), "4:19");
+        assert_eq!(clock(3_725.0), "1:02:05");
+    }
+
+    #[test]
+    fn reset_returns_a_task_to_pending_and_keeps_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("Titel.wav");
+        std::fs::write(&output, b"x").unwrap();
+        let track = tracks::Track {
+            id: "A1".into(),
+            title: "Titel".into(),
+        };
+        let failed = tracks::Track {
+            id: "B2".into(),
+            title: "Anderer".into(),
+        };
+        let mut app = AudioLibraryApp::new(Some(PathBuf::from("unused.png")));
+        app.tasks = vec![track.clone(), failed.clone()];
+        app.task_outputs.clear();
+        app.task_outputs.insert(track.id.clone(), output.clone());
+        app.task_outputs_path = Some(dir.path().join("task-outputs.json"));
+        app.task_errors.insert(
+            failed.id.clone(),
+            "Wiedergabe wurde nicht angehalten".into(),
+        );
+
+        app.automatic_recording = automatic_recording::Run::new(app.tasks.clone());
+        app.reset_task(&track.id);
+        assert!(app.task_outputs.contains_key(&track.id));
+        app.automatic_recording = None;
+
+        app.reset_task(&track.id);
+        assert!(!app.task_outputs.contains_key(&track.id));
+        assert!(output.is_file());
+        assert!(dir.path().join("task-outputs.json").is_file());
+        app.reset_task(&failed.id);
+        assert!(app.task_errors.is_empty());
+        assert_eq!(app.tasks.len(), 2);
     }
 
     #[test]
@@ -3059,6 +5008,63 @@ mod ui_tests {
     }
 
     #[test]
+    fn automatic_abort_keeps_the_reported_media_diagnosis_after_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("task-aborts.json");
+        let track = tracks::Track {
+            id: "A1".into(),
+            title: "Testtitel".into(),
+        };
+        let mut app = AudioLibraryApp::new(Some(PathBuf::from("unused.png")));
+        app.task_aborts_path = Some(path.clone());
+        app.task_aborts.clear();
+
+        // Der Webplayer-Beobachter meldet „paused“ beziehungsweise
+        // „clock_mismatch“ unabhängig vom auslösenden Ereignis.
+        for (reason, event, duration, expected) in [
+            ("paused", "pause", "10.0", "Medienelement pausiert"),
+            (
+                "clock_mismatch",
+                "timeupdate",
+                "null",
+                "Medienfortschritt und Beobachtungszeit weichen ab",
+            ),
+        ] {
+            let now = std::time::Instant::now();
+            let mut run = automatic_recording::Run::new(vec![track.clone()]).unwrap();
+            run.capture_started(now);
+            assert!(run.start_playback(now + std::time::Duration::from_secs(2)));
+            assert!(run.playback_started(&track, now, 10.0));
+            app.automatic_recording = Some(run);
+            let json = format!(
+                r#"{{"type":"track_boundary","boundary":"interrupted","track":{{"id":"A1","title":"Testtitel"}},"position":5.0,"duration":10.0,"reason":"{reason}","trigger":{{"event":"{event}","position":5.125,"duration":{duration}}}}}"#
+            );
+            app.track_sender
+                .send(Ok(serde_json::from_str(&json).unwrap()))
+                .unwrap();
+            app.poll_tracks();
+            assert!(app.automatic_recording.is_none());
+            assert!(app.task_aborts_error.is_none());
+
+            let restored = task_store::load_aborts(&path).unwrap();
+            let abort = restored.get(&track.id).unwrap();
+            assert_eq!(abort.summary(), expected);
+            let details = abort.details(&track.id);
+            assert!(details.contains(" UTC"));
+            assert!(details.contains("Titel-ID: A1"));
+            assert!(details.contains("Position: 5.125 s"));
+            assert!(details.contains(&format!("Medienereignis: {event}")));
+            if reason != "paused" {
+                assert!(details.contains("Dauer: nicht gemeldet"));
+                assert!(!details.contains("pausiert"));
+            }
+        }
+
+        app.reset_task(&track.id);
+        assert!(task_store::load_aborts(&path).unwrap().is_empty());
+    }
+
+    #[test]
     fn interrupted_track_cannot_be_completed_by_a_late_end_event() {
         let mut app = AudioLibraryApp::new(Some(PathBuf::from("unused.png")));
         let track = tracks::Track {
@@ -3169,37 +5175,6 @@ mod ui_tests {
     }
 
     #[test]
-    fn profile_switch_discards_old_webview_messages() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = AudioLibraryApp::new(Some(PathBuf::from("unused.png")));
-        app.recording_profile =
-            Some(recording_profile::RecordingProfile::acquire(dir.path()).unwrap());
-        let old_sender = app.track_sender.clone();
-        old_sender
-            .send(Ok(tracks::Message::Playback {
-                state: Some(tracks::PlaybackState::Paused),
-            }))
-            .unwrap();
-
-        app.switch_recording_profile();
-        assert!(old_sender
-            .send(Ok(tracks::Message::Playback {
-                state: Some(tracks::PlaybackState::Paused),
-            }))
-            .is_err());
-        app.poll_tracks();
-        assert_eq!(app.playback_state, None);
-
-        app.track_sender
-            .send(Ok(tracks::Message::Playback {
-                state: Some(tracks::PlaybackState::Paused),
-            }))
-            .unwrap();
-        app.poll_tracks();
-        assert_eq!(app.playback_state, Some(tracks::PlaybackState::Paused));
-    }
-
-    #[test]
     fn failed_process_capture_does_not_finish_a_task_or_publish_audio() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("capture.wav");
@@ -3245,13 +5220,17 @@ mod ui_tests {
         app.recording_stopping = true;
         app.finish_process_capture(
             &egui::Context::default(),
-            Ok(loopback::RecordingSummary {
-                info: loopback::RecordingInfo {
-                    path: path.clone(),
-                    sample_rate: 48_000,
-                    channels: 2,
+            Ok(process_loopback::CaptureResult {
+                summary: loopback::RecordingSummary {
+                    info: loopback::RecordingInfo {
+                        path: path.clone(),
+                        sample_rate: 48_000,
+                        channels: 2,
+                    },
+                    frames: 480,
                 },
-                frames: 480,
+                warning: None,
+                incomplete: false,
             }),
         );
         assert!(app.recording_status.contains("Keine FLAC, kein Verlauf"));
@@ -3272,6 +5251,333 @@ mod ui_tests {
         assert!(app.conversion.is_none());
         assert_eq!(app.tasks.len(), 1);
         assert_eq!(app.history.len(), history_count);
+    }
+
+    #[test]
+    fn interrupted_process_capture_converts_with_warning_without_completing_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Ungeprueft-Webplayer-Aufnahme.wav");
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for sample in 0..960 {
+            writer
+                .write_sample(if sample == 0 { 10i16 } else { 0 })
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+        let mut app = AudioLibraryApp::new(Some(PathBuf::from("unused.png")));
+        app.tasks = vec![tracks::Track {
+            id: "B123".into(),
+            title: "Testtitel".into(),
+        }];
+        let history_count = app.history.len();
+        app.recording_format = Some(output_folder::OutputFormat::Flac);
+        let ctx = egui::Context::default();
+        let captured = process_loopback::checked_summary(
+            process_capture::Summary {
+                frames: 480,
+                reason: process_capture::EndReason::Stopped,
+                timeline: process_capture::Report {
+                    gaps: 1,
+                    gap_frames: 120,
+                    gap_span: Some((120, 240)),
+                    ..process_capture::Report::default()
+                },
+                timing: process_capture::CaptureTiming::default(),
+            },
+            path.clone(),
+        )
+        .unwrap();
+        app.finish_process_capture(&ctx, Ok(captured));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.conversion.is_some() && std::time::Instant::now() < deadline {
+            app.poll_recording(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.conversion.is_none(), "Konvertierung antwortete nicht");
+        assert!(path.exists());
+        assert!(path.with_extension("flac").exists());
+        assert!(app.recording_status.contains("Ausgabe:"));
+        assert!(app.recording_status.contains("1 Lücken mit 120"));
+        assert_eq!(app.tasks.len(), 1);
+        assert_eq!(app.history.len(), history_count);
+    }
+
+    #[test]
+    fn automatic_capture_converts_and_queues_next_without_claiming_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Ungeprueft - A.wav");
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for value in [10_i16, -10, 0, 0] {
+            writer.write_sample(value).unwrap();
+        }
+        writer.finalize().unwrap();
+        let first = tracks::Track {
+            id: "A".into(),
+            title: "A".into(),
+        };
+        let second = tracks::Track {
+            id: "B".into(),
+            title: "B".into(),
+        };
+        let mut app = AudioLibraryApp::new(Some(PathBuf::from("unused.png")));
+        app.tasks = vec![first.clone(), second.clone()];
+        app.task_outputs.clear();
+        app.task_outputs_path = Some(dir.path().join("task-outputs.json"));
+        let mut run = automatic_recording::Run::new(app.tasks.clone()).unwrap();
+        let now = std::time::Instant::now();
+        run.capture_started(now);
+        assert!(run.start_playback(now + std::time::Duration::from_secs(2)));
+        assert!(run.playback_started(&first, now, 10.0));
+        assert!(run.playback_ended(&first));
+        app.automatic_recording = Some(run);
+        app.recording_format = Some(output_folder::OutputFormat::Flac);
+        let history_count = app.history.len();
+        let result = process_loopback::checked_summary(
+            process_capture::Summary {
+                frames: 2,
+                reason: process_capture::EndReason::Stopped,
+                timeline: process_capture::Report::default(),
+                timing: process_capture::CaptureTiming::default(),
+            },
+            path.clone(),
+        );
+        let ctx = egui::Context::default();
+        app.finish_process_capture(&ctx, result);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.conversion.is_some() && std::time::Instant::now() < deadline {
+            app.poll_recording(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.conversion.is_none(), "Konvertierung antwortete nicht");
+        assert!(path.with_extension("flac").exists());
+        assert!(app.recording_status.contains("nicht samplegenau geprüft"));
+        assert_eq!(app.history.len(), history_count);
+        assert_eq!(app.tasks.len(), 2);
+        assert_eq!(
+            task_store::load_outputs(app.task_outputs_path.as_ref().unwrap())
+                .unwrap()
+                .get(&first.id),
+            Some(&path.with_extension("flac"))
+        );
+        let run = app.automatic_recording.as_ref().unwrap();
+        assert_eq!(run.track().id, second.id);
+        assert!(matches!(
+            run.phase(),
+            automatic_recording::Phase::WaitingForSilence { .. }
+        ));
+    }
+
+    #[test]
+    fn automatic_queue_stops_when_output_status_cannot_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = tracks::Track {
+            id: "A".into(),
+            title: "A".into(),
+        };
+        let second = tracks::Track {
+            id: "B".into(),
+            title: "B".into(),
+        };
+        let mut run = automatic_recording::Run::new(vec![first.clone(), second]).unwrap();
+        let now = std::time::Instant::now();
+        run.capture_started(now);
+        assert!(run.start_playback(now + std::time::Duration::from_secs(2)));
+        assert!(run.playback_started(&first, now, 10.0));
+        assert!(run.playback_ended(&first));
+        let mut app = AudioLibraryApp::new(Some(PathBuf::from("unused.png")));
+        app.task_outputs.clear();
+        app.task_outputs_path = Some(dir.path().to_path_buf());
+        app.automatic_recording = Some(run);
+        app.conversion_warning = Some("Nicht geprüft".into());
+        let output = dir.path().join("output.wav");
+        std::fs::write(&output, b"saved output").unwrap();
+        app.finish_recording(
+            &egui::Context::default(),
+            Ok(loopback::RecordingSummary {
+                info: loopback::RecordingInfo {
+                    path: output.clone(),
+                    sample_rate: 48_000,
+                    channels: 2,
+                },
+                frames: 2,
+            }),
+        );
+        assert!(app.automatic_recording.is_none());
+        assert!(app.task_outputs.is_empty());
+        assert!(app
+            .recording_status
+            .contains("konnte nicht gespeichert werden"));
+        assert!(output.exists());
+    }
+
+    #[test]
+    fn automatic_queue_reports_pause_failure_after_conversion() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = tracks::Track {
+            id: "A".into(),
+            title: "A".into(),
+        };
+        let second = tracks::Track {
+            id: "B".into(),
+            title: "B".into(),
+        };
+        let now = std::time::Instant::now();
+        let mut run = automatic_recording::Run::new(vec![first.clone(), second]).unwrap();
+        run.capture_started(now);
+        assert!(run.start_playback(now + std::time::Duration::from_secs(2)));
+        assert!(run.playback_started(&first, now, 10.0));
+        assert!(run.playback_ended(&first));
+        let mut app = AudioLibraryApp::new(Some(PathBuf::from("unused.png")));
+        app.automatic_recording = Some(run);
+        app.task_outputs.clear();
+        app.task_outputs_path = Some(dir.path().join("task-outputs.json"));
+        app.playback_state = Some(tracks::PlaybackState::Playing);
+        app.conversion_warning = Some("Nicht geprüft".into());
+        app.finish_recording(
+            &egui::Context::default(),
+            Ok(loopback::RecordingSummary {
+                info: loopback::RecordingInfo {
+                    path: dir.path().join("A.flac"),
+                    sample_rate: 48_000,
+                    channels: 2,
+                },
+                frames: 480,
+            }),
+        );
+        assert!(app.automatic_recording.is_none());
+        assert!(app.track_status.contains("Webplayer ist nicht verfügbar"));
+        assert!(app.task_outputs.contains_key("A"));
+    }
+
+    #[test]
+    fn full_writer_queue_converts_partial_without_completing_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join("Ungeprueft-Aufnahme.wav.123-0.part");
+        let mut writer = hound::WavWriter::create(
+            &partial,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for value in [10_i16, -10, 0, 0] {
+            writer.write_sample(value).unwrap();
+        }
+        writer.finalize().unwrap();
+        let error = process_capture::Error::Interrupted {
+            cause: Box::new(process_capture::Error::WriterQueueFull { timing: None }),
+            partial: partial.clone(),
+        };
+        let result = process_loopback::checked_recording(Err(error), dir.path().join("unused.wav"));
+        let mut app = AudioLibraryApp::new(Some(PathBuf::from("unused.png")));
+        app.tasks = vec![tracks::Track {
+            id: "B123".into(),
+            title: "Testtitel".into(),
+        }];
+        let history_count = app.history.len();
+        app.recording_format = Some(output_folder::OutputFormat::Flac);
+        let ctx = egui::Context::default();
+        app.finish_process_capture(&ctx, result);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.conversion.is_some() && std::time::Instant::now() < deadline {
+            app.poll_recording(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.conversion.is_none(), "Konvertierung antwortete nicht");
+        assert!(partial.exists());
+        assert!(dir
+            .path()
+            .join("Ungeprueft-Aufnahme.wav.123-0.part.flac")
+            .exists());
+        assert!(app.recording_status.contains("Unvollständige Teilaufnahme"));
+        assert!(app.recording_status.contains("Kein Verlaufseintrag"));
+        assert_eq!(app.tasks.len(), 1);
+        assert_eq!(app.history.len(), history_count);
+    }
+
+    #[test]
+    #[ignore = "Manueller Test mit einer vorhandenen WAV-Teildatei"]
+    fn convert_existing_partial_recording() {
+        let source = std::env::var_os("OPEN_AUDIO_PARTIAL_WAV")
+            .map(PathBuf::from)
+            .expect("OPEN_AUDIO_PARTIAL_WAV muss eine WAV-Teildatei angeben");
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join("Ungeprueft-Aufnahme.wav.part");
+        std::fs::copy(source, &partial).unwrap();
+        let error = process_capture::Error::Interrupted {
+            cause: Box::new(process_capture::Error::WriterQueueFull { timing: None }),
+            partial: partial.clone(),
+        };
+        let result = process_loopback::checked_recording(Err(error), dir.path().join("unused.wav"));
+        let mut app = AudioLibraryApp::new(Some(PathBuf::from("unused.png")));
+        let history_count = app.history.len();
+        app.recording_format = Some(output_folder::OutputFormat::Flac);
+        let ctx = egui::Context::default();
+        app.finish_process_capture(&ctx, result);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        while app.conversion.is_some() && std::time::Instant::now() < deadline {
+            app.poll_recording(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.conversion.is_none(), "Konvertierung antwortete nicht");
+        assert!(
+            dir.path()
+                .join("Ungeprueft-Aufnahme.wav.part.flac")
+                .exists(),
+            "{}",
+            app.recording_status
+        );
+        assert!(app.recording_status.contains("Unvollständige Teilaufnahme"));
+        assert!(app.recording_status.contains("Kein Verlaufseintrag"));
+        assert_eq!(app.history.len(), history_count);
+        println!("{}", app.recording_status);
+    }
+
+    #[test]
+    fn interrupted_wav_is_not_added_to_history() {
+        let mut app = AudioLibraryApp::new(Some(PathBuf::from("unused.png")));
+        let history_count = app.history.len();
+        app.recording_format = Some(output_folder::OutputFormat::Wav);
+        app.finish_process_capture(
+            &egui::Context::default(),
+            Ok(process_loopback::CaptureResult {
+                summary: loopback::RecordingSummary {
+                    info: loopback::RecordingInfo {
+                        path: PathBuf::from("Ungeprueft-Webplayer-Aufnahme.wav"),
+                        sample_rate: 48_000,
+                        channels: 2,
+                    },
+                    frames: 480,
+                },
+                warning: Some("Eine Lücke".into()),
+                incomplete: false,
+            }),
+        );
+        assert!(app.recording_status.contains("Ausgabe:"));
+        assert!(app.recording_status.contains("Eine Lücke"));
+        assert_eq!(app.history.len(), history_count);
+        assert!(app.conversion_warning.is_none());
     }
 
     fn shown_texts(output: &egui::FullOutput) -> Vec<String> {
@@ -3330,7 +5636,12 @@ mod ui_tests {
             });
             let texts = shown_texts(&output);
             discard_output(output);
-            let row = |needle: &str| texts.iter().position(|text| text.contains(needle));
+            let row = |needle: &str| {
+                texts
+                    .iter()
+                    .flat_map(|text| text.lines())
+                    .position(|text| text.contains(needle))
+            };
             (row("Aufnahme beendet"), row("Titelgrenze Start"))
         };
         let (older, newer) = render(&mut book);
@@ -3346,6 +5657,190 @@ mod ui_tests {
         book.area = None;
         book.clear();
         assert_eq!(render(&mut book), (None, None));
+    }
+
+    #[test]
+    fn long_log_messages_wrap_at_the_window_width() {
+        let ctx = egui::Context::default();
+        AudioLibraryApp::configure_style(&ctx);
+        let mut book = app_log::Logbook::new();
+        let path = "C:\\Musik\\".to_owned() + &"Ordner".repeat(40) + "\\Titel.wav";
+        book.push(log_entry(
+            app_log::Level::Info,
+            app_log::Area::Output,
+            &format!("Umgewandelt: {path} und noch einige Wörter dahinter"),
+        ));
+        let width = 420.0;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .show(ui, |ui| AudioLibraryApp::render_log(ui, &mut book));
+            },
+        );
+        fn find(shape: &egui::Shape, found: &mut Vec<std::sync::Arc<egui::Galley>>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text().contains("Umgewandelt") => {
+                    found.push(text.galley.clone());
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| find(shape, found)),
+                _ => {}
+            }
+        }
+        let mut galleys = Vec::new();
+        for clipped in &output.shapes {
+            find(&clipped.shape, &mut galleys);
+        }
+        discard_output(output);
+        let galley = galleys.first().expect("Meldung wird angezeigt");
+        // Auch der Pfad ohne Leerzeichen bricht um; nichts ragt über den Rand.
+        assert!(galley.rows.len() >= 3, "{} Zeilen", galley.rows.len());
+        assert!(galley.size().x <= width, "Breite {}", galley.size().x);
+    }
+
+    #[test]
+    fn log_pin_switches_window_level_in_both_directions() {
+        let ctx = egui::Context::default();
+        AudioLibraryApp::configure_style(&ctx);
+        let mut pinned = false;
+        let render = |pinned: &mut bool, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 400.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    AudioLibraryApp::render_log_title_bar(ui, pinned, |pinned| {
+                        if pinned {
+                            egui::WindowLevel::AlwaysOnTop
+                        } else {
+                            egui::WindowLevel::Normal
+                        }
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let first = render(&mut pinned, Vec::new());
+        let position = first
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if matches!(text.galley.text(), "\u{e718}" | "•") => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .unwrap();
+        for expected in [egui::WindowLevel::AlwaysOnTop, egui::WindowLevel::Normal] {
+            let mut events = vec![egui::Event::PointerMoved(position)];
+            events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }));
+            let output = render(&mut pinned, events);
+            assert_eq!(pinned, expected == egui::WindowLevel::AlwaysOnTop);
+            assert!(output.viewport_output.values().any(|viewport| {
+                viewport.commands.iter().any(|command| {
+                    matches!(command, egui::ViewportCommand::WindowLevel(level) if *level == expected)
+                })
+            }));
+        }
+    }
+
+    #[test]
+    fn log_secondary_click_copies_selection_once() {
+        let ctx = egui::Context::default();
+        AudioLibraryApp::configure_style(&ctx);
+        let mut book = app_log::Logbook::new();
+        book.push(log_entry(
+            app_log::Level::Info,
+            app_log::Area::App,
+            "Einträge prüfen",
+        ));
+        let render = |book: &mut app_log::Logbook, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 400.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .show(ui, |ui| AudioLibraryApp::render_log(ui, book));
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let first = render(&mut book, Vec::new());
+        let position = first
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().contains("Einträge prüfen") => {
+                    Some(text.pos + egui::vec2(5.0, text.galley.size().y / 2.0))
+                }
+                _ => None,
+            })
+            .unwrap();
+        let click = |button| {
+            let mut events = vec![egui::Event::PointerMoved(position)];
+            events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+                pos: position,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }));
+            events
+        };
+        let _ = render(&mut book, click(egui::PointerButton::Primary));
+        let _ = render(
+            &mut book,
+            vec![egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+        );
+        let expected = book.visible_text(app_log::local_clock);
+        book.push(log_entry(
+            app_log::Level::Info,
+            app_log::Area::App,
+            "Neu eingetroffene Meldung",
+        ));
+        let copy = render(&mut book, click(egui::PointerButton::Secondary));
+        assert!(copy
+            .platform_output
+            .commands
+            .contains(&egui::OutputCommand::CopyText(expected)));
+        let repeat = render(&mut book, click(egui::PointerButton::Secondary));
+        assert!(!repeat
+            .platform_output
+            .commands
+            .iter()
+            .any(|command| matches!(command, egui::OutputCommand::CopyText(_))));
+        assert!(shown_texts(&repeat)
+            .iter()
+            .any(|text| text.contains("Neu eingetroffene Meldung")));
     }
 
     #[test]
@@ -3415,8 +5910,26 @@ mod ui_tests {
             discard_output(ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let available = ui.available_width();
-                    let first = AudioLibraryApp::render_task_row(ui, &track).rect;
-                    let second = AudioLibraryApp::render_task_row(ui, &track).rect;
+                    let first = AudioLibraryApp::render_task_row(
+                        ui,
+                        &track,
+                        None,
+                        Some(300.0),
+                        None,
+                        None,
+                        None,
+                    )
+                    .rect;
+                    let second = AudioLibraryApp::render_task_row(
+                        ui,
+                        &track,
+                        None,
+                        None,
+                        Some((83.0, 475.88)),
+                        Some("x"),
+                        None,
+                    )
+                    .rect;
                     assert!((first.width() - available).abs() < 1.0, "{first:?}");
                     assert!((second.width() - available).abs() < 1.0, "{second:?}");
                     assert!(first.height() < 50.0, "{first:?}");
@@ -3424,6 +5937,99 @@ mod ui_tests {
                 });
             }));
         }
+    }
+
+    #[test]
+    fn durations_are_kept_only_for_queued_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task-durations.json");
+        let mut app = AudioLibraryApp::new(Some(PathBuf::from("unused.png")));
+        app.tasks.clear();
+        app.task_durations.clear();
+        app.task_durations_path = Some(path.clone());
+        app.selection_details.insert(
+            "A1".into(),
+            tracks::TrackDetails {
+                id: "A1".into(),
+                artist: None,
+                album: None,
+                duration: Some("5:00".into()),
+            },
+        );
+        let track = |id: &str| tracks::Track {
+            id: id.into(),
+            title: format!("Titel {id}"),
+        };
+        // Die Aufgabenliste selbst wird hier nicht gespeichert.
+        app.tasks = vec![track("A1"), track("B2")];
+        app.remember_durations([
+            ("A1".to_owned(), 300.0),
+            ("C3".to_owned(), 120.0),
+            ("B2".to_owned(), f64::NAN),
+        ]);
+        assert_eq!(app.task_durations.get("A1"), Some(&300.0));
+        assert_eq!(app.task_durations.len(), 1);
+        app.remember_durations([("B2".to_owned(), 475.88)]);
+        let saved = task_store::load_durations(&path).unwrap();
+        assert_eq!(saved.get("B2"), Some(&475.88));
+        assert_eq!(saved.len(), 2);
+    }
+
+    #[test]
+    fn task_row_diagnosis_stays_inside_the_row() {
+        // Wie in der Aufgabenliste: Häkchen und Knöpfe stehen links in einer
+        // waagerechten Zeile, die Aufgabenzeile füllt den Rest. Der
+        // Abbruchgrund steht rechts in derselben Zeile.
+        let ctx = egui::Context::default();
+        AudioLibraryApp::configure_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let track = tracks::Track {
+            id: "A1".into(),
+            title: "God Is a DJ".into(),
+        };
+        discard_output(ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let right = ui.max_rect().right();
+                ui.horizontal(|ui| {
+                    let _ = ui.button("Entfernen");
+                    let row = AudioLibraryApp::render_task_row(
+                        ui,
+                        &track,
+                        None,
+                        Some(300.0),
+                        None,
+                        None,
+                        Some(("Vom Benutzer abgebrochen", "Einzelheiten".into())),
+                    )
+                    .rect;
+                    assert!(row.right() <= right + 1.0, "{row:?} rechts von {right}");
+                    assert!(
+                        row.height() < 50.0,
+                        "Abbruchgrund in zweiter Zeile: {row:?}"
+                    );
+                });
+                ui.horizontal(|ui| {
+                    let _ = ui.button("Entfernen");
+                    let row = AudioLibraryApp::render_task_row(
+                        ui,
+                        &track,
+                        None,
+                        Some(300.0),
+                        Some((14.0, 300.0)),
+                        None,
+                        None,
+                    )
+                    .rect;
+                    assert!(row.right() <= right + 1.0, "{row:?} rechts von {right}");
+                });
+            });
+        }));
     }
 
     #[test]
@@ -3551,11 +6157,17 @@ mod ui_tests {
                 system_theme: Some(egui::Theme::Light),
                 ..Default::default()
             };
-            discard_output(ctx.run_ui(input, |ui| {
+            let output = ctx.run_ui(input, |ui| {
                 app.render_sidebar(ui);
                 app.render_top_bar(ui);
                 app.render_content(ui);
-            }));
+            });
+            let texts = shown_texts(&output);
+            discard_output(output);
+            assert!(!texts.iter().any(|text| text == "Werkzeuge"));
+            for label in ["Musik", "Aufgaben", "Verlauf", "Einstellungen"] {
+                assert!(texts.iter().any(|text| text == label), "{label} fehlt");
+            }
             let rect = app.webview_rect.expect("Webplayer area");
             assert!(ctx.global_style().visuals.dark_mode);
             assert_eq!(

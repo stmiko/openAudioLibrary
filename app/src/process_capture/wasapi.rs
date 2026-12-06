@@ -13,7 +13,7 @@ use windows::Win32::System::Threading::{
 use super::target::Target;
 use super::timeline::{Flags, Packet};
 use super::wav::{CHANNELS, SAMPLE_RATE};
-use super::{Error, Source, Step};
+use super::{Error, ReadTiming, Source, Step};
 
 pub struct Com;
 
@@ -157,7 +157,17 @@ pub struct LoopbackSource {
     ready: Event,
     target: Target,
     started: u64,
+    /// Beim Start schon gelesene Pakete, die `next` zuerst liefert.
+    pending: Vec<Packet>,
+    read_timing: Option<ReadTiming>,
+    #[cfg(test)]
+    wait_timeout_ms: u32,
 }
+
+/// Höchste Wartezeit auf das erste Paket nach `Start`. Gemessen vergingen bis
+/// dahin 20 bis gut 50 ms, je nach Systemlast; die Grenze trennt nur eine
+/// hängende Audio-Engine von einer langsam anlaufenden.
+const FIRST_PACKET_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl LoopbackSource {
     pub fn open(target: Target) -> Result<Self, Error> {
@@ -195,14 +205,46 @@ impl LoopbackSource {
                 .SetEventHandle(ready.0)
                 .map_err(step("SetEventHandle"))?;
             client.Start().map_err(step("Start"))?;
-            let started = now();
-            Ok(LoopbackSource {
+            let mut source = LoopbackSource {
                 client,
                 capture,
                 ready,
                 target,
-                started,
-            })
+                started: 0,
+                pending: Vec::new(),
+                read_timing: None,
+                #[cfg(test)]
+                wait_timeout_ms: 50,
+            };
+            source.await_first_packet()?;
+            Ok(source)
+        }
+    }
+
+    /// Legt den Aufnahmestart auf den Zeitstempel des ersten Pakets. Bis die
+    /// Audio-Engine nach `Start` Pakete liefert, vergeht je nach Systemlast
+    /// unterschiedlich viel Zeit; in dieser Anlaufzeit wird nichts
+    /// aufgenommen, sie ist also keine Lücke der Aufnahme. Frame 0 der Datei
+    /// entspricht damit dem ersten tatsächlich gelieferten Frame.
+    fn await_first_packet(&mut self) -> Result<(), Error> {
+        let deadline = std::time::Instant::now() + FIRST_PACKET_WAIT;
+        loop {
+            let packets = self.read()?;
+            if let Some(first) = packets.first() {
+                self.started = first.time;
+                self.pending = packets;
+                return Ok(());
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(Error::NoFirstPacket);
+            }
+            let millis = u32::try_from(left.as_millis()).unwrap_or(u32::MAX).max(1);
+            // SAFETY: Das Ereignis lebt in `self`.
+            let waited = unsafe { WaitForSingleObject(self.ready.0, millis) };
+            if waited == WAIT_FAILED {
+                return Err(Error::Capture("Warten", windows::core::Error::from_win32()));
+            }
         }
     }
 
@@ -259,6 +301,11 @@ impl LoopbackSource {
         }
         Ok(packets)
     }
+
+    #[cfg(test)]
+    pub(super) fn set_wait_timeout(&mut self, millis: u32) {
+        self.wait_timeout_ms = millis;
+    }
 }
 
 /// Aktuelle Zeit in 100-ns-Einheiten auf der Basis von `QueryPerformanceCounter`,
@@ -283,14 +330,30 @@ impl Source for LoopbackSource {
     }
 
     fn next(&mut self) -> Result<Step, Error> {
+        self.read_timing = None;
+        if !self.pending.is_empty() {
+            return Ok(Step::Data(std::mem::take(&mut self.pending)));
+        }
         // SAFETY: Beide Handles leben in `self`. Die kurze Wartezeit sorgt
         // dafür, dass ein Stopp auch ohne Audiopakete bemerkt wird.
+        #[cfg(test)]
+        let timeout = self.wait_timeout_ms;
+        #[cfg(not(test))]
+        let timeout = 50;
+        let started = std::time::Instant::now();
         let waited =
-            unsafe { WaitForMultipleObjects(&[self.target.handle, self.ready.0], false, 50) };
+            unsafe { WaitForMultipleObjects(&[self.target.handle, self.ready.0], false, timeout) };
+        let wait = (started.elapsed().as_nanos() / 100).min(u128::from(u64::MAX)) as u64;
         if waited == WAIT_FAILED {
             return Err(Error::Capture("Warten", windows::core::Error::from_win32()));
         }
+        let started = std::time::Instant::now();
         let packets = self.read()?;
+        let packet_read = (started.elapsed().as_nanos() / 100).min(u128::from(u64::MAX)) as u64;
+        self.read_timing = Some(ReadTiming {
+            wait,
+            packets: packet_read,
+        });
         Ok(if waited == WAIT_OBJECT_0 {
             Step::TargetExited(packets)
         } else {
@@ -298,8 +361,15 @@ impl Source for LoopbackSource {
         })
     }
 
+    fn read_timing(&self) -> Option<ReadTiming> {
+        self.read_timing
+    }
+
     fn drain(&mut self) -> Result<Vec<Packet>, Error> {
-        self.read()
+        self.read_timing = None;
+        let mut packets = std::mem::take(&mut self.pending);
+        packets.extend(self.read()?);
+        Ok(packets)
     }
 }
 
@@ -315,6 +385,23 @@ impl Drop for LoopbackSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_timing_describes_only_the_latest_wait_and_read() {
+        std::thread::spawn(|| {
+            let _com = Com::start().unwrap();
+            let target = super::super::target::open_own(std::process::id()).unwrap();
+            let mut source = LoopbackSource::open(target).unwrap();
+            source.next().unwrap();
+            assert_eq!(source.read_timing(), None);
+            source.next().unwrap();
+            assert!(source.read_timing().is_some());
+            source.drain().unwrap();
+            assert_eq!(source.read_timing(), None);
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn late_callback_keeps_activation_data_owned() {

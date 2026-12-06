@@ -44,8 +44,8 @@ else
     git diff --cached --check
 fi
 
-printf '\nFuehre die Codepruefung aus (app/check.ps1)...\n'
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File app/check.ps1
+printf '\nFuehre die Codepruefung aus (app/check.ps1 -Full)...\n'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File app/check.ps1 -Full
 
 # Aenderungen, die erst waehrend der Tests entstanden sind (oder in einem anderen Programm, z. B. dem
 # Editor, geaendert wurden), sind nicht vorgemerkt und werden nicht mit hochgeladen.
@@ -74,3 +74,30 @@ printf '\nLade %s nach origin hoch...\n' "$branch"
 git push --set-upstream origin "$branch"
 printf '\nUpload abgeschlossen. Stand danach:\n'
 git status -sb
+
+# Optional: der Tag v<Version> startet auf GitHub den Release-Workflow (Windows-EXE).
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml | head -1)"
+if [[ -z "$version" ]]; then
+    printf '\nHinweis: Version in app/Cargo.toml nicht gefunden; kein Release-Tag moeglich.\n'
+    exit 0
+fi
+tag="v$version"
+printf '\nRelease-Tag %s anlegen und hochladen (GitHub baut und veroeffentlicht dann das Release)? [j/N]: ' "$tag"
+IFS= read -r answer
+answer="${answer#$'\xef\xbb\xbf'}"
+if [[ ! "$answer" =~ ^[jJyY]$ ]]; then
+    printf 'Kein Release-Tag.\n'
+    exit 0
+fi
+
+if git rev-parse --verify --quiet "refs/tags/$tag" >/dev/null || [[ -n "$(git ls-remote --tags origin "refs/tags/$tag")" ]]; then
+    printf 'Fehler: Der Tag %s existiert schon. Erst mit app\\build.cmd eine neue Version bauen.\n' "$tag" >&2
+    exit 1
+fi
+if [[ "$branch" != "main" ]]; then
+    printf 'Hinweis: Der Tag kommt auf Branch %s, nicht auf main.\n' "$branch"
+fi
+
+git tag "$tag"
+git push origin "$tag"
+printf '\nRelease-Tag %s hochgeladen. Das Release erscheint nach dem Build unter Releases auf GitHub.\n' "$tag"

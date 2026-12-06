@@ -19,17 +19,27 @@ pub fn browser_process_id(webview: &WebView) -> Result<u32, String> {
     Ok(pid)
 }
 
-pub fn checked_summary(
-    summary: Summary,
-    path: PathBuf,
-) -> Result<crate::loopback::RecordingSummary, String> {
+#[derive(Debug)]
+pub struct CaptureResult {
+    pub summary: crate::loopback::RecordingSummary,
+    pub warning: Option<String>,
+    pub incomplete: bool,
+}
+
+pub fn checked_summary(summary: Summary, path: PathBuf) -> Result<CaptureResult, String> {
     if summary.reason != crate::process_capture::EndReason::Stopped {
         return Err(format!(
             "Der Webplayer-Prozess wurde beendet; die unvollständige WAV-Datei bleibt erhalten: {}",
             path.display()
         ));
     }
-    if summary.frames == 0 || summary.timeline.gaps != 0 || summary.timeline.discontinuities != 0 {
+    if summary.frames == 0 {
+        return Err(format!(
+            "Die Prozessaufnahme enthält keine Audiodaten; die WAV-Datei bleibt erhalten: {}",
+            path.display()
+        ));
+    }
+    let warning = if summary.timeline.gaps != 0 || summary.timeline.discontinuities != 0 {
         let milliseconds = |ticks: u64| format!("{}.{:03}", ticks / 10_000, ticks % 10_000 / 10);
         let gap_span = match summary.timeline.gap_span {
             Some((start, end)) => {
@@ -61,13 +71,21 @@ pub fn checked_summary(
                 .map_or_else(|| "nicht verfügbar".to_owned(), |value| {
                     format!("{} ms", milliseconds(value))
                 });
+            let stages = match (summary.timing.gap_wait, summary.timing.gap_packet_read) {
+                (Some(wait), Some(packets)) => format!(
+                    ", Warten auf Ereignis maximal {} ms, anschließendes Paketlesen maximal {} ms",
+                    milliseconds(wait),
+                    milliseconds(packets)
+                ),
+                _ => String::new(),
+            };
             format!(
-                ", bei Lücken längste Paketabholung {} ms, Zeit seit voriger Abholung maximal {between} und vorangehendes Schreiben in Verarbeitungsreihenfolge maximal {previous}",
+                ", bei Lücken längste Paketabholung {} ms, Zeit seit voriger Abholung maximal {between} und vorangehendes Schreiben in Verarbeitungsreihenfolge maximal {previous}{stages}",
                 milliseconds(read)
             )
         });
-        return Err(format!(
-            "Die Prozessaufnahme enthält keine Audiodaten oder eine Unterbrechung ({} Frames, {} Lücken mit {} eingefügten Frames, {} Discontinuities{}{}{}; {} Paketzeitstempel angepasst, maximal {} Frames früher und {} Frames später; längste Paketabholung {} ms, längste Zeit zwischen Abholungen {} ms, längstes Schreiben {} ms); die WAV-Datei bleibt erhalten: {}",
+        Some(format!(
+            "Die Prozessaufnahme enthält eine Unterbrechung ({} Frames, {} Lücken mit {} eingefügten Frames, {} Discontinuities{}{}{}; {} Paketzeitstempel angepasst, maximal {} Frames früher und {} Frames später; längste Paketabholung {} ms, längste Zeit zwischen Abholungen {} ms, längstes Schreiben {} ms); die WAV-Datei bleibt erhalten: {}",
             summary.frames,
             summary.timeline.gaps,
             summary.timeline.gap_frames,
@@ -82,8 +100,10 @@ pub fn checked_summary(
             milliseconds(summary.timing.longest_between_reads),
             milliseconds(summary.timing.longest_write),
             path.display()
-        ));
-    }
+        ))
+    } else {
+        None
+    };
     let verify_wav = || -> Result<bool, hound::Error> {
         let mut wav = hound::WavReader::open(&path)?;
         let spec = wav.spec();
@@ -124,20 +144,65 @@ pub fn checked_summary(
             path.display()
         ));
     }
-    Ok(crate::loopback::RecordingSummary {
-        info: crate::loopback::RecordingInfo {
-            path,
-            sample_rate: crate::process_capture::wav::SAMPLE_RATE,
-            channels: crate::process_capture::wav::CHANNELS,
+    Ok(CaptureResult {
+        summary: crate::loopback::RecordingSummary {
+            info: crate::loopback::RecordingInfo {
+                path,
+                sample_rate: crate::process_capture::wav::SAMPLE_RATE,
+                channels: crate::process_capture::wav::CHANNELS,
+            },
+            frames: summary.frames,
         },
-        frames: summary.frames,
+        warning,
+        incomplete: false,
     })
+}
+
+pub(crate) fn checked_recording(
+    result: Result<Summary, crate::process_capture::Error>,
+    destination: PathBuf,
+) -> Result<CaptureResult, String> {
+    match result {
+        Ok(summary) => checked_summary(summary, destination),
+        Err(error) => {
+            let message = error.to_string();
+            match error {
+                crate::process_capture::Error::Interrupted { cause, partial }
+                    if matches!(
+                        cause.as_ref(),
+                        crate::process_capture::Error::WriterQueueFull { .. }
+                    ) =>
+                {
+                    let reader = hound::WavReader::open(&partial).map_err(|error| {
+                        format!("{message}; Teilaufnahme nicht lesbar: {error}")
+                    })?;
+                    let frames = u64::from(reader.duration());
+                    drop(reader);
+                    let summary = Summary {
+                        frames,
+                        reason: crate::process_capture::EndReason::Stopped,
+                        timeline: crate::process_capture::Report::default(),
+                        timing: crate::process_capture::CaptureTiming::default(),
+                    };
+                    let mut capture = checked_summary(summary, partial).map_err(|error| {
+                        format!("{message}; Teilaufnahme nicht verwertbar: {error}")
+                    })?;
+                    capture.warning = Some(format!(
+                        "Unvollständige Teilaufnahme nach Schreibpufferüberlauf: {message}"
+                    ));
+                    capture.incomplete = true;
+                    Ok(capture)
+                }
+                _ => Err(message),
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
 pub enum Event {
     Started(u64),
-    Finished(Result<crate::loopback::RecordingSummary, String>),
+    Finished(Result<CaptureResult, String>),
 }
 
 pub struct ProcessRecording {
@@ -186,10 +251,7 @@ impl ProcessRecording {
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
                 }
-                let result = recording
-                    .stop()
-                    .map_err(|error| error.to_string())
-                    .and_then(|summary| checked_summary(summary, destination));
+                let result = checked_recording(recording.stop(), destination);
                 if let Err(error) = event_tx.send(Event::Finished(result)) {
                     eprintln!("Prozessaufnahme: Ergebnis konnte nicht zugestellt werden: {error}");
                 }
@@ -219,6 +281,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn full_writer_queue_preserves_and_converts_a_valid_partial_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join("Ungeprueft-Aufnahme.wav.123-0.part");
+        let mut writer = hound::WavWriter::create(
+            &partial,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for value in [10_i16, -10, 0, 0] {
+            writer.write_sample(value).unwrap();
+        }
+        writer.finalize().unwrap();
+        let before = std::fs::read(&partial).unwrap();
+        let error = || crate::process_capture::Error::Interrupted {
+            cause: Box::new(crate::process_capture::Error::WriterQueueFull {
+                timing: Some(crate::process_capture::CaptureTiming::default()),
+            }),
+            partial: partial.clone(),
+        };
+        let captured = checked_recording(Err(error()), dir.path().join("unused.wav")).unwrap();
+        assert_eq!(captured.summary.info.path, partial);
+        assert_eq!(captured.summary.frames, 2);
+        assert!(captured
+            .warning
+            .unwrap()
+            .contains("Unvollständige Teilaufnahme"));
+        let flac = partial.with_extension("flac");
+        crate::flac::convert_wav(&partial, &flac).unwrap();
+        let samples: Vec<_> = claxon::FlacReader::open(flac)
+            .unwrap()
+            .samples()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(samples, [10, -10, 0, 0]);
+        assert_eq!(std::fs::read(&partial).unwrap(), before);
+
+        std::fs::write(&partial, b"invalid").unwrap();
+        assert!(checked_recording(Err(error()), dir.path().join("unused.wav")).is_err());
+        let error = crate::process_capture::Error::Interrupted {
+            cause: Box::new(crate::process_capture::Error::WriterUnavailable),
+            partial,
+        };
+        assert!(checked_recording(Err(error), dir.path().join("unused.wav")).is_err());
+    }
+
+    #[test]
     fn invalid_process_reports_failure_without_creating_output() {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("capture.wav");
@@ -236,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_process_recordings_are_not_accepted() {
+    fn interrupted_process_recordings_are_warned_and_other_failures_rejected() {
         use crate::process_capture::{EndReason, Report};
 
         let valid = Summary {
@@ -264,6 +377,8 @@ mod tests {
         }
         writer.finalize().unwrap();
         assert!(checked_summary(valid, path.clone()).is_ok());
+        let gap_path = dir.path().join("gap.wav");
+        std::fs::copy(&path, &gap_path).unwrap();
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_len(file.metadata().unwrap().len() - 2).unwrap();
         drop(file);
@@ -287,7 +402,7 @@ mod tests {
             PathBuf::from("ended.wav")
         )
         .is_err());
-        let error = checked_summary(
+        let result = checked_summary(
             Summary {
                 timeline: Report {
                     gaps: 1,
@@ -318,12 +433,15 @@ mod tests {
                     gap_read: Some(6_000_000),
                     gap_between_reads: Some(200_000),
                     gap_previous_write: Some(25_000),
+                    gap_wait: Some(3_000_000),
+                    gap_packet_read: Some(5_000),
                 },
                 ..valid
             },
-            PathBuf::from("gap.wav"),
+            gap_path,
         )
-        .unwrap_err();
+        .unwrap();
+        let error = result.warning.expect("Unterbrechung muss sichtbar sein");
         assert!(
             error.contains("48000 Frames, 1 Lücken mit 480 eingefügten Frames, 2 Discontinuities")
         );
@@ -337,6 +455,9 @@ mod tests {
         assert!(
             error.contains("Paketabholung 600.000 ms, Zeit seit voriger Abholung maximal 20.000 ms und vorangehendes Schreiben in Verarbeitungsreihenfolge maximal 2.500 ms")
         );
+        assert!(error.contains(
+            "Warten auf Ereignis maximal 300.000 ms, anschließendes Paketlesen maximal 0.500 ms"
+        ));
         assert!(
             checked_summary(Summary { frames: 0, ..valid }, PathBuf::from("empty.wav")).is_err()
         );

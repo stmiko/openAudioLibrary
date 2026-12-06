@@ -4,18 +4,22 @@
 /*
 !/.gitignore
 !/.gitattributes
+!/.github/
 !/README.md
-!/LICENSE-MIT
 !/LICENSE-APACHE
 !/git_deploy.sh
 !/git_deploy.cmd
 !/app/
+!/tools/
 
 # Build-Ausgaben und lokale Ablagen
 /app/target/
 /app/builds/
+/app/dist/
 /app/shots/
 /app/app/
+/tools/*.exe
+/tools/*/target/
 
 # Aufnahmen, Protokolle, Debugsymbole, Zugangsdaten
 *.wav
@@ -29,3 +33,5 @@
 *.pem
 *.p12
 *.pfx
+
+investigation.cany/investigation/electron-player-test/README.md

@@ -1,13 +1,13 @@
 (() => {
   if (location.protocol !== "https:" || location.hostname !== "music.amazon.de" || window !== window.top) return;
 
-  // Glanzlicht oben, drei Farbflecken und ein dunklerer Grund.
+  // Leichtes Glanzlicht, drei Farbflecken und ein heller Grund.
   const ANALYSIS_LAYERS = [
-    "radial-gradient(circle at 34% 22%, rgba(255,255,255,.62), rgba(255,255,255,0) 30%)",
-    "radial-gradient(circle, rgba(255,92,207,.95), rgba(255,92,207,0) 58%)",
-    "radial-gradient(circle, rgba(64,196,255,.95), rgba(64,196,255,0) 58%)",
-    "radial-gradient(circle, rgba(255,201,143,.9), rgba(255,201,143,0) 55%)",
-    "linear-gradient(140deg, #7f6cf2, #c25ad9)"
+    "radial-gradient(circle at 32% 24%, rgba(255,255,255,.35), rgba(255,255,255,0) 32%)",
+    "radial-gradient(circle, rgba(255,105,200,.95), rgba(255,105,200,0) 60%)",
+    "radial-gradient(circle, rgba(60,170,250,.95), rgba(60,170,250,0) 60%)",
+    "radial-gradient(circle, rgba(255,214,150,.95), rgba(255,214,150,0) 58%)",
+    "linear-gradient(140deg, #f08ad8, #8ec5f5)"
   ].join(", ");
 
   // Mittelpunkte der Farbflecken auf einer Kreisbahn, je um ein Drittel
@@ -20,47 +20,53 @@
     return ["0% 0%", ...spots, "0% 0%"].join(", ");
   }
 
-  // Wandernde Farbflecken, ruhiges Atmen und ein Lichtring, der sich am
-  // Höhepunkt löst und ausläuft. Ohne Web Animations API bleibt der Button
-  // statisch; bei reduzierter Bewegung wandern nur die Farben.
+  // Ein Zyklus dauert 7,2 s: Ring läuft aus (0–0,7 s), Ruhe, Anschwellen auf
+  // 120 % (5,3–6,0 s), Halten bis 6,6 s, Zurückgehen bis 7,1 s.
+  const PULSE_MS = 7200;
+  function pulseFrame(offset, scale, ringAlpha, ringOffset, easing) {
+    return {
+      offset, easing, scale: String(scale),
+      outline: `2px solid rgba(255,236,250,${ringAlpha})`,
+      outlineOffset: `${ringOffset}px`
+    };
+  }
+
   function styleAnalysisButton(target) {
     Object.assign(target.style, {
-      border: "1.5px solid rgba(255,255,255,.75)",
+      border: "1.5px solid rgba(255,255,255,.8)",
       color: "white",
       font: "300 42px/1 sans-serif",
-      textShadow: "0 1px 6px rgba(40,20,90,.45)",
+      textShadow: "0 1px 4px rgba(90,40,120,.35)",
       backgroundImage: ANALYSIS_LAYERS,
       backgroundSize: "100% 100%, 170% 170%, 170% 170%, 170% 170%, 100% 100%",
       backgroundPosition: orbit(0),
       backgroundRepeat: "no-repeat",
-      boxShadow: "0 6px 22px rgba(0,0,0,.45), 0 0 18px rgba(180,110,255,.45)",
+      boxShadow: "0 4px 16px rgba(0,0,0,.35)",
       transition: "filter .2s"
     });
     if (typeof target.animate !== "function") return;
 
     const drift = target.animate(
       Array.from({ length: 9 }, (_, step) => ({ backgroundPosition: orbit(step) })),
-      { duration: 16000, iterations: Infinity }
+      { duration: 6000, iterations: Infinity }
     );
     const still = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (still) return;
 
-    // Ein sanfter Puls alle sieben Sekunden; dazwischen ruht der Button.
-    const rest = { scale: "1", boxShadow: "0 6px 22px rgba(0,0,0,.45), 0 0 14px rgba(180,110,255,.35)" };
-    const hidden = { outline: "1.5px solid rgba(255,255,255,0)", outlineOffset: "0px" };
-    const breathe = target.animate(
+    target.animate(
       [
-        { ...rest, ...hidden, easing: "ease-in-out" },
-        { ...rest, ...hidden, easing: "ease-in-out", offset: 0.55 },
-        { scale: "1.04", boxShadow: "0 8px 26px rgba(0,0,0,.45), 0 0 26px rgba(240,120,230,.55)",
-          outline: "1.5px solid rgba(255,255,255,.7)", outlineOffset: "2px", easing: "ease-out", offset: 0.7 },
-        { ...rest, outline: "1.5px solid rgba(255,255,255,.25)", outlineOffset: "10px", easing: "ease-out", offset: 0.85 },
-        { ...rest, outline: "1.5px solid rgba(255,255,255,0)", outlineOffset: "16px" }
+        pulseFrame(0, 1, 0.85, 0, "ease-out"),
+        pulseFrame(0.1, 1, 0, 12, "linear"),
+        pulseFrame(0.736, 1, 0, 0, "ease-in-out"),
+        pulseFrame(0.833, 1.2, 0, 0, "linear"),
+        pulseFrame(0.917, 1.2, 0, 0, "ease-in-out"),
+        pulseFrame(0.986, 1, 0, 0, "linear"),
+        pulseFrame(1, 1, 0.85, 0)
       ],
-      { duration: 7000, iterations: Infinity }
+      { duration: PULSE_MS, iterations: Infinity }
     );
 
-    const hovered = "brightness(1.12) saturate(1.15)";
+    const hovered = "brightness(1.08) saturate(1.1)";
     target.addEventListener("mouseenter", () => {
       drift.playbackRate = 1.5;
       target.style.filter = hovered;
@@ -103,8 +109,64 @@
     window.ipc.postMessage(JSON.stringify({ type: "open_analysis" }));
   });
   let active;
+  let activePlaylist;
   let activeRegion;
   let recognitionEnabled = false;
+
+  // Eigene Playlists haben Adressen der Form /user-playlists/<ID>. Andere
+  // Playlist-Adressen sind nicht belegt und werden deshalb nicht erkannt.
+  function playlistId(anchor) {
+    const url = new URL(anchor.href, location.href);
+    const match = url.origin === location.origin && url.pathname.match(/^\/user-playlists\/([a-z0-9-]+)\/?$/i);
+    return match ? match[1] : null;
+  }
+  // Nach dem Klick auf eine Playlist: Seitenanalyse, sobald deren Titel
+  // geladen sind und sich zwei Prüfungen lang nicht mehr ändern. Die Angabe
+  // überlebt ein Neuladen der Seite über sessionStorage.
+  const PLAYLIST_WAIT_MS = 20000;
+  const PENDING_KEY = "audioLibraryPendingPlaylist";
+  let pendingPlaylist;
+  let pendingCount = -1;
+  function storePending(value) {
+    pendingPlaylist = value;
+    pendingCount = -1;
+    try {
+      if (value) sessionStorage.setItem(PENDING_KEY, JSON.stringify(value));
+      else sessionStorage.removeItem(PENDING_KEY);
+    } catch (error) {
+      // Ohne sessionStorage gilt die Angabe nur bis zum nächsten Neuladen.
+    }
+  }
+  function restorePending() {
+    try {
+      const value = JSON.parse(sessionStorage.getItem(PENDING_KEY) || "null");
+      if (value && typeof value.id === "string" && Number.isFinite(value.until)) pendingPlaylist = value;
+    } catch (error) {
+      pendingPlaylist = undefined;
+    }
+  }
+  function checkPendingPlaylist() {
+    if (!pendingPlaylist) return;
+    const match = (location.pathname || "").match(/^\/user-playlists\/([a-z0-9-]+)\/?$/i);
+    const onPlaylist = Boolean(match) && match[1] === pendingPlaylist.id;
+    if (Date.now() > pendingPlaylist.until) {
+      // Zeigt nach Ablauf, was bis dahin geladen ist; wer inzwischen eine
+      // andere Seite geöffnet hat, bekommt kein Auswahlfenster.
+      storePending(undefined);
+      if (onPlaylist) window.ipc.postMessage(JSON.stringify({ type: "open_analysis" }));
+      return;
+    }
+    if (!onPlaylist) return;
+    // Gezählt werden nur Playlist-Zeilen: Beim Laden steht zuerst allein
+    // der Titel des Mini-Players auf der Seite, die Zeilen folgen danach.
+    const count = playlistRowTracks().length;
+    if (count > 0 && count === pendingCount) {
+      storePending(undefined);
+      window.ipc.postMessage(JSON.stringify({ type: "open_analysis" }));
+    } else {
+      pendingCount = count;
+    }
+  }
 
   function trackId(anchor) {
     const url = new URL(anchor.href, location.href);
@@ -127,13 +189,99 @@
       if (element.shadowRoot) allAnchors(element.shadowRoot, result);
     });
   }
+  // Zeilen einer Playlist verlinken auf das Album, nicht auf den Titel. Den
+  // Titel tragen sie am Knopf für das Zeilenmenü: `id` ist die Titel-ID,
+  // `aria-label` lautet „Weitere Optionen für <Titel>“.
+  const ROW_MENU = "button[data-testid*='PlaylistTrack_ContextMenu']";
+  const ROW_MENU_LABEL = "Weitere Optionen für ";
+  function allRowMenus(root, result) {
+    root.querySelectorAll(ROW_MENU).forEach(button => result.push(button));
+    root.querySelectorAll("*").forEach(element => {
+      if (element.shadowRoot) allRowMenus(element.shadowRoot, result);
+    });
+  }
+  function trackFromRowMenu(button) {
+    const id = button.id || "";
+    const label = button.getAttribute("aria-label") || "";
+    if (!/^[A-Z0-9]{10}$/.test(id) || !label.startsWith(ROW_MENU_LABEL)) return null;
+    const title = label.slice(ROW_MENU_LABEL.length).replace(/\s+/g, " ").trim();
+    return title && title.length <= 1024 ? { id, title } : null;
+  }
+  // Die Zeile ist der nächste Vorfahre des Menüknopfs mit genau einem
+  // Album-Link. Gemessen enthält sie genau einen Künstler-Link, ein
+  // Coverbild und die Dauer als eigenes Textstück (MM:SS).
+  const ALBUM_LINK = "a[href*='/albums/']";
+  const COVER_HOST = "m.media-amazon.com";
+  function rowOf(button) {
+    let node = button;
+    for (let depth = 0; node && depth < 12; depth++) {
+      if (node.querySelectorAll && node.querySelectorAll(ALBUM_LINK).length === 1) return node;
+      const parent = node.parentNode;
+      node = parent && parent.host && !parent.parentNode ? parent.host : node.parentElement;
+    }
+    return null;
+  }
+  function textOf(element) {
+    const text = element ? (element.textContent || "").replace(/\s+/g, " ").trim() : "";
+    return text && text.length <= 512 ? text : null;
+  }
+  function durationOf(row) {
+    for (const element of row.querySelectorAll("*")) {
+      if (element.children.length) continue;
+      const text = (element.textContent || "").trim();
+      if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(text)) return text;
+    }
+    return null;
+  }
+  function coverOf(row) {
+    const image = row.querySelector("img");
+    if (!image) return null;
+    try {
+      const url = new URL(image.currentSrc || image.src, location.href);
+      return url.protocol === "https:" && url.hostname === COVER_HOST ? url.href : null;
+    } catch (error) {
+      return null;
+    }
+  }
+  function playlistRows() {
+    const buttons = [];
+    allRowMenus(document, buttons);
+    const rows = [];
+    buttons.forEach(button => {
+      const track = trackFromRowMenu(button);
+      if (!track) return;
+      const row = rowOf(button);
+      rows.push({
+        track,
+        details: row ? {
+          id: track.id,
+          artist: textOf(row.querySelector("a[href*='/artists/']")),
+          album: textOf(row.querySelector(ALBUM_LINK)),
+          duration: durationOf(row)
+        } : null,
+        cover: row ? coverOf(row) : null
+      });
+    });
+    return rows;
+  }
+  function playlistRowTracks() {
+    return playlistRows().map(row => row.track);
+  }
   function collectTracks() {
     const anchors = [];
     allAnchors(document, anchors);
-    const tracks = new Map();
+    const rows = playlistRowTracks();
+    const found = [];
     anchors.forEach(anchor => {
       if (!anchor.getClientRects().length) return;
-      const track = trackFrom(anchor);
+      // Auf einer Playlist zählt nur die Liste. Gehört der laufende Titel
+      // dazu, kommt er über seine Zeile.
+      if (rows.length && anchor.getAttribute("data-testid") === "MiniPlayer_Title") return;
+      found.push(trackFrom(anchor));
+    });
+    found.push(...rows);
+    const tracks = new Map();
+    found.forEach(track => {
       if (!track) return;
       const existing = tracks.get(track.id);
       if (existing === undefined) tracks.set(track.id, track);
@@ -159,8 +307,31 @@
       window.ipc.postMessage(JSON.stringify({ type: "detected", tracks: [] }));
     }
   };
+  // Coverbilder werden nach dem Ergebnis einzeln gelesen und gemeldet; ein
+  // fehlendes Bild lässt die Zeile ohne Cover.
+  const COVER_MAX_BYTES = 64 * 1024;
+  async function sendCovers(id, rows) {
+    if (typeof fetch !== "function") return;
+    for (const row of rows.slice(0, 500)) {
+      if (!row.cover) continue;
+      try {
+        const response = await fetch(row.cover, { mode: "cors", credentials: "omit" });
+        const blob = await response.blob();
+        if (!response.ok || blob.type !== "image/jpeg" || blob.size > COVER_MAX_BYTES) continue;
+        const bytes = Array.from(new Uint8Array(await blob.arrayBuffer()));
+        window.ipc.postMessage(JSON.stringify({ type: "cover", analysis: id, track: row.track.id, bytes }));
+      } catch (error) {
+        // Ohne Bild bleibt der Platz in der Liste leer.
+      }
+    }
+  }
   window.__audioLibraryAnalyze = id => {
-    window.ipc.postMessage(JSON.stringify({ type: "analysis_result", id, tracks: collectTracks() }));
+    const rows = playlistRows();
+    const result = { type: "analysis_result", id, tracks: collectTracks() };
+    const details = rows.map(row => row.details).filter(Boolean);
+    if (details.length) result.details = details;
+    window.ipc.postMessage(JSON.stringify(result));
+    sendCovers(id, rows);
   };
   let lastTitle;
   function reportNowPlaying() {
@@ -276,9 +447,12 @@
       const progress = element.currentTime - activePlayback.lastPosition;
       const totalElapsed = (now - activePlayback.startWall) / 1000;
       const totalProgress = element.currentTime - activePlayback.startPosition;
-      const durationUpdate = event.type === "durationchange" && matches(activePlayback)
-        && !element.paused && element.currentTime <= element.duration
-        && element.duration <= activePlayback.duration;
+      const durationDecrease = activePlayback.duration - element.duration;
+      const durationUpdate = matches(activePlayback) && !element.paused
+        && element.currentTime <= element.duration && durationDecrease >= 0
+        && (event.type === "durationchange"
+          || (event.type === "timeupdate" && durationDecrease > 0.05
+            && durationDecrease <= 0.1 && !activePlayback.inferredDurationUpdate));
       if (elapsed < 0 || progress < -0.05 || progress > elapsed + 0.15
           || Math.abs(totalProgress - totalElapsed) > 0.15
           || (Math.abs(element.duration - activePlayback.duration) > 0.05 && !durationUpdate)) {
@@ -290,7 +464,10 @@
         interruptPlayback(reason, event);
         return;
       }
-      if (durationUpdate) activePlayback.duration = element.duration;
+      if (durationUpdate) {
+        activePlayback.duration = element.duration;
+        activePlayback.inferredDurationUpdate = event.type === "timeupdate";
+      }
     }
     const sameMediaAtEnd = sameMedia && activePlayback.source
       && Math.abs(element.duration - activePlayback.duration) <= 0.05
@@ -328,7 +505,7 @@
         activePlayback = {
           element, track, duration: element.duration, source: element.currentSrc,
           startPosition: element.currentTime, startWall: now,
-          lastPosition: element.currentTime, lastWall: now
+          lastPosition: element.currentTime, lastWall: now, inferredDurationUpdate: false
         };
         reportBoundary("start", track, element);
       }
@@ -351,9 +528,10 @@
       const element = media[0];
       if (element.ended) state = "ended";
       else if (element.seeking) state = "seeking";
+      else if (element.paused) state = "paused";
       else if (element.readyState === 0) state = "loading";
       else if (!Number.isFinite(element.duration) || element.duration <= 0) state = "duration_unavailable";
-      else state = element.paused ? "paused" : "playing";
+      else state = "playing";
     }
     if (state !== lastPlaybackState) {
       lastPlaybackState = state;
@@ -382,10 +560,17 @@
     }
     if (!anchor) {
       active = undefined;
-      activeRegion = undefined;
-      button.style.display = "none";
+      const playlist = findPlaylist(path);
+      activePlaylist = playlist && playlist.anchor;
+      activeRegion = playlist && playlist.region;
+      if (!playlist) {
+        button.style.display = "none";
+        return;
+      }
+      showButton(playlist.region, "+ Playlist", "Titel aus dieser Playlist auswählen");
       return;
     }
+    activePlaylist = undefined;
     const track = collectTracks().find(track => track.id === trackId(anchor));
     if (!track) {
       active = undefined;
@@ -395,11 +580,33 @@
     }
     active = track;
     activeRegion = region;
+    showButton(region, "+ Hinzufügen", "Titel zur Aufgabenliste hinzufügen");
+  }, true);
+  function showButton(region, text, label) {
+    button.textContent = text;
+    button.setAttribute("aria-label", label);
     const rect = region.getBoundingClientRect();
     button.style.left = `${Math.max(0, Math.min(rect.left, innerWidth - 120))}px`;
     button.style.top = `${Math.max(0, rect.top)}px`;
     button.style.display = "block";
-  }, true);
+  }
+  // Eine Playlist-Kachel: der Link selbst oder ein kleiner Bereich, dessen
+  // Links alle auf dieselbe Playlist zeigen.
+  function findPlaylist(path) {
+    const direct = path.find(node => node instanceof HTMLAnchorElement && playlistId(node));
+    if (direct) return { anchor: direct, region: direct };
+    for (const node of path) {
+      if (!(node instanceof Element) || node === button) continue;
+      const rect = node.getBoundingClientRect();
+      if (rect.width > 600 || rect.height > 400) continue;
+      const links = Array.from(node.querySelectorAll("a[href*='/user-playlists/']"))
+        .filter(link => playlistId(link));
+      if (links.length && links.every(link => playlistId(link) === playlistId(links[0]))) {
+        return { anchor: links[0], region: node };
+      }
+    }
+    return null;
+  }
   document.addEventListener("pointerout", event => {
     if (event.relatedTarget === button || button.contains(event.relatedTarget)) return;
     if (activeRegion && event.relatedTarget && activeRegion.contains(event.relatedTarget)) return;
@@ -412,7 +619,14 @@
   button.addEventListener("click", event => {
     event.preventDefault();
     event.stopPropagation();
-    if (active) window.ipc.postMessage(JSON.stringify({ type: "add", track: active }));
+    if (active) {
+      window.ipc.postMessage(JSON.stringify({ type: "add", track: active }));
+    } else if (activePlaylist) {
+      // Öffnet die Playlist über ihren eigenen Link, damit der Webplayer
+      // selbst navigiert; die Auswahl folgt, sobald die Titel geladen sind.
+      storePending({ id: playlistId(activePlaylist), until: Date.now() + PLAYLIST_WAIT_MS });
+      activePlaylist.click();
+    }
     button.style.display = "none";
   });
   function start() {
@@ -426,6 +640,8 @@
     setInterval(reportNowPlaying, 1000);
     setInterval(reportCurrentTrack, 1000);
     setInterval(reportPlayback, 1000);
+    restorePending();
+    setInterval(checkPendingPlaylist, 500);
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true });
   else start();

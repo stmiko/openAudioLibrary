@@ -13,6 +13,7 @@ pub mod wav;
 #[cfg(test)]
 mod runtime_tests;
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -52,6 +53,14 @@ pub struct CaptureTiming {
     pub gap_read: Option<u64>,
     pub gap_between_reads: Option<u64>,
     pub gap_previous_write: Option<u64>,
+    pub gap_wait: Option<u64>,
+    pub gap_packet_read: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReadTiming {
+    wait: u64,
+    packets: u64,
 }
 
 impl CaptureTiming {
@@ -62,6 +71,7 @@ impl CaptureTiming {
         write: u64,
         previous_write: Option<u64>,
         has_gap: bool,
+        read_timing: Option<ReadTiming>,
     ) {
         self.longest_read = self.longest_read.max(read);
         if let Some(between) = between_reads {
@@ -76,6 +86,16 @@ impl CaptureTiming {
         self.longest_write = self.longest_write.max(write);
         if has_gap {
             self.gap_read = Some(self.gap_read.map_or(read, |current| current.max(read)));
+            if let Some(read_timing) = read_timing {
+                self.gap_wait = Some(
+                    self.gap_wait
+                        .map_or(read_timing.wait, |current| current.max(read_timing.wait)),
+                );
+                self.gap_packet_read =
+                    Some(self.gap_packet_read.map_or(read_timing.packets, |current| {
+                        current.max(read_timing.packets)
+                    }));
+            }
             if let Some(previous) = previous_write {
                 self.gap_previous_write = Some(
                     self.gap_previous_write
@@ -94,12 +114,16 @@ pub enum Error {
     ForeignTarget(u32),
     Activation(windows::core::Error),
     ActivationTimeout,
+    /// Nach dem Start kam innerhalb der Wartezeit kein einziges Paket.
+    NoFirstPacket,
     Capture(&'static str, windows::core::Error),
     Io(io::Error),
     /// Die Zeitachse ist nicht widerspruchsfrei; die Datei wäre nicht zeitgetreu.
     Timeline(TimelineError),
     ClockWentBackwards,
-    WriterQueueFull,
+    WriterQueueFull {
+        timing: Option<CaptureTiming>,
+    },
     WriterUnavailable,
     WriterPanicked,
     CaptureAndWriter {
@@ -126,11 +150,28 @@ impl fmt::Display for Error {
             }
             Error::Activation(e) => write!(f, "Aktivierung fehlgeschlagen: {e}"),
             Error::ActivationTimeout => write!(f, "Aktivierung antwortet nicht"),
+            Error::NoFirstPacket => {
+                write!(f, "Audio-Engine liefert nach dem Start keine Pakete")
+            }
             Error::Capture(step, e) => write!(f, "{step} fehlgeschlagen: {e}"),
             Error::Io(e) => write!(f, "Dateifehler: {e}"),
             Error::Timeline(e) => write!(f, "Zeitachse unsicher: {e}"),
             Error::ClockWentBackwards => write!(f, "Aufnahmeuhr ist rückwärts gelaufen"),
-            Error::WriterQueueFull => write!(f, "Schreibpuffer der Prozessaufnahme ist voll"),
+            Error::WriterQueueFull { timing } => {
+                write!(f, "Schreibpuffer der Prozessaufnahme ist voll")?;
+                if let Some(timing) = timing {
+                    let milliseconds =
+                        |ticks: u64| format!("{}.{:03}", ticks / 10_000, ticks % 10_000 / 10);
+                    write!(
+                        f,
+                        " (längste erfasste Paketabholung {} ms, längste Zeit zwischen Abholungen {} ms, längstes erfolgreiches Schreiben {} ms; einschließlich Verarbeitung bereits eingereihter Pakete)",
+                        milliseconds(timing.longest_read),
+                        milliseconds(timing.longest_between_reads),
+                        milliseconds(timing.longest_write)
+                    )?;
+                }
+                Ok(())
+            }
             Error::WriterUnavailable => write!(f, "Schreibthread der Prozessaufnahme ist beendet"),
             Error::WriterPanicked => write!(f, "Schreibthread der Prozessaufnahme ist abgestürzt"),
             Error::CaptureAndWriter { capture, writer } => {
@@ -169,6 +210,9 @@ trait Source {
     fn start_time(&self) -> u64;
     fn now(&self) -> u64;
     fn next(&mut self) -> Result<Step, Error>;
+    fn read_timing(&self) -> Option<ReadTiming> {
+        None
+    }
     /// Beim Stopp noch vorhandene Pakete.
     fn drain(&mut self) -> Result<Vec<Packet>, Error>;
 }
@@ -204,13 +248,83 @@ struct PacketBatch {
     packets: Vec<Packet>,
     read: u64,
     between_reads: Option<u64>,
+    read_timing: Option<ReadTiming>,
 }
 
-fn queue_batch(sender: &SyncSender<PacketBatch>, batch: PacketBatch) -> Result<(), Error> {
-    sender.try_send(batch).map_err(|error| match error {
-        TrySendError::Full(_) => Error::WriterQueueFull,
-        TrySendError::Disconnected(_) => Error::WriterUnavailable,
+const MAX_DEFERRED_BATCHES: usize = 8192;
+const MAX_DEFERRED_SAMPLES: usize = 16 * 1024 * 1024;
+
+#[derive(Default)]
+struct Deferred {
+    batches: VecDeque<PacketBatch>,
+    samples: usize,
+}
+
+fn sample_count(batch: &PacketBatch) -> Result<usize, Error> {
+    batch.packets.iter().try_fold(0usize, |total, packet| {
+        if !packet.flags.silent && packet.samples.len() != packet.frames as usize * 2 {
+            return Err(Error::Timeline(TimelineError::SampleCount {
+                frames: packet.frames,
+                samples: packet.samples.len(),
+            }));
+        }
+        total
+            .checked_add(packet.samples.len())
+            .ok_or(Error::WriterQueueFull { timing: None })
     })
+}
+
+fn flush_deferred(sender: &SyncSender<PacketBatch>, deferred: &mut Deferred) -> Result<(), Error> {
+    while let Some(batch) = deferred.batches.pop_front() {
+        let samples = sample_count(&batch)?;
+        match sender.try_send(batch) {
+            Ok(()) => deferred.samples -= samples,
+            Err(TrySendError::Full(batch)) => {
+                deferred.batches.push_front(batch);
+                break;
+            }
+            Err(TrySendError::Disconnected(_)) => return Err(Error::WriterUnavailable),
+        }
+    }
+    Ok(())
+}
+
+fn queue_batch(
+    sender: &SyncSender<PacketBatch>,
+    deferred: &mut Deferred,
+    mut batch: PacketBatch,
+) -> Result<(), Error> {
+    let samples = sample_count(&batch)?;
+    if deferred.batches.is_empty() {
+        batch = match sender.try_send(batch) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Full(batch)) => batch,
+            Err(TrySendError::Disconnected(_)) => return Err(Error::WriterUnavailable),
+        };
+    }
+    let total = deferred
+        .samples
+        .checked_add(samples)
+        .ok_or(Error::WriterQueueFull { timing: None })?;
+    if deferred.batches.len() >= MAX_DEFERRED_BATCHES || total > MAX_DEFERRED_SAMPLES {
+        return Err(Error::WriterQueueFull { timing: None });
+    }
+    deferred.batches.push_back(batch);
+    deferred.samples = total;
+    Ok(())
+}
+
+fn with_queue_timing(cause: Error, timing: CaptureTiming) -> Error {
+    match cause {
+        Error::WriterQueueFull { .. } => Error::WriterQueueFull {
+            timing: Some(timing),
+        },
+        Error::CaptureAndWriter { capture, writer } => Error::CaptureAndWriter {
+            capture: Box::new(with_queue_timing(*capture, timing)),
+            writer,
+        },
+        other => other,
+    }
 }
 
 /// Schreibt Pakete zeitgetreu, bis gestoppt wird, das Ziel endet oder ein
@@ -227,6 +341,7 @@ fn pump_with(
 ) -> Result<Summary, Error> {
     let mut timeline = Timeline::new(wav::SAMPLE_RATE, source.start_time());
     let mut timing = CaptureTiming::default();
+    let mut empty_timing = CaptureTiming::default();
     let capture = std::thread::scope(|scope| {
         let (sender, receiver) = sync_channel::<PacketBatch>(256);
         let writer = std::thread::Builder::new()
@@ -245,6 +360,7 @@ fn pump_with(
                         write,
                         previous_write,
                         timeline.report().gaps > before_gaps,
+                        batch.read_timing,
                     );
                     previous_write = Some(write);
                 }
@@ -252,7 +368,12 @@ fn pump_with(
             });
         let writer = writer.map_err(Error::Io)?;
         let mut previous_read_finished = None;
+        let mut deferred = Deferred::default();
         let capture: Result<(EndReason, u64), Error> = (|| loop {
+            if writer.is_finished() {
+                return Err(Error::WriterUnavailable);
+            }
+            flush_deferred(&sender, &mut deferred)?;
             let stopping = stop.load(Ordering::Acquire);
             let read_started = source.now();
             let between_reads = previous_read_finished
@@ -267,6 +388,7 @@ fn pump_with(
             } else {
                 source.next()?
             };
+            let read_timing = source.read_timing();
             let read_finished = source.now();
             let read = read_finished
                 .checked_sub(read_started)
@@ -281,18 +403,33 @@ fn pump_with(
                     (packets, Some(EndReason::TargetExited), read_finished)
                 }
             };
-            queue_batch(
-                &sender,
-                PacketBatch {
-                    packets,
-                    read,
-                    between_reads,
-                },
-            )?;
+            flush_deferred(&sender, &mut deferred)?;
+            if packets.is_empty() {
+                empty_timing.observe(read, between_reads, 0, None, false, read_timing);
+            } else {
+                queue_batch(
+                    &sender,
+                    &mut deferred,
+                    PacketBatch {
+                        packets,
+                        read,
+                        between_reads,
+                        read_timing,
+                    },
+                )?;
+            }
             if let Some(reason) = reason {
                 break Ok((reason, end));
             }
         })();
+        let flushed = deferred
+            .batches
+            .drain(..)
+            .try_for_each(|batch| sender.send(batch).map_err(|_| Error::WriterUnavailable));
+        let capture = match (capture, flushed) {
+            (Ok(result), Ok(())) => Ok(result),
+            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+        };
         drop(sender);
         let written = writer
             .join()
@@ -308,6 +445,10 @@ fn pump_with(
             (Err(capture), Ok(())) => Err(capture),
         }
     });
+    timing.longest_read = timing.longest_read.max(empty_timing.longest_read);
+    timing.longest_between_reads = timing
+        .longest_between_reads
+        .max(empty_timing.longest_between_reads);
     let outcome = (|| {
         let (reason, end) = capture?;
         for write in timeline.finish(end).map_err(Error::Timeline)? {
@@ -333,6 +474,7 @@ fn pump_with(
         }
         Err(cause) => {
             let partial = wav.temp_path().to_path_buf();
+            let cause = with_queue_timing(cause, timing);
             let cause = with_seal_result(cause, wav.seal());
             Err(Error::Interrupted {
                 cause: Box::new(cause),
@@ -444,10 +586,40 @@ mod tests {
     #[test]
     fn timing_distinguishes_gap_cycles_from_other_cycles() {
         let mut timing = CaptureTiming::default();
-        timing.observe(500, None, 300, None, false);
-        timing.observe(400, Some(150), 50, Some(300), true);
-        timing.observe(100, Some(900), 800, Some(50), false);
-        timing.observe(600, Some(250), 70, Some(800), true);
+        timing.observe(500, None, 300, None, false, None);
+        timing.observe(
+            400,
+            Some(150),
+            50,
+            Some(300),
+            true,
+            Some(ReadTiming {
+                wait: 220,
+                packets: 70,
+            }),
+        );
+        timing.observe(
+            100,
+            Some(900),
+            800,
+            Some(50),
+            false,
+            Some(ReadTiming {
+                wait: 900,
+                packets: 900,
+            }),
+        );
+        timing.observe(
+            600,
+            Some(250),
+            70,
+            Some(800),
+            true,
+            Some(ReadTiming {
+                wait: 100,
+                packets: 300,
+            }),
+        );
         assert_eq!(
             timing,
             CaptureTiming {
@@ -457,6 +629,8 @@ mod tests {
                 gap_read: Some(600),
                 gap_between_reads: Some(250),
                 gap_previous_write: Some(800),
+                gap_wait: Some(220),
+                gap_packet_read: Some(300),
             }
         );
     }
@@ -481,40 +655,210 @@ mod tests {
     }
 
     #[test]
-    fn full_or_disconnected_writer_queue_reports_an_error() {
+    fn full_queue_preserves_packets_and_reports_disconnection() {
         let (sender, receiver) = sync_channel(1);
+        let mut deferred = Deferred::default();
         queue_batch(
             &sender,
+            &mut deferred,
             PacketBatch {
-                packets: vec![],
+                packets: vec![packet(0, 480, 1)],
                 read: 0,
                 between_reads: None,
+                read_timing: None,
             },
         )
         .unwrap();
-        assert!(matches!(
-            queue_batch(
-                &sender,
-                PacketBatch {
-                    packets: vec![],
-                    read: 0,
-                    between_reads: None,
-                }
-            ),
-            Err(Error::WriterQueueFull)
-        ));
+        queue_batch(
+            &sender,
+            &mut deferred,
+            PacketBatch {
+                packets: vec![packet(480, 480, 2)],
+                read: 0,
+                between_reads: None,
+                read_timing: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(deferred.samples, 960);
+        assert_eq!(
+            deferred.batches.front().unwrap().packets[0].samples,
+            vec![2; 960]
+        );
+        assert!(!receiver.recv().unwrap().packets[0].flags.silent);
+        flush_deferred(&sender, &mut deferred).unwrap();
+        assert_eq!(deferred.samples, 0);
+        assert_eq!(receiver.recv().unwrap().packets[0].samples, vec![2; 960]);
         drop(receiver);
         assert!(matches!(
             queue_batch(
                 &sender,
+                &mut deferred,
                 PacketBatch {
                     packets: vec![],
                     read: 0,
                     between_reads: None,
-                }
+                    read_timing: None,
+                },
             ),
             Err(Error::WriterUnavailable)
         ));
+    }
+
+    #[test]
+    fn overloaded_queue_rejects_malformed_samples() {
+        let (sender, _receiver) = sync_channel(0);
+        let mut malformed = packet(0, 480, 1);
+        malformed.samples.pop();
+        let result = queue_batch(
+            &sender,
+            &mut Deferred::default(),
+            PacketBatch {
+                packets: vec![malformed],
+                read: 0,
+                between_reads: None,
+                read_timing: None,
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(Error::Timeline(TimelineError::SampleCount { .. }))
+        ));
+    }
+
+    #[test]
+    fn saturated_writer_preserves_timeline_and_resumes_audio() {
+        struct SaturatedSource {
+            step: u64,
+            writer_started: std::sync::mpsc::Receiver<()>,
+            release_writer: std::sync::mpsc::Sender<()>,
+            writer_caught_up: std::sync::mpsc::Receiver<()>,
+        }
+
+        impl Source for SaturatedSource {
+            fn start_time(&self) -> u64 {
+                START
+            }
+            fn now(&self) -> u64 {
+                START + ticks(2200 * 480)
+            }
+            fn next(&mut self) -> Result<Step, Error> {
+                self.step += 1;
+                if self.step == 2 {
+                    self.writer_started
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .map_err(|error| Error::Io(io::Error::other(error)))?;
+                }
+                if self.step == 2198 {
+                    self.release_writer
+                        .send(())
+                        .map_err(|error| Error::Io(io::Error::other(error)))?;
+                    self.writer_caught_up
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .map_err(|error| Error::Io(io::Error::other(error)))?;
+                }
+                let packet = packet((self.step - 1) * 480, 480, 7);
+                if self.step == 2200 {
+                    Ok(Step::TargetExited(vec![packet]))
+                } else {
+                    Ok(Step::Data(vec![packet]))
+                }
+            }
+            fn drain(&mut self) -> Result<Vec<Packet>, Error> {
+                Ok(Vec::new())
+            }
+        }
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (caught_tx, caught_rx) = std::sync::mpsc::channel();
+        let mut source = SaturatedSource {
+            step: 0,
+            writer_started: started_rx,
+            release_writer: release_tx,
+            writer_caught_up: caught_rx,
+        };
+        let dir = dir("writer-saturated");
+        let path = dir.join("a.wav");
+        let mut batches = 0;
+        let result = pump_with(
+            &mut source,
+            &AtomicBool::new(false),
+            WavFile::create(&path).unwrap(),
+            move |timeline, wav, packets| {
+                batches += 1;
+                if batches == 1 {
+                    started_tx
+                        .send(())
+                        .map_err(|error| Error::Io(io::Error::other(error)))?;
+                    release_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .map_err(|error| Error::Io(io::Error::other(error)))?;
+                }
+                store(timeline, wav, packets)?;
+                if batches == 257 {
+                    caught_tx
+                        .send(())
+                        .map_err(|error| Error::Io(io::Error::other(error)))?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        let samples = left(&path);
+        assert_eq!(result.frames, 2200 * 480);
+        assert!(samples.iter().all(|&value| value == 7));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn deferred_sample_limit_reports_overflow_without_dropping_queued_audio() {
+        let (sender, _receiver) = sync_channel(0);
+        let mut deferred = Deferred::default();
+        queue_batch(
+            &sender,
+            &mut deferred,
+            PacketBatch {
+                packets: vec![packet(0, (MAX_DEFERRED_SAMPLES / 2) as u32, 7)],
+                read: 0,
+                between_reads: None,
+                read_timing: None,
+            },
+        )
+        .unwrap();
+        let result = queue_batch(
+            &sender,
+            &mut deferred,
+            PacketBatch {
+                packets: vec![packet(0, 480, 1)],
+                read: 0,
+                between_reads: None,
+                read_timing: None,
+            },
+        );
+        assert!(matches!(result, Err(Error::WriterQueueFull { .. })));
+        assert_eq!(deferred.batches.len(), 1);
+        assert_eq!(deferred.batches.front().unwrap().packets[0].samples[0], 7);
+        assert_eq!(deferred.samples, MAX_DEFERRED_SAMPLES);
+    }
+
+    #[test]
+    fn full_queue_reports_timing_even_with_a_writer_error() {
+        let timing = CaptureTiming {
+            longest_read: 12_500,
+            longest_between_reads: 20_000,
+            longest_write: 25_000,
+            ..CaptureTiming::default()
+        };
+        let cause = Error::CaptureAndWriter {
+            capture: Box::new(Error::WriterQueueFull { timing: None }),
+            writer: Box::new(Error::Io(io::Error::other("Schreibfehler"))),
+        };
+        let message = with_queue_timing(cause, timing).to_string();
+        assert!(message.contains("Paketabholung 1.250 ms"));
+        assert!(message.contains("Abholungen 2.000 ms"));
+        assert!(message.contains("Schreiben 2.500 ms"));
+        assert!(message.contains("Schreibfehler"));
     }
 
     #[test]
@@ -578,6 +922,85 @@ mod tests {
             },
         );
         assert_eq!(result.unwrap().frames, 960);
+        let samples = left(&path);
+        assert!(samples[..480].iter().all(|&value| value == 1));
+        assert!(samples[480..].iter().all(|&value| value == 2));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn empty_reads_do_not_exhaust_the_writer_queue() {
+        struct SourceWithEmptyReads {
+            step: usize,
+            writer_started: std::sync::mpsc::Receiver<()>,
+            release_writer: std::sync::mpsc::Sender<()>,
+        }
+
+        impl Source for SourceWithEmptyReads {
+            fn start_time(&self) -> u64 {
+                START
+            }
+            fn now(&self) -> u64 {
+                START + ticks(960)
+            }
+            fn next(&mut self) -> Result<Step, Error> {
+                self.step += 1;
+                if self.step == 1 {
+                    return Ok(Step::Data(vec![packet(0, 480, 1)]));
+                }
+                if self.step == 2 {
+                    self.writer_started
+                        .recv_timeout(std::time::Duration::from_secs(2))
+                        .map_err(|error| Error::Io(io::Error::other(error)))?;
+                }
+                if self.step <= 301 {
+                    return Ok(Step::Data(Vec::new()));
+                }
+                self.release_writer
+                    .send(())
+                    .map_err(|error| Error::Io(io::Error::other(error)))?;
+                Ok(Step::TargetExited(vec![packet(480, 480, 2)]))
+            }
+            fn drain(&mut self) -> Result<Vec<Packet>, Error> {
+                Ok(Vec::new())
+            }
+        }
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut source = SourceWithEmptyReads {
+            step: 0,
+            writer_started: started_rx,
+            release_writer: release_tx,
+        };
+        let dir = dir("writer-empty-reads");
+        let path = dir.join("a.wav");
+        let mut first = true;
+        let result = pump_with(
+            &mut source,
+            &AtomicBool::new(false),
+            WavFile::create(&path).unwrap(),
+            move |timeline, wav, packets| {
+                if first {
+                    first = false;
+                    started_tx
+                        .send(())
+                        .map_err(|error| Error::Io(io::Error::other(error)))?;
+                    release_rx
+                        .recv_timeout(std::time::Duration::from_secs(2))
+                        .map_err(|error| Error::Io(io::Error::other(error)))?;
+                }
+                store(timeline, wav, packets)
+            },
+        );
+        let summary = match result {
+            Ok(summary) => summary,
+            Err(error) => {
+                cleanup(&path);
+                panic!("{error}");
+            }
+        };
+        assert_eq!(summary.frames, 960);
         let samples = left(&path);
         assert!(samples[..480].iter().all(|&value| value == 1));
         assert!(samples[480..].iter().all(|&value| value == 2));
@@ -650,6 +1073,8 @@ mod tests {
         stop_after: Option<Arc<AtomicBool>>,
         reads: Cell<u32>,
         times: Option<RefCell<VecDeque<u64>>>,
+        step_timings: VecDeque<Option<ReadTiming>>,
+        last_timing: Option<ReadTiming>,
     }
 
     impl Fake {
@@ -661,6 +1086,8 @@ mod tests {
                 stop_after: None,
                 reads: Cell::new(0),
                 times: None,
+                step_timings: VecDeque::new(),
+                last_timing: None,
             }
         }
     }
@@ -679,6 +1106,7 @@ mod tests {
         }
 
         fn next(&mut self) -> Result<Step, Error> {
+            self.last_timing = self.step_timings.pop_front().flatten();
             let step = self.steps.pop_front().expect("Testfolge zu kurz");
             if self.steps.is_empty() {
                 if let Some(flag) = &self.stop_after {
@@ -688,7 +1116,12 @@ mod tests {
             step
         }
 
+        fn read_timing(&self) -> Option<ReadTiming> {
+            self.last_timing
+        }
+
         fn drain(&mut self) -> Result<Vec<Packet>, Error> {
+            self.last_timing = None;
             Ok(std::mem::take(&mut self.tail))
         }
     }
@@ -808,6 +1241,33 @@ mod tests {
         assert_eq!(summary.timeline.gap_frames, 480);
         assert_eq!(summary.timing.longest_between_reads, 100);
         assert_eq!(summary.timing.gap_between_reads, Some(100));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn gap_reports_the_wait_and_packet_read_of_its_batch() {
+        let mut source = Fake::new(
+            vec![
+                Ok(Step::Data(vec![packet(0, 480, 1)])),
+                Ok(Step::TargetExited(vec![packet(960, 480, 2)])),
+            ],
+            1440,
+        );
+        source.step_timings = VecDeque::from([
+            Some(ReadTiming {
+                wait: 900,
+                packets: 800,
+            }),
+            Some(ReadTiming {
+                wait: 200,
+                packets: 50,
+            }),
+        ]);
+        let (result, path) = run(source, false, "gap-read-stages");
+        let summary = result.unwrap();
+        assert_eq!(summary.timeline.gap_frames, 480);
+        assert_eq!(summary.timing.gap_wait, Some(200));
+        assert_eq!(summary.timing.gap_packet_read, Some(50));
         cleanup(&path);
     }
 
@@ -954,9 +1414,12 @@ mod real_gaps {
         packets: Vec<(u64, u32, timeline::Flags)>,
         first: Option<Vec<Packet>>,
         start: u64,
+        stop_time: Option<u64>,
     }
 
     impl Stalling {
+        // Der Stautest beginnt nach dem ersten Paket; die produktive
+        // Prüfung des unbestätigten Aufnahmebeginns bleibt unverändert.
         fn start_with_first_packet(&mut self) {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
@@ -1006,7 +1469,11 @@ mod real_gaps {
             }
             Ok(step)
         }
+        fn read_timing(&self) -> Option<ReadTiming> {
+            self.inner.read_timing()
+        }
         fn drain(&mut self) -> Result<Vec<Packet>, Error> {
+            self.stop_time = Some(self.inner.now());
             let packets = self.inner.drain()?;
             self.log(&packets);
             Ok(packets)
@@ -1027,12 +1494,13 @@ mod real_gaps {
                 began: Instant::now(),
                 packets: Vec::new(),
                 first: None,
+                stop_time: None,
             };
             let dir = tempfile::tempdir().unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let flag = stop.clone();
             let timer = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(3));
+                std::thread::sleep(Duration::from_secs(25));
                 flag.store(true, Ordering::Release);
             });
             let mut stalled = false;
@@ -1043,7 +1511,7 @@ mod real_gaps {
                 |timeline, wav, packets| {
                     if !stalled && !packets.is_empty() {
                         stalled = true;
-                        std::thread::sleep(Duration::from_millis(700));
+                        std::thread::sleep(Duration::from_secs(22));
                     }
                     store(timeline, wav, packets)
                 },
@@ -1066,7 +1534,8 @@ mod real_gaps {
             summary.timeline
         );
         assert!(stalled);
-        assert!(summary.timing.longest_write >= 7_000_000);
+        assert!(summary.timing.longest_write >= 220_000_000);
+        assert_eq!(summary.timeline.gap_frames, 0);
         assert!(
             largest_step_ms < 200,
             "Pakete wurden nicht rechtzeitig abgeholt"
@@ -1090,6 +1559,7 @@ mod real_gaps {
                 began: Instant::now(),
                 packets: Vec::new(),
                 first: None,
+                stop_time: None,
             };
             source.start_with_first_packet();
             let dir =
@@ -1110,11 +1580,17 @@ mod real_gaps {
             let elapsed = clock.elapsed().as_secs_f64();
             timer.join().unwrap();
             std::fs::remove_dir_all(&dir).unwrap();
-            (summary, elapsed, source.packets)
+            (
+                summary,
+                elapsed,
+                source.packets,
+                source.start,
+                source.stop_time,
+            )
         })
         .join()
         .unwrap();
-        let (summary, elapsed, packets) = result;
+        let (summary, elapsed, packets, start, stop_time) = result;
         let mut steps = std::collections::BTreeMap::new();
         for pair in packets.windows(2) {
             let step = (pair[1].0 - pair[0].0) / 10_000;
@@ -1130,17 +1606,20 @@ mod real_gaps {
         println!("Ergebnis: {summary:?}, Uhr {elapsed:.3} s");
         let summary = summary.expect("Aufnahme");
         let seconds = summary.frames as f64 / 48_000.0;
+        let capture_seconds = (stop_time.expect("Stoppzeit") - start) as f64 / 10_000_000.0;
         println!(
             "WAV {seconds:.3} s, Abweichung {:+.1} ms",
-            (seconds - elapsed) * 1000.0
+            (seconds - capture_seconds) * 1000.0
         );
         assert!(
-            (seconds - elapsed).abs() < 0.1,
+            (seconds - capture_seconds).abs() < 0.1,
             "Zeitachse verkürzt oder verlängert"
         );
         // Jeder Stau ergibt eine gemeldete Lücke; zusammen mindestens die
         // Hälfte der Stauzeit (gemessen wurde etwas weniger als die Stauzeit).
         assert!(summary.timeline.gaps >= 3, "{:?}", summary.timeline);
+        assert!(summary.timing.gap_wait.is_some());
+        assert!(summary.timing.gap_packet_read.is_some());
         assert!(
             summary
                 .timing

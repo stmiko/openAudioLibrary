@@ -22,6 +22,9 @@ pub struct Entry {
     pub frames: u64,
     pub sample_rate: u32,
     pub channels: u16,
+    /// Datei des Eintrags im Verlaufsordner; wird beim Laden gesetzt.
+    #[serde(skip)]
+    pub file: PathBuf,
 }
 
 impl Entry {
@@ -62,6 +65,7 @@ impl Entry {
             frames: summary.frames,
             sample_rate: summary.info.sample_rate,
             channels: summary.info.channels,
+            file: PathBuf::new(),
         };
         entry.validate()?;
         Ok(entry)
@@ -84,13 +88,59 @@ fn load_from(dir: &Path) -> io::Result<Vec<Entry>> {
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;
         }
-        let entry: Entry = serde_json::from_slice(&fs::read(path)?)
+        let mut entry: Entry = serde_json::from_slice(&fs::read(&path)?)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         entry.validate()?;
+        entry.file = path;
         history.push(entry);
     }
     history.sort_by_key(|entry| std::cmp::Reverse(entry.completed_unix_seconds));
     Ok(history)
+}
+
+/// Entfernt einen Verlaufseintrag. Die Audiodatei bleibt erhalten.
+pub fn remove(entry: &Entry) -> io::Result<()> {
+    remove_from(&output_folder::app_data_dir()?.join("history"), entry)
+}
+
+fn remove_from(dir: &Path, entry: &Entry) -> io::Result<()> {
+    let file = &entry.file;
+    let in_history =
+        file.parent() == Some(dir) && file.extension().and_then(|ext| ext.to_str()) == Some("json");
+    if !in_history {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Verlaufseintrag gehört nicht zum Verlaufsordner",
+        ));
+    }
+    fs::remove_file(file)
+}
+
+/// Löscht eine Aufnahme. Nur absolute Pfade auf WAV- oder FLAC-Dateien
+/// werden angenommen. `Ok(false)` heißt, die Datei war schon nicht mehr da.
+pub fn remove_audio_file(path: &Path) -> io::Result<bool> {
+    let audio = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav") || ext.eq_ignore_ascii_case("flac"));
+    if !path.is_absolute() || !audio {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Nur WAV- oder FLAC-Aufnahmen können gelöscht werden",
+        ));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            fs::remove_file(path)?;
+            Ok(true)
+        }
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Der Pfad der Aufnahme ist keine Datei",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 pub fn save(entry: &Entry) -> io::Result<()> {
@@ -185,6 +235,61 @@ mod tests {
             fs::remove_file(item.unwrap().path()).unwrap();
         }
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn removes_only_entries_inside_the_history_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("Aufnahme.wav");
+        fs::write(&audio, [0; 46]).unwrap();
+        let summary = RecordingSummary {
+            info: RecordingInfo {
+                path: audio.clone(),
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            frames: 1,
+        };
+        let history = dir.path().join("history");
+        let entry = Entry::from_summary(&summary).unwrap();
+        save_to(&history, &entry).unwrap();
+        save_to(&history, &entry).unwrap();
+        let loaded = load_from(&history).unwrap();
+        assert_eq!(loaded.len(), 2);
+
+        assert!(remove_from(&history, &entry).is_err());
+        let mut foreign = loaded[0].clone();
+        foreign.file = audio.clone();
+        assert!(remove_from(&history, &foreign).is_err());
+
+        remove_from(&history, &loaded[0]).unwrap();
+        let rest = load_from(&history).unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].file, loaded[1].file);
+        remove_from(&history, &rest[0]).unwrap();
+        assert!(load_from(&history).unwrap().is_empty());
+        assert!(audio.is_file());
+    }
+
+    #[test]
+    fn removes_only_existing_wav_or_flac_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("Aufnahme.WAV");
+        let flac = dir.path().join("Aufnahme.flac");
+        let other = dir.path().join("Notiz.txt");
+        for path in [&wav, &flac, &other] {
+            fs::write(path, b"x").unwrap();
+        }
+        assert!(remove_audio_file(&wav).unwrap());
+        assert!(remove_audio_file(&flac).unwrap());
+        assert!(!remove_audio_file(&wav).unwrap());
+        assert!(remove_audio_file(&other).is_err());
+        assert!(other.is_file());
+        assert!(remove_audio_file(Path::new("relativ.wav")).is_err());
+        let folder = dir.path().join("Ordner.wav");
+        fs::create_dir(&folder).unwrap();
+        assert!(remove_audio_file(&folder).is_err());
+        assert!(folder.is_dir());
     }
 
     #[test]

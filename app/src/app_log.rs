@@ -166,6 +166,8 @@ pub struct Logbook {
     pub follow: bool,
     /// Protokollfenster ist geöffnet.
     pub open: bool,
+    /// Das Protokollfenster bleibt über normalen Fenstern.
+    pub pinned: bool,
 }
 
 impl Logbook {
@@ -179,6 +181,7 @@ impl Logbook {
             area: None,
             follow: true,
             open: false,
+            pinned: false,
         }
     }
 

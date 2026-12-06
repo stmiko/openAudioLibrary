@@ -1,0 +1,74 @@
+# Baut die Windows-EXE. Ein Tag "v<Version>" (Version aus app/Cargo.toml, z. B. v0.1.80)
+# veroeffentlicht sie zusaetzlich als GitHub-Release dieses Tags; ein manueller Lauf
+# (workflow_dispatch) baut nur und stellt die EXE im Lauf zum Herunterladen bereit.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows-EXE
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: app
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      # Installiert die in app/rust-toolchain.toml festgelegte Toolchain.
+      - name: Toolchain
+        run: rustup show active-toolchain
+      # libopus wird beim Bauen ueber CMake uebersetzt.
+      - name: CMake
+        run: cmake --version
+      # package.ps1 baut die Release-EXE (C-Laufzeit eingebunden) nach app/dist.
+      - name: Paket
+        run: ./package.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openAudioLibrary-windows
+          if-no-files-found: error
+          path: app/dist/openAudioLibrary-v*.exe
+
+  publish:
+    name: GitHub-Release
+    needs: [windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag mit der Version vergleichen
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml | head -1)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME passt nicht zur Version in app/Cargo.toml (v$version)."
+            exit 1
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Release anlegen oder aktualisieren
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -l packages
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" packages/* --clobber
+          else
+            gh release create "$TAG" packages/* --target "$GITHUB_SHA" --title "openAudioLibrary $TAG" \
+              --notes "Windows 10/11 (64 Bit), ohne Installation lauffaehig. Benoetigt die Microsoft Edge WebView2 Runtime."
+          fi
