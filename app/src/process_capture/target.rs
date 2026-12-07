@@ -27,7 +27,10 @@ impl Drop for Target {
     fn drop(&mut self) {
         // SAFETY: Das Handle gehört ausschließlich diesem Wert.
         if let Err(e) = unsafe { CloseHandle(self.handle) } {
-            eprintln!("CloseHandle fehlgeschlagen: {e}");
+            crate::app_log::info(
+                crate::app_log::Area::Recording,
+                format!("Prozess-Handle des Aufnahmeziels nicht geschlossen: {e}"),
+            );
         }
     }
 }

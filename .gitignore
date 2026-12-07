@@ -34,4 +34,16 @@
 *.p12
 *.pfx
 
+# Konvertierungsergebnisse und temporäre Dateien
+*.mp3
+*.m4a
+*.ogg
+*.opus
+*.tmp
+
+# Lokale Analysen, nicht zur Veröffentlichung
+/app/DRM_ANALYSE.md
+/app/MECHANICS.md
+/app/mechanics.json
+
 investigation.cany/investigation/electron-player-test/README.md

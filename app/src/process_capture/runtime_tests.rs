@@ -32,6 +32,7 @@ fn spawn_helper(hz: u32, grandchild_hz: Option<u32>, millis: u64) -> Child {
         .env_remove("PL_HELPER_CHILD_MS")
         .env_remove("PL_HELPER_SILENT_RENDER")
         .env_remove("PL_HELPER_WAIT_FOR_STDIN")
+        .env_remove("PL_HELPER_DEVICE_ID")
         .stdout(Stdio::null());
     if let Some(child) = grandchild_hz {
         command.env("PL_HELPER_CHILD_HZ", child.to_string());
@@ -75,6 +76,32 @@ fn helper_process() {
     }
 }
 
+/// IDs der aktiven Wiedergabegeräte, dazu die ID des Standardgeräts.
+fn render_devices() -> (Vec<String>, String) {
+    // SAFETY: COM-Aufrufe mit lokalen Schnittstellen; Zeichenketten werden
+    // gleich kopiert und freigegeben.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let devices: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+        let id_of = |device: &IMMDevice| {
+            let raw = device.GetId().unwrap();
+            let id = raw.to_string().unwrap();
+            windows::Win32::System::Com::CoTaskMemFree(Some(raw.0.cast()));
+            id
+        };
+        let default = id_of(&devices.GetDefaultAudioEndpoint(eRender, eConsole).unwrap());
+        let list = devices
+            .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+            .unwrap();
+        let mut result = Vec::new();
+        for index in 0..list.GetCount().unwrap() {
+            result.push(id_of(&list.Item(index).unwrap()));
+        }
+        (result, default)
+    }
+}
+
 /// Spielt einen leisen Sinus über den Standardausgang (nur im Hilfsprozess).
 fn play(hz: f64, length: Duration) {
     // SAFETY: Übliche WASAPI-Renderfolge; Puffer werden nur in der
@@ -83,7 +110,14 @@ fn play(hz: f64, length: Duration) {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
         let devices: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
-        let device = devices.GetDefaultAudioEndpoint(eRender, eConsole).unwrap();
+        // Mit PL_HELPER_DEVICE_ID auf einem bestimmten Gerät statt dem
+        // Standardgerät.
+        let device = match std::env::var("PL_HELPER_DEVICE_ID") {
+            Ok(id) => devices
+                .GetDevice(&windows::core::HSTRING::from(id))
+                .unwrap(),
+            Err(_) => devices.GetDefaultAudioEndpoint(eRender, eConsole).unwrap(),
+        };
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None).unwrap();
         let format = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
@@ -245,7 +279,7 @@ fn silent_target_start_stop_writes_valid_wav() {
     std::thread::sleep(Duration::from_millis(500));
     assert!(!recording.is_finished());
     assert!(!path.exists(), "Ziel entsteht erst beim Abschluss");
-    let summary = recording.stop().expect("Stopp");
+    let summary = published(recording.stop().expect("Stopp"));
     println!("stiller Stopp: {summary:?}");
     assert_eq!(summary.reason, EndReason::Stopped);
     let left = read_left(&path);
@@ -323,7 +357,7 @@ fn silent_render_start_reports_capture_gaps() {
     let mut helper = silent_render_helper(None);
     let recording = Recording::start(helper.0.id(), &path).expect("Aufnahmestart");
     run_silent_render(&mut helper);
-    let summary = recording.stop().expect("Aufnahmestopp");
+    let summary = published(recording.stop().expect("Aufnahmestopp"));
     let samples = read_left(&path);
     assert!(samples.iter().all(|sample| sample.abs() <= 1.0));
     println!("Stummer Renderstart: {summary:?}");
@@ -351,7 +385,7 @@ fn silent_render_start_with_short_wait_reports_capture_gaps() {
         .recv_timeout(Duration::from_secs(5))
         .expect("Aufnahmestart");
     run_silent_render(&mut helper);
-    let summary = worker.join().unwrap().expect("Aufnahmestopp");
+    let summary = published(worker.join().unwrap().expect("Aufnahmestopp"));
     let samples = read_left(&path);
     assert!(samples.iter().all(|sample| sample.abs() <= 1.0));
     println!("Stummer Renderstart, 5 ms Wartezeit: {summary:?}");
@@ -372,8 +406,8 @@ fn render_start_while_tone_is_playing() {
         .expect("Aufnahmestart des tongebenden Kindprozesses");
     let second_start = second.start_time();
     run_silent_render(&mut helper);
-    let summary = recording.stop().expect("Aufnahmestopp");
-    let second_summary = second.stop().expect("Zweiter Aufnahmestopp");
+    let summary = published(recording.stop().expect("Aufnahmestopp"));
+    let second_summary = published(second.stop().expect("Zweiter Aufnahmestopp"));
     let samples = read_left(&path);
     let second_samples = read_left(&second_path);
     let tone_amplitude = amplitude(&samples, f64::from(HZ));
@@ -474,7 +508,7 @@ fn target_exit_ends_recording() {
         assert!(Instant::now() < deadline, "Ende des Ziels nicht bemerkt");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let summary = recording.stop().expect("Abschluss");
+    let summary = published(recording.stop().expect("Abschluss"));
     println!("Zielende: {summary:?}");
     assert_eq!(summary.reason, EndReason::TargetExited);
     assert_eq!(read_left(&path).len() as u64, summary.frames);
@@ -493,8 +527,8 @@ fn only_the_selected_tree_is_captured() {
     let rec_a = Recording::start(a.0.id(), &path_a).expect("Start A");
     let rec_b = Recording::start(b.0.id(), &path_b).expect("Start B");
     std::thread::sleep(Duration::from_millis(2500));
-    let sum_a = rec_a.stop().expect("Stopp A");
-    let sum_b = rec_b.stop().expect("Stopp B");
+    let sum_a = published(rec_a.stop().expect("Stopp A"));
+    let sum_b = published(rec_b.stop().expect("Stopp B"));
     println!("A {sum_a:?}\nB {sum_b:?}");
     let mut results = Vec::new();
     for (name, path, expected) in [
@@ -516,6 +550,69 @@ fn only_the_selected_tree_is_captured() {
     assert!(results.iter().all(|&ok| ok), "{results:?}");
 }
 
+/// Messung: Erfasst die Prozessaufnahme einen Prozess, der nicht auf dem
+/// Standardgerät, sondern auf einem zweiten aktiven Wiedergabegerät spielt?
+/// Das Gerät wird selbst gewählt (erstes aktive Gerät außer dem
+/// Standardgerät). Ohne zweites Gerät endet der Test mit einem Hinweis.
+#[test]
+#[ignore = "spielt leise Testtöne auf einem zweiten Ausgabegerät"]
+fn tone_on_a_second_device_is_captured() {
+    let (devices, default) = render_devices();
+    for id in &devices {
+        println!(
+            "Gerät {id}{}",
+            if *id == default { " – Standard" } else { "" }
+        );
+    }
+    let Some(second) = devices.iter().find(|id| **id != default).cloned() else {
+        println!("Kein zweites aktives Wiedergabegerät; nichts zu messen.");
+        return;
+    };
+    println!("Gewählt: {second}");
+    let dir = temp_dir("second-device");
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "process_capture::runtime_tests::helper_process",
+            "--exact",
+            "--ignored",
+        ])
+        .env("PL_HELPER_HZ", "1000")
+        .env("PL_HELPER_MS", "5000")
+        .env("PL_HELPER_DEVICE_ID", &second)
+        .env_remove("PL_HELPER_CHILD_HZ")
+        .env_remove("PL_HELPER_SILENT_RENDER")
+        .env_remove("PL_HELPER_WAIT_FOR_STDIN")
+        .stdout(Stdio::null());
+    let on_second = Owned(command.spawn().unwrap());
+    // Gegenprobe auf dem Standardgerät.
+    let on_default = Owned(spawn_helper(1700, None, 5000));
+    std::thread::sleep(Duration::from_millis(800));
+    let (path_second, path_default) = (dir.join("second.wav"), dir.join("default.wav"));
+    let rec_second = Recording::start(on_second.0.id(), &path_second).expect("Start zweites Gerät");
+    let rec_default = Recording::start(on_default.0.id(), &path_default).expect("Start Standard");
+    std::thread::sleep(Duration::from_millis(2500));
+    let sum_second = published(rec_second.stop().expect("Stopp zweites Gerät"));
+    let sum_default = published(rec_default.stop().expect("Stopp Standard"));
+    println!(
+        "zweites Gerät {sum_second:?}
+Standard {sum_default:?}"
+    );
+    let second_1000 = amplitude(&read_left(&path_second), 1000.0);
+    let second_1700 = amplitude(&read_left(&path_second), 1700.0);
+    let default_1700 = amplitude(&read_left(&path_default), 1700.0);
+    println!(
+        "Aufnahme zweites Gerät: 1000 Hz {second_1000:.2}, 1700 Hz {second_1700:.2}; Gegenprobe Standard 1700 Hz {default_1700:.2}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(default_1700 >= PRESENT_AT_LEAST, "Gegenprobe ohne Ton");
+    assert!(second_1700 <= ABSENT_AT_MOST, "fremder Ton in der Aufnahme");
+    assert!(
+        second_1000 >= PRESENT_AT_LEAST,
+        "Ton des zweiten Geräts fehlt"
+    );
+}
+
 /// Länge der Aufnahme gegen die verstrichene Zeit (stilles eigenes Ziel).
 #[test]
 #[ignore = "läuft eine Minute"]
@@ -527,7 +624,7 @@ fn one_minute_duration_matches_clock() {
     let started = Instant::now();
     std::thread::sleep(Duration::from_secs(60));
     let elapsed = started.elapsed().as_secs_f64();
-    let summary = recording.stop().expect("Stopp");
+    let summary = published(recording.stop().expect("Stopp"));
     let seconds = summary.frames as f64 / 48_000.0;
     println!(
         "Uhr {elapsed:.3} s, WAV {seconds:.3} s, Abweichung {:+.1} ms",
@@ -563,7 +660,10 @@ fn surviving_child_does_not_keep_recording_alive() {
         assert!(ended.elapsed() < Duration::from_secs(2), "läuft weiter");
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(recording.stop().unwrap().reason, EndReason::TargetExited);
+    assert_eq!(
+        recording.stop().unwrap().summary.reason,
+        EndReason::TargetExited
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -588,24 +688,28 @@ fn many_start_stop_cycles_leave_only_finished_files() {
         if n % 2 == 0 {
             std::thread::sleep(Duration::from_millis(30));
         }
-        let summary = recording.stop().expect("Stopp");
+        let summary = published(recording.stop().expect("Stopp"));
         assert_eq!(read_left(&path).len() as u64, summary.frames, "Lauf {n}");
     }
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 40);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// Istverhalten: Wird `Recording` ohne `stop` verworfen, wird die Datei
-/// trotzdem abgeschlossen und veröffentlicht.
+/// Wird `Recording` ohne `stop` verworfen, bleibt keine Datei zurück.
 #[test]
-fn dropping_a_recording_still_publishes_the_file() {
+fn dropping_a_recording_leaves_no_file() {
     let dir = temp_dir("drop");
     let path = dir.join("a.wav");
     let helper = Owned(spawn_helper(0, None, 20_000));
     let recording = Recording::start(helper.0.id(), &path).expect("Start");
     std::thread::sleep(Duration::from_millis(200));
     drop(recording);
-    assert!(!read_left(&path).is_empty());
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Veröffentlicht eine gelungene Aufnahme und liefert ihre Kennzahlen.
+fn published(captured: Captured) -> Summary {
+    captured.wav.publish().expect("Veröffentlichung");
+    captured.summary
 }

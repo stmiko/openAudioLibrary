@@ -8,23 +8,32 @@
 //! - Lücken zwischen Paketen werden mit Nullframes gefüllt und gezählt.
 //! - Was sich nicht widerspruchsfrei einordnen lässt, ist ein Fehler.
 
+#![forbid(unsafe_code)]
+
 /// Zeitstempel in 100-ns-Einheiten (wie `IAudioCaptureClient::GetBuffer`).
 const TICKS_PER_SECOND: u128 = 10_000_000;
 
+/// Kennzeichen, die WASAPI zu einem Paket meldet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Flags {
+    /// `AUDCLNT_BUFFERFLAGS_SILENT`: das Paket ist als Stille zu behandeln.
     pub silent: bool,
+    /// `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`: vor dem Paket fehlen Daten.
     pub discontinuity: bool,
+    /// `AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR`: der Zeitstempel ist ungültig.
     pub timestamp_error: bool,
 }
 
+/// Ein Paket aus dem Aufnahmepuffer samt Zeitangaben.
 #[derive(Debug, Clone)]
 pub struct Packet {
     /// Geräteposition des ersten Frames, in Frames.
     pub position: u64,
     /// Zeitpunkt des ersten Frames, 100 ns, gleiche Basis wie der Start.
     pub time: u64,
+    /// Anzahl Frames im Paket.
     pub frames: u32,
+    /// Vom Gerät gemeldete Kennzeichen.
     pub flags: Flags,
     /// Verschachtelte Stereo-Samples; leer bei `silent`.
     pub samples: Vec<i16>,
@@ -75,6 +84,18 @@ impl std::fmt::Display for TimelineError {
     }
 }
 
+/// So viele Lücken hält [`Report::gap_list`] einzeln fest.
+pub const LISTED_GAPS: usize = 8;
+
+/// Eine einzelne ergänzte Lücke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gap {
+    /// Erster eingefügter Nullframe, als WAV-Frame.
+    pub start: u64,
+    /// Zahl der eingefügten Nullframes.
+    pub frames: u64,
+}
+
 /// Was beim Einordnen ergänzt oder bemerkt wurde.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Report {
@@ -92,15 +113,21 @@ pub struct Report {
     pub gap_span: Option<(u64, u64)>,
     /// Eigenschaften der unmittelbar benachbarten Pakete der ersten Lücke.
     pub first_gap: Option<GapPackets>,
+    /// Die ersten [`LISTED_GAPS`] Lücken in der Reihenfolge ihres Auftretens.
+    pub gap_list: [Option<Gap>; LISTED_GAPS],
     pub discontinuities: u32,
     /// Nullframes nach dem letzten Paket bis zum Ende.
     pub trailing: u64,
 }
 
+/// Kenndaten eines Pakets, ohne die Samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacketEvidence {
+    /// Anzahl Frames im Paket.
     pub frames: u32,
+    /// Das Gerät hat das Paket als Stille gekennzeichnet.
     pub silent: bool,
+    /// Größter Betrag eines Samples.
     pub peak: u16,
 }
 
@@ -143,7 +170,14 @@ pub struct Timeline {
     written: u64,
     report: Report,
     previous_packet: Option<PacketEvidence>,
+    /// Seit dem letzten `take_new_gaps` ergänzte Lücken, höchstens
+    /// [`NEW_GAPS_LIMIT`].
+    new_gaps: Vec<Gap>,
 }
+
+/// So viele neue Lücken hält [`Timeline`] bis zur Abholung; weitere zählt nur
+/// der [`Report`].
+pub const NEW_GAPS_LIMIT: usize = 256;
 
 impl Timeline {
     pub fn new(rate: u32, start: u64) -> Self {
@@ -154,7 +188,13 @@ impl Timeline {
             written: 0,
             report: Report::default(),
             previous_packet: None,
+            new_gaps: Vec::new(),
         }
+    }
+
+    /// Lücken seit dem letzten Aufruf, in der Reihenfolge ihres Auftretens.
+    pub fn take_new_gaps(&mut self) -> Vec<Gap> {
+        std::mem::take(&mut self.new_gaps)
     }
 
     /// Ein Paket bis 2 ms neben dem erwarteten Platz gilt als anschließend
@@ -234,6 +274,16 @@ impl Timeline {
             }
             self.report.leading = missing;
         } else if missing > 0 {
+            let gap = Gap {
+                start: self.written,
+                frames: missing,
+            };
+            if let Some(slot) = self.report.gap_list.iter_mut().find(|gap| gap.is_none()) {
+                *slot = Some(gap);
+            }
+            if self.new_gaps.len() < NEW_GAPS_LIMIT {
+                self.new_gaps.push(gap);
+            }
             self.report.gaps += 1;
             self.report.gap_frames += missing;
             self.report.gap_span = Some((
@@ -353,6 +403,57 @@ mod tests {
         assert_eq!(report.gaps, 2);
         assert_eq!(report.gap_frames, 1481);
         assert_eq!(report.gap_span, Some((480, 2441)));
+        assert_eq!(
+            report.gap_list[..3],
+            [
+                Some(Gap {
+                    start: 480,
+                    frames: 1241
+                }),
+                Some(Gap {
+                    start: 2201,
+                    frames: 240
+                }),
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn new_gaps_are_handed_out_once() {
+        let mut t = Timeline::new(RATE, START);
+        t.place(packet(0, 480)).unwrap();
+        assert!(t.take_new_gaps().is_empty());
+        t.place(packet(480 + 240, 480)).unwrap();
+        assert_eq!(
+            t.take_new_gaps(),
+            vec![Gap {
+                start: 480,
+                frames: 240
+            }]
+        );
+        assert!(t.take_new_gaps().is_empty());
+    }
+
+    #[test]
+    fn gap_list_keeps_the_first_gaps_and_still_counts_all() {
+        let mut t = Timeline::new(RATE, START);
+        let mut at = 0;
+        t.place(packet(at, 480)).unwrap();
+        for _ in 0..LISTED_GAPS + 2 {
+            at += 480 + 240;
+            t.place(packet(at, 480)).unwrap();
+        }
+        let report = t.report();
+        assert_eq!(report.gaps, u32::try_from(LISTED_GAPS).unwrap() + 2);
+        assert!(report.gap_list.iter().all(Option::is_some));
+        assert_eq!(
+            report.gap_list[LISTED_GAPS - 1],
+            Some(Gap {
+                start: 480 * 8 + 240 * 7,
+                frames: 240
+            })
+        );
     }
 
     #[test]

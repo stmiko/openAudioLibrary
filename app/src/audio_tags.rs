@@ -10,6 +10,8 @@
 //! Ogg Vorbis (Kommentarkopf); das Cover in Ogg als
 //! `METADATA_BLOCK_PICTURE`.
 
+#![forbid(unsafe_code)]
+
 use std::{
     fs::OpenOptions,
     io::{self, Read, Seek, SeekFrom, Write},
@@ -56,6 +58,14 @@ fn u32_len(length: usize) -> io::Result<u32> {
 
 /// Hängt die Tags als `LIST/INFO`- und `id3 `-Chunk an eine WAV-Datei an und
 /// passt die RIFF-Länge an. Ohne Angaben bleibt die Datei unverändert.
+///
+/// Scheitert das Schreiben, wird die Datei auf ihre alte Länge und ihren
+/// alten Kopf zurückgesetzt.
+///
+/// # Errors
+///
+/// Keine RIFF/WAVE-Datei, zu große Tags, Schreibfehler; scheitert auch das
+/// Zurücksetzen, nennt der Fehler beides.
 pub fn append_to_wav(path: &Path, tags: &Tags) -> io::Result<()> {
     if tags.is_empty() {
         return Ok(());
@@ -63,19 +73,20 @@ pub fn append_to_wav(path: &Path, tags: &Tags) -> io::Result<()> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let mut header = [0u8; 12];
     file.read_exact(&mut header)?;
-    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+    if header.get(0..4) != Some(b"RIFF") || header.get(8..12) != Some(b"WAVE") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Keine RIFF/WAVE-Datei",
         ));
     }
-    let mut end = file.seek(SeekFrom::End(0))?;
+    let original_riff = [header[4], header[5], header[6], header[7]];
+    let original_end = file.seek(SeekFrom::End(0))?;
     // Chunks beginnen auf geraden Positionen.
-    if end % 2 == 1 {
-        file.write_all(&[0])?;
-        end += 1;
-    }
-    let mut chunks = Vec::new();
+    let mut chunks = if original_end % 2 == 1 {
+        vec![0]
+    } else {
+        Vec::new()
+    };
     if let Some(list) = info_chunk(tags)? {
         chunks.extend(list);
     }
@@ -86,11 +97,30 @@ pub fn append_to_wav(path: &Path, tags: &Tags) -> io::Result<()> {
     if id3.len() % 2 == 1 {
         chunks.push(0);
     }
-    let riff_size = u32::try_from(end + chunks.len() as u64 - 8).map_err(|_| too_large())?;
-    file.write_all(&chunks)?;
-    file.seek(SeekFrom::Start(4))?;
-    file.write_all(&riff_size.to_le_bytes())?;
-    file.sync_all()
+    let riff_size =
+        u32::try_from(original_end + chunks.len() as u64 - 8).map_err(|_| too_large())?;
+    let written = (|| {
+        file.write_all(&chunks)?;
+        file.seek(SeekFrom::Start(4))?;
+        file.write_all(&riff_size.to_le_bytes())?;
+        file.sync_all()
+    })();
+    let Err(error) = written else {
+        return Ok(());
+    };
+    let restored = (|| {
+        file.set_len(original_end)?;
+        file.seek(SeekFrom::Start(4))?;
+        file.write_all(&original_riff)?;
+        file.sync_all()
+    })();
+    Err(match restored {
+        Ok(()) => error,
+        Err(restore) => io::Error::new(
+            error.kind(),
+            format!("{error}; Datei konnte nicht zurückgesetzt werden: {restore}"),
+        ),
+    })
 }
 
 fn info_chunk(tags: &Tags) -> io::Result<Option<Vec<u8>>> {
@@ -162,7 +192,10 @@ fn id3_tag_with(tags: &Tags, kept: &[u8]) -> io::Result<Vec<u8>> {
     Ok(tag)
 }
 
-const VENDOR: &str = concat!("openAudioLibrary ", env!("CARGO_PKG_VERSION"));
+/// Herstellerkennung im Kommentarblock, z. B. „openAudioLibrary 0.2.7“.
+fn vendor() -> String {
+    format!("openAudioLibrary {}", crate::app_version())
+}
 
 /// Inhalt eines FLAC-`PICTURE`-Blocks (Vorderseite, JPEG); in Ogg derselbe
 /// Inhalt base64-kodiert als `METADATA_BLOCK_PICTURE`.
@@ -201,8 +234,9 @@ pub fn vorbis_comments(tags: &Tags, with_picture: bool) -> io::Result<Vec<(Strin
 /// (Vorbis-I-Spezifikation, Abschnitt 5; RFC 7845, Abschnitt 5.2).
 fn comment_block(comments: &[(String, String)]) -> io::Result<Vec<u8>> {
     let mut block = Vec::new();
-    block.extend_from_slice(&u32_len(VENDOR.len())?.to_le_bytes());
-    block.extend_from_slice(VENDOR.as_bytes());
+    let vendor = vendor();
+    block.extend_from_slice(&u32_len(vendor.len())?.to_le_bytes());
+    block.extend_from_slice(vendor.as_bytes());
     block.extend_from_slice(&u32_len(comments.len())?.to_le_bytes());
     for (name, value) in comments {
         let field = format!("{name}={value}");

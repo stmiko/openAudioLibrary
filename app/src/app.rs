@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use eframe::egui;
 use std::path::PathBuf;
 

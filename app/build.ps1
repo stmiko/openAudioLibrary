@@ -65,20 +65,35 @@ try {
         [System.IO.FileAccess]::Write,
         [System.IO.FileShare]::None
     )
-    $manifest = [System.IO.File]::ReadAllText($manifestPath)
-    $package = [regex]::Match($manifest, '(?ms)^\[package\][^\r\n]*\r?\n.*?(?=^\[|\z)')
-    if (-not $package.Success) {
-        throw 'Der Abschnitt [package] fehlt in Cargo.toml.'
+    # Die Version in Cargo.toml ist der Stand des letzten Releases und bleibt
+    # beim Bauen unveraendert; git_deploy.sh traegt vor einem Release die
+    # zuletzt gebaute Version ein (set-release-version.ps1). Jeder Bau bekommt
+    # die naechste Patch-Nummer nach der hoechsten Build-Datei in builds\,
+    # hoechstens $maxPatch. Ist die Obergrenze erreicht, ersetzt der Bau deren
+    # Build-Datei. Die Nummer geht nur an den Release-Bau
+    # (OPEN_AUDIO_LIBRARY_VERSION).
+    # Gemessen am 07-12-2026: Eine geaenderte Version in Cargo.toml zwang
+    # Clippy (13 s statt 2,7 s), Tests (12,9 s statt 7,9 s) und Release-Bau
+    # (17,5 s statt 1,5 s) zur vollstaendigen Neuuebersetzung der App.
+    . (Join-Path $PSScriptRoot 'build-version.ps1')
+    $maxPatch = 199
+    $current = Get-PackageVersion -ManifestPath $manifestPath
+    $patch = $current.Patch
+    $prefix = $current.Prefix
+    $highest = Get-HighestBuildPatch -OutputDir $outputDir -Prefix $prefix -MinPatch $patch
+    $newPatch = $patch
+    # $HoldPackageVersion steht in build-version.ps1.
+    if ($HoldPackageVersion) {
+        Write-Host "Version bleibt $prefix.$patch bis nach dem Release; der Bau ersetzt dessen Build-Datei."
+    } else {
+        if ($null -ne $highest) {
+            $newPatch = [Math]::Min($highest + 1, $maxPatch)
+        }
+        if ($highest -eq $maxPatch) {
+            Write-Host "Obergrenze $prefix.$maxPatch erreicht; der Bau ersetzt diese Build-Datei bis zum naechsten Release."
+        }
     }
-
-    $version = [regex]::Match($package.Value, '(?m)^version[ \t]*=[ \t]*"(\d+)\.(\d+)\.(\d+)"')
-    if (-not $version.Success) {
-        throw 'In [package] wurde keine Version im Format MAJOR.MINOR.PATCH gefunden.'
-    }
-
-    # Die Version wird bis zum Release nicht erhoeht; jeder Bau ersetzt die
-    # Build-Datei derselben Version.
-    $newVersion = '{0}.{1}.{2}' -f $version.Groups[1].Value, $version.Groups[2].Value, $version.Groups[3].Value
+    $newVersion = "$prefix.$newPatch"
     $outputPath = Join-Path $outputDir "openAudioLibrary-v$newVersion.exe"
 
     if ($OhnePruefung) {
@@ -100,11 +115,17 @@ try {
     if (Test-Path -LiteralPath $outputPath) {
         Remove-Item -LiteralPath $outputPath
     }
-    Write-Host "Baue Version $newVersion ..."
+    Write-Host "Baue Version $newVersion (Cargo.toml: $prefix.$patch) ..."
 
     # Lokal wird nur die App inkrementell uebersetzt; das verkuerzt einen
     # Release-Bau nach kleinen Aenderungen von etwa 20 s auf wenige Sekunden.
-    & powershell.exe -NoProfile -File (Join-Path $PSScriptRoot 'package.ps1') -OutputPath $outputPath -Incremental
+    $previousVersion = $env:OPEN_AUDIO_LIBRARY_VERSION
+    $env:OPEN_AUDIO_LIBRARY_VERSION = $newVersion
+    try {
+        & powershell.exe -NoProfile -File (Join-Path $PSScriptRoot 'package.ps1') -OutputPath $outputPath -Incremental
+    } finally {
+        $env:OPEN_AUDIO_LIBRARY_VERSION = $previousVersion
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "Release-Bau fehlgeschlagen."
     }

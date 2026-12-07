@@ -128,7 +128,8 @@ fn header(layout: Layout, data_bytes: u32) -> [u8; 44] {
 /// Entfernt die ersten `skip` Frames von `path` und liefert die verbleibende
 /// Länge in Frames. Die gekürzte Fassung entsteht zuerst daneben und ersetzt
 /// das Original erst, wenn sie vollständig geschrieben ist; bei einem Fehler
-/// bleibt das Original unverändert.
+/// bleibt das Original unverändert. Aufgerufen wird das nur für eine noch
+/// nicht veröffentlichte Aufnahme, nie für eine Ausgabe unter ihrem Zielnamen.
 ///
 /// # Errors
 ///
@@ -171,15 +172,28 @@ pub fn trim_leading(path: &Path, skip: u64) -> io::Result<u64> {
     drop(reader);
     if let Err(error) = written {
         // Die Teildatei ist ohne Wert; das Original bleibt maßgeblich.
-        let _ = std::fs::remove_file(&temp);
-        return Err(error);
+        return Err(with_removal(error, &temp));
     }
     // `std::fs::rename` ersetzt laut Dokumentation ein vorhandenes Ziel.
     if let Err(error) = std::fs::rename(&temp, path) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(error);
+        return Err(with_removal(error, &temp));
     }
     Ok(remaining)
+}
+
+/// Entfernt die Teildatei des Zuschnitts; scheitert auch das, nennt der
+/// Fehler beides.
+fn with_removal(error: io::Error, temp: &Path) -> io::Error {
+    match std::fs::remove_file(temp) {
+        Ok(()) => error,
+        Err(removal) => io::Error::new(
+            error.kind(),
+            format!(
+                "{error}; Teildatei {} konnte nicht entfernt werden: {removal}",
+                temp.display()
+            ),
+        ),
+    }
 }
 
 #[cfg(test)]

@@ -64,7 +64,7 @@ function setup(hostname = "music.amazon.de", isTop = true, reducedMotion = false
   const context = {
     window, document,
     location,
-    navigator: {}, URL, Element, HTMLAnchorElement, innerWidth: 1200,
+    navigator: {}, URL, Element, HTMLAnchorElement, innerWidth: 1200, innerHeight: 800,
     performance: { now: () => now },
     MutationObserver: class { observe() {} },
     setTimeout() { return 1; },
@@ -112,7 +112,7 @@ for (const state of [false, true]) {
   window.__audioLibraryAnalyze(37);
   assert.deepEqual(messages[1], {
     type: "analysis_result", id: 37, tracks: [],
-    structure: { path: "/", track_links: 0, row_menus: 0, id_elements: [], testids: [], years: [], rows: [], menu_paths: [], menu_context: null }
+    structure: { header: [], skipped: [], path: "/", track_links: 0, row_menus: 0, id_elements: [], testids: [], years: [], rows: [], menu_paths: [], menu_context: null }
   });
 }
 
@@ -545,7 +545,7 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   assert.equal(addButton.style.display, "block");
   messages.length = 0;
   addButton.events.click({ preventDefault() {}, stopPropagation() {} });
-  assert.deepEqual(messages, [{ type: "add", track: { id: "A1", title: "Testtitel" }, duration: null, playlist: null }]);
+  assert.deepEqual(messages, [{ type: "add", track: { id: "A1", title: "Testtitel" }, duration: null, playlist: null, details: null }]);
   documentEvents.pointerover({ composedPath: () => [anchors[1]] });
   documentEvents.pointerover({ composedPath: () => [anchors[2]] });
   assert.equal(addButton.style.display, "none");
@@ -581,7 +581,7 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   assert.equal(addButton.style.top, "20px");
   messages.length = 0;
   addButton.events.click({ preventDefault() {}, stopPropagation() {} });
-  assert.deepEqual(messages, [{ type: "add", track: { id: "A1", title: "Testtitel" }, duration: "5:00", playlist: null }]);
+  assert.deepEqual(messages, [{ type: "add", track: { id: "A1", title: "Testtitel" }, duration: "5:00", playlist: null, details: null }]);
   documentEvents.pointerover({ composedPath: () => [region([titleLink, otherLink])] });
   assert.equal(addButton.style.display, "none");
   window.__audioLibrarySetRecognition(false);
@@ -668,7 +668,7 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   assert.equal(addButton.textContent, "+ Hinzufügen");
   messages.length = 0;
   addButton.events.click({ preventDefault() {}, stopPropagation() {} });
-  assert.deepEqual(messages, [{ type: "add", track: { id: "A1", title: "Eins" }, duration: null, playlist: null }]);
+  assert.deepEqual(messages, [{ type: "add", track: { id: "A1", title: "Eins" }, duration: null, playlist: null, details: null }]);
   assert.equal(opened, 1);
 }
 
@@ -767,6 +767,49 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   ] }]);
 }
 
+// Medien-Metadaten: Titel, Künstler und Album werden bei jeder Änderung
+// gemeldet, leere Felder als null.
+{
+  const mediaSession = { metadata: null };
+  const { messages, intervals } = setup("music.amazon.de", true, false, { navigator: { mediaSession } });
+  const nowPlaying = () => messages.filter(message => message.type === "now_playing");
+  assert.deepEqual(nowPlaying(), [{ type: "now_playing", title: null, artist: null, album: null, artwork: null }]);
+  mediaSession.metadata = { title: " God  Is a DJ ", artist: "Faithless", album: "" };
+  intervals.forEach(callback => callback());
+  intervals.forEach(callback => callback());
+  assert.deepEqual(nowPlaying().slice(1), [
+    { type: "now_playing", title: "God Is a DJ", artist: "Faithless", album: null, artwork: null }
+  ]);
+  mediaSession.metadata.album = "Sunday 8PM";
+  // Fremde Bildquelle wird übergangen, die Größe des Cover-Servers auf 256 gesetzt.
+  mediaSession.metadata.artwork = [
+    { src: "https://example.com/x.jpg" },
+    { src: "https://m.media-amazon.com/images/I/41jG5Sk5jfL._UR64,64_.jpg" }
+  ];
+  intervals.forEach(callback => callback());
+  assert.deepEqual(nowPlaying().slice(2), [{
+    type: "now_playing", title: "God Is a DJ", artist: "Faithless", album: "Sunday 8PM",
+    artwork: "https://m.media-amazon.com/images/I/41jG5Sk5jfL._UR256,256_.jpg"
+  }]);
+}
+
+// Das Bild aus den Medien-Metadaten wird geladen und zum Titeltext gemeldet.
+(async () => {
+  const fetch = async url => ({
+    ok: true,
+    blob: async () => ({ type: "image/jpeg", size: 4, arrayBuffer: async () => new Uint8Array([255, 216, 255, 217]).buffer, url })
+  });
+  const mediaSession = { metadata: { title: "Eins", artwork: [{ src: "https://m.media-amazon.com/images/I/a._UR64,64_.jpg" }] } };
+  const { messages } = setup("music.amazon.de", true, false, { fetch, navigator: { mediaSession } });
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(messages.filter(message => message.type === "now_playing_cover"),
+    [{ type: "now_playing_cover", title: "Eins", bytes: [255, 216, 255, 217] }]);
+})().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});
+
 // Gemessener Inhalt einer Playlist-Zeile: Künstler- und Album-Link, die Dauer
 // als eigenes Textstück und ein Coverbild von m.media-amazon.com. Das Cover
 // wird nach dem Ergebnis gelesen; fremde Bildquellen, andere Bildtypen und zu
@@ -791,7 +834,8 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
       })
     };
   };
-  const { messages, window, rowMenus } = setup("music.amazon.de", true, false, { fetch });
+  const { messages, window, rowMenus, elements, anchors, documentEvents, HTMLAnchorElement } =
+    setup("music.amazon.de", true, false, { fetch });
   const leaf = text => ({ children: [], textContent: text });
   const row = ({ artist, album, duration, cover }) => {
     const links = {
@@ -848,6 +892,26 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   ]);
   assert.ok(fetched.every(([, credentials]) => credentials === "omit"));
   assert.deepEqual(messages.slice(1), [{ type: "cover", analysis: 9, track: "B0AAAAAAA1", bytes: [255, 216, 255, 217] }]);
+  // „+ Hinzufügen“ an einem Titel mit Zeile schickt Künstler und Album mit,
+  // wie die Seitenanalyse.
+  const addButton = elements.find(element => element["aria-label"] === "Titel zur Aufgabenliste hinzufügen");
+  window.__audioLibrarySetRecognition(true);
+  const link = Object.assign(new HTMLAnchorElement(), {
+    href: "https://music.amazon.de/tracks/B0AAAAAAA1", innerText: "Empty Shell", textContent: "Empty Shell",
+    getAttribute: () => null, getClientRects: () => [1],
+    getBoundingClientRect: () => ({ left: 20, top: 300, width: 160, height: 20 })
+  });
+  anchors.push(link);
+  documentEvents.pointerover({ composedPath: () => [link] });
+  const added = messages.length;
+  addButton.events.click({ preventDefault() {}, stopPropagation() {} });
+  assert.deepEqual(messages[added].details,
+    { id: "B0AAAAAAA1", artist: "Minuit Machine", album: "Infrarouge", year: null });
+  // Das Cover der Zeile folgt als eigene Meldung.
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(messages.filter(message => message.type === "track_cover"),
+    [{ type: "track_cover", track: "B0AAAAAAA1", bytes: [255, 216, 255, 217] }]);
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;
@@ -918,10 +982,10 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   assert.equal(banner.style.display, "none");
   assert.equal(banner.style.pointerEvents, "none");
   const addButton = elements.find(element => element["aria-label"] === "Titel zur Aufgabenliste hinzufügen");
-  const fire = (type, { trusted = true, path = [] } = {}) => {
+  const fire = (type, { trusted = true, path = [], target = null } = {}) => {
     let blocked = false;
     const event = {
-      type, isTrusted: trusted, composedPath: () => path,
+      type, isTrusted: trusted, composedPath: () => path, target,
       preventDefault() { blocked = true; }, stopImmediatePropagation() {}
     };
     for (const callback of windowEvents[type] || []) callback(event);
@@ -938,9 +1002,31 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   assert.equal(fire("keydown"), true);
   assert.equal(fire("click", { trusted: false }), false);
   assert.equal(fire("click", { path: [addButton] }), false);
+  // Ein abgefangener Klick holt den Hinweis unter das angeklickte Element,
+  // innerhalb des Fensters; unten ohne Platz darüber.
+  assert.equal(banner.style.top, "0");
+  banner.offsetWidth = 400;
+  banner.offsetHeight = 30;
+  const control = (left, top, width, height) => ({
+    getBoundingClientRect: () => ({ left, top, width, height, bottom: top + height })
+  });
+  const icon = { closest: () => control(500, 100, 40, 20) };
+  assert.equal(fire("pointerdown", { target: icon }), true);
+  assert.equal(banner.style.top, "128px");
+  assert.equal(banner.style.left, "520px");
+  assert.equal(banner.style.borderRadius, "8px");
+  fire("pointerdown", { target: { closest: () => null, ...control(10, 770, 40, 20) } });
+  assert.equal(banner.style.top, "732px");
+  assert.equal(banner.style.left, "208px");
+  fire("pointerdown", { target: control(1180, 10, 20, 20) });
+  assert.equal(banner.style.left, "992px");
   window.__audioLibrarySetLocked(false);
   assert.equal(banner.style.display, "none");
   assert.equal(fire("click"), false);
+  window.__audioLibrarySetLocked(true);
+  assert.equal(banner.style.top, "0");
+  assert.equal(banner.style.left, "50%");
+  window.__audioLibrarySetLocked(false);
 }
 
 // Findet die Analyse höchstens einen Titel, meldet sie den Seitenaufbau:
@@ -972,6 +1058,8 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   messages.length = 0;
   window.__audioLibraryAnalyze(5);
   assert.deepEqual(messages[0].structure, {
+    header: [],
+    skipped: [],
     path: "/albums/<id>",
     track_links: 0,
     row_menus: 0,
@@ -993,7 +1081,8 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
 // Zeile direkt und den Menüknopf unter „ListItemStack“. Titel und Dauer kommen
 // aus der Zeile, die Titel-ID vom Knopf. Auf der Album-Seite gilt das Jahr aus
 // dem Seitenkopf, auf einer Titelseite das Datum im Infokasten der Songliste.
-// Einträge ohne genau eine Zeile und Zeilen ohne eindeutigen Titel bleiben weg.
+// Einträge ohne genau eine Zeile bleiben weg. Der erste Text ist der Titel,
+// ein zweiter der Künstler der Zeile; eine Zeile ohne Text bleibt weg.
 {
   const { messages, window, pageElements, releaseDate, selected } = setup();
   const testid = value => name => (name === "data-testid" ? value : null);
@@ -1017,7 +1106,8 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   };
   entry("B0AAAAAAA1", "ListItem,album-descriptive-row-item", ["1", "Drei Kreuze (Dass wir hier sind)", "01:27"]);
   entry("B0AAAAAAA2", "ListItem,album-descriptive-row-item", ["2", "Ballast der Republik", "02:39"]);
-  entry("B0AAAAAAA3", "ListItem,album-descriptive-row-item", ["3", "Zwei", "Titel", "04:28"]);
+  entry("B0AAAAAAA3", "ListItem,album-descriptive-row-item", ["3", "Titel", "Künstler", "04:28"]);
+  entry("B0AAAAAAA6", "ListItem,album-descriptive-row-item", ["6", "05:00"]);
   entry("B0AAAAAAA4", "ListItem,album-descriptive-row-item", ["4", "Doppelt", "03:04"], true);
   entry("B0AAAAAAA5", "ListItem,track-detail-album-tracklist-track-0", ["1", "Fast As A Shark (Remixed)", "03:54"]);
   releaseDate.element = { textContent: "04. MAI 2012" };
@@ -1031,11 +1121,13 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   assert.deepEqual(messages[0].tracks, [
     { id: "B0AAAAAAA1", title: "Drei Kreuze (Dass wir hier sind)" },
     { id: "B0AAAAAAA2", title: "Ballast der Republik" },
+    { id: "B0AAAAAAA3", title: "Titel" },
     { id: "B0AAAAAAA5", title: "Fast As A Shark (Remixed)" }
   ]);
   assert.deepEqual(messages[0].details, [
     { id: "B0AAAAAAA1", duration: "01:27", year: "2012" },
     { id: "B0AAAAAAA2", duration: "02:39", year: "2012" },
+    { id: "B0AAAAAAA3", duration: "04:28", year: "2012", artist: "Künstler" },
     { id: "B0AAAAAAA5", duration: "03:54", year: "1986" }
   ]);
   assert.equal(messages[0].structure, undefined);
@@ -1099,3 +1191,278 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   fire("play", { target: element });
   assert.equal(element.paused, false, "nach einem echten Klick spielt der Webplayer");
 }
+
+// Auf Album-Seiten meldet die Analyse den Seitenkopf mit: Überschriften,
+// Textstücke unter Kennungen des Kopfs und Bilder vom Cover-Server.
+{
+  const { messages, window, location, pageElements } = setup();
+  location.pathname = "/albums/B0ALBUM001";
+  const owner = value => ({ getAttribute: name => (name === "data-testid" ? value : null), parentElement: null });
+  const leaf = (tagName, text, parent, inHeading = false) => ({
+    tagName, children: [], textContent: text, getAttribute: () => null, parentElement: parent,
+    closest: () => (inHeading ? {} : null)
+  });
+  pageElements.push(
+    leaf("SPAN", "Ballast der Republik", owner("PageHeader"), true),
+    leaf("SPAN", "Die Toten Hosen", owner("PageHeaderMetadata_PrimaryBox")),
+    leaf("SPAN", "Werbung", owner("Banner")),
+    { tagName: "IMG", currentSrc: "https://m.media-amazon.com/images/I/abc._SX240_.jpg", naturalWidth: 240, naturalHeight: 240,
+      children: [], getAttribute: () => null, parentElement: owner("PageHeaderImage") },
+    { tagName: "IMG", currentSrc: "https://example.com/x.jpg", naturalWidth: 10, naturalHeight: 10,
+      children: [], getAttribute: () => null, parentElement: owner("Other") }
+  );
+  window.__audioLibraryAnalyze(9);
+  assert.deepEqual(messages.at(-1).structure.header, [
+    "span | Ballast der Republik | PageHeader",
+    "span | Die Toten Hosen | PageHeaderMetadata_PrimaryBox",
+    "img 240x240 | PageHeaderImage | abc._SX240_.jpg | alt=- | über: PageHeaderImage"
+  ]);
+}
+
+// Album-Seite: Albumname und Künstler aus dem Seitenkopf landen in den
+// Angaben jeder Zeile, und das Album wird wie eine Playlist gemeldet.
+// Kommt eine Kennung des Kopfs doppelt vor, fehlt die Angabe.
+{
+  const { messages, window, location, pageElements } = setup();
+  location.pathname = "/albums/B0ALBUM001";
+  const testid = value => name => (name === "data-testid" ? value : null);
+  const leaf = (text, parent) => ({ children: [], textContent: text, getAttribute: () => null, parentElement: parent });
+  const node = (value, parent) => ({ children: [{}], getAttribute: testid(value), parentElement: parent, querySelectorAll: () => [] });
+  const entry = (id, texts) => {
+    const outer = node(null, null);
+    const row = node("ListItem,album-descriptive-row-item", outer);
+    const own = texts.map(text => leaf(text, row));
+    row.querySelectorAll = () => own;
+    const stack = node("ListItemStack", outer);
+    const menu = { id, children: [], textContent: "", getAttribute: testid("IconButton,AlbumTrackEdge_ContextMenu"), parentElement: stack };
+    stack.querySelectorAll = () => [menu];
+    outer.querySelectorAll = () => [row, ...own, stack, menu];
+    pageElements.push(menu);
+  };
+  const header = (value, text) => ({ children: [], textContent: text, getAttribute: testid(value), parentElement: null });
+  pageElements.push(
+    header("PageHeaderMetadata_Headline", " Forever Faithless -  The Greatest Hits "),
+    header("PageHeaderMetadata_Primary", "Faithless")
+  );
+  entry("B0AAAAAAA1", ["1", "Insomnia (Monster Mix)", "08:42"]);
+  entry("B0AAAAAAA2", ["2", "God Is a DJ", "03:29"]);
+  // Gemessen: Gastbeitrag mit zweitem Text; er ist der Künstler der Zeile.
+  entry("B0AAAAAAA4", ["9", "One Step Too Far (Radio Edit)", "Faithless [feat. Dido]", "03:26"]);
+  // Mehr als zwei Texte: der erste ist der Titel, ein Künstler fehlt.
+  entry("B0AAAAAAA5", ["10", "Titel", "A", "B", "03:00"]);
+  // Ohne Text bleibt die Zeile weg.
+  entry("B0AAAAAAA6", ["11", "03:00"]);
+  window.__audioLibraryAnalyze(11);
+  const result = messages.at(-1);
+  assert.deepEqual(result.structure.skipped, [
+    "B0AAAAAAA5 | nur der erste Text als Titel, ohne Künstler | 10 / Titel / A / B / 03:00",
+    "B0AAAAAAA6 | kein Titeltext | 11 / 03:00"
+  ]);
+  assert.deepEqual(result.tracks.find(track => track.id === "B0AAAAAAA4"),
+    { id: "B0AAAAAAA4", title: "One Step Too Far (Radio Edit)" });
+  assert.deepEqual(result.details.map(details => [details.id, details.album, details.artist]), [
+    ["B0AAAAAAA1", "Forever Faithless - The Greatest Hits", "Faithless"],
+    ["B0AAAAAAA2", "Forever Faithless - The Greatest Hits", "Faithless"],
+    ["B0AAAAAAA4", "Forever Faithless - The Greatest Hits", "Faithless [feat. Dido]"],
+    ["B0AAAAAAA5", "Forever Faithless - The Greatest Hits", "Faithless"]
+  ]);
+  assert.deepEqual(result.playlist, {
+    id: "B0ALBUM001", name: "Forever Faithless - The Greatest Hits", source: "Albumkopf",
+    tracks: ["B0AAAAAAA1", "B0AAAAAAA2", "B0AAAAAAA4", "B0AAAAAAA5"]
+  });
+  pageElements.push(header("PageHeaderMetadata_Primary", "Andere"));
+  window.__audioLibraryAnalyze(12);
+  assert.equal(messages.at(-1).details[0].artist, undefined);
+  assert.equal(messages.at(-1).playlist.name, "Forever Faithless - The Greatest Hits");
+  location.pathname = "/tracks/B0AAAAAAA1";
+  window.__audioLibraryAnalyze(13);
+  assert.equal(messages.at(-1).playlist, undefined);
+}
+
+// Album-Seite: Das Cover kommt aus dem Hintergrundbild mit derselben Bild-ID
+// in 256 × 256. Es wird einmal geladen und für jede Zeile gemeldet.
+(async () => {
+  const fetched = [];
+  const fetch = async url => {
+    fetched.push(url);
+    return { ok: true, blob: async () => ({ type: "image/jpeg", size: 4, arrayBuffer: async () => new Uint8Array([255, 216, 255, 217]).buffer }) };
+  };
+  const { messages, window, location, pageElements } = setup("music.amazon.de", true, false, { fetch });
+  location.pathname = "/albums/B0ALBUM001";
+  const testid = value => name => (name === "data-testid" ? value : null);
+  const leaf = (text, parent) => ({ children: [], textContent: text, getAttribute: () => null, parentElement: parent });
+  const node = (value, parent) => ({ children: [{}], getAttribute: testid(value), parentElement: parent, querySelectorAll: () => [] });
+  const entry = (id, texts) => {
+    const outer = node(null, null);
+    const row = node("ListItem,album-descriptive-row-item", outer);
+    const own = texts.map(text => leaf(text, row));
+    row.querySelectorAll = () => own;
+    const stack = node("ListItemStack", outer);
+    const menu = { id, children: [], textContent: "", getAttribute: testid("IconButton,AlbumTrackEdge_ContextMenu"), parentElement: stack };
+    stack.querySelectorAll = () => [menu];
+    outer.querySelectorAll = () => [row, ...own, stack, menu];
+    pageElements.push(menu);
+  };
+  // Gemessen: Die Kennung sitzt über dem Bild, nicht am Bild.
+  const wrapper = { children: [{}], getAttribute: testid("DetailPage_BackgroundImage"), parentElement: null };
+  const background = {
+    tagName: "IMG", children: [], getAttribute: () => null, parentElement: wrapper,
+    currentSrc: "https://m.media-amazon.com/images/I/518h8edQLNL._UR1280,688_.jpg"
+  };
+  // Ein anderes Bild vom selben Server unter anderer Kennung zählt nicht.
+  const tile = {
+    tagName: "IMG", children: [], getAttribute: () => null,
+    parentElement: { children: [{}], getAttribute: testid("Tile_ImageBackground"), parentElement: null },
+    currentSrc: "https://m.media-amazon.com/images/I/61NZ6WuP3oL._UR256,256_.jpg"
+  };
+  pageElements.push(
+    { children: [], textContent: "Ballast der Republik", getAttribute: testid("PageHeaderMetadata_Headline"), parentElement: null },
+    wrapper,
+    background,
+    tile
+  );
+  entry("B0AAAAAAA1", ["1", "Drei Kreuze (Dass wir hier sind)", "01:27"]);
+  entry("B0AAAAAAA2", ["2", "Ballast der Republik", "02:39"]);
+  window.__audioLibraryAnalyze(21);
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(fetched, ["https://m.media-amazon.com/images/I/518h8edQLNL._UR256,256_.jpg"]);
+  assert.deepEqual(messages.filter(message => message.type === "cover").map(message => message.track),
+    ["B0AAAAAAA1", "B0AAAAAAA2"]);
+  // Fremde Bildquelle: kein Cover.
+  background.currentSrc = "https://example.com/images/I/518h8edQLNL._UR1280,688_.jpg";
+  fetched.length = 0;
+  window.__audioLibraryAnalyze(22);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(fetched, []);
+})().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});
+
+// Titelseite, gemessen mit „Ecuador“ von Sash!: Album aus
+// „PageHeaderMetadata_Album“, Künstler aus „PageHeaderMetadata_Primary“,
+// Cover aus dem Hintergrundbild. Das gilt für die Songliste nur, wenn der
+// Titel der Überschrift genau eine ihrer Zeilen ist.
+(async () => {
+  const fetched = [];
+  const fetch = async url => {
+    fetched.push(url);
+    return { ok: true, blob: async () => ({ type: "image/jpeg", size: 4, arrayBuffer: async () => new Uint8Array([255, 216, 255, 217]).buffer }) };
+  };
+  const { messages, window, location, pageElements } = setup("music.amazon.de", true, false, { fetch });
+  location.pathname = "/tracks/B01MF4EVA0";
+  const testid = value => name => (name === "data-testid" ? value : null);
+  const leaf = (text, parent) => ({ children: [], textContent: text, getAttribute: () => null, parentElement: parent });
+  const node = (value, parent) => ({ children: [{}], getAttribute: testid(value), parentElement: parent, querySelectorAll: () => [] });
+  const entry = (id, row, texts) => {
+    const outer = node(null, null);
+    const rowNode = node(`ListItem,track-detail-album-tracklist-track-${row}`, outer);
+    const own = texts.map(text => leaf(text, rowNode));
+    rowNode.querySelectorAll = () => own;
+    const stack = node("ListItemStack", outer);
+    const menu = { id, children: [], textContent: "", getAttribute: testid("IconButton,AlbumTrackEdge_ContextMenu"), parentElement: stack };
+    stack.querySelectorAll = () => [menu];
+    outer.querySelectorAll = () => [rowNode, ...own, stack, menu];
+    pageElements.push(menu);
+  };
+  const header = (value, text) => ({ children: [], textContent: text, getAttribute: testid(value), parentElement: null });
+  const headline = header("PageHeaderMetadata_Headline", "Ecuador (Original Radio Edit)");
+  const wrapper = { children: [{}], getAttribute: testid("DetailPage_BackgroundImage"), parentElement: null };
+  pageElements.push(
+    headline,
+    header("PageHeaderMetadata_Album", "Ecuador"),
+    header("PageHeaderMetadata_Primary", "Sash!"),
+    wrapper,
+    { tagName: "IMG", children: [], getAttribute: () => null, parentElement: wrapper,
+      currentSrc: "https://m.media-amazon.com/images/I/515tsnddCiL._UR1280,640_.jpg" }
+  );
+  // Gemessen: Die Zeile des laufenden Titels hat keine Nummer.
+  entry("B01MF4EVA0", 0, ["Ecuador (Original Radio Edit)", "03:32"]);
+  entry("B01M21YM4E", 1, ["2", "Ecuador (Original 12\" Mix)", "05:25"]);
+  const analyses = () => messages.filter(message => message.type === "analysis_result");
+  window.__audioLibraryAnalyze(31);
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  const result = analyses().at(-1);
+  assert.deepEqual(result.details.map(details => [details.id, details.album, details.artist]), [
+    ["B01MF4EVA0", "Ecuador", "Sash!"],
+    ["B01M21YM4E", "Ecuador", "Sash!"]
+  ]);
+  assert.deepEqual(result.playlist, {
+    id: "B01MF4EVA0", name: "Ecuador", source: "Titelseite", tracks: ["B01MF4EVA0", "B01M21YM4E"]
+  });
+  assert.deepEqual(fetched, ["https://m.media-amazon.com/images/I/515tsnddCiL._UR256,256_.jpg"]);
+  assert.deepEqual(messages.filter(message => message.type === "cover").map(message => message.track),
+    ["B01MF4EVA0", "B01M21YM4E"]);
+  // Steht der Titel der Überschrift nicht in der Liste, ist nicht belegt,
+  // dass die Liste zu diesem Album gehört: keine Angaben, keine Playlist.
+  headline.textContent = "Ein anderer Titel";
+  fetched.length = 0;
+  window.__audioLibraryAnalyze(32);
+  await new Promise(resolve => setImmediate(resolve));
+  const other = analyses().at(-1);
+  assert.deepEqual(other.details.map(details => [details.album, details.artist]), [[undefined, undefined], [undefined, undefined]]);
+  assert.equal(other.playlist, undefined);
+  assert.deepEqual(fetched, []);
+})().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});
+
+// Titelseite mit Gastkünstlern, gemessen am 07-12-2026 auf „New Religion“:
+// Der Seitenkopf führt „Bebe Rexha“, „&“, „Faithless“ einzeln; Zeilen mit
+// Gast tragen hinter dem Titel „Bebe Rexha & …“. Solche Zeilen fehlten, und
+// mit „New Religion“ fehlte auch das Album der ganzen Liste.
+(async () => {
+  const fetch = async () => ({ ok: false });
+  const { messages, window, location, pageElements } = setup("music.amazon.de", true, false, { fetch });
+  location.pathname = "/tracks/B0GWPZKWCH";
+  const testid = value => name => (name === "data-testid" ? value : null);
+  const leaf = (text, parent) => ({ children: [], textContent: text, getAttribute: () => null, parentElement: parent });
+  const node = (value, parent) => ({ children: [{}], getAttribute: testid(value), parentElement: parent, querySelectorAll: () => [] });
+  const entry = (id, row, texts) => {
+    const outer = node(null, null);
+    const rowNode = node(`ListItem,track-detail-album-tracklist-track-${row}`, outer);
+    const own = texts.map(text => leaf(text, rowNode));
+    rowNode.querySelectorAll = () => own;
+    const stack = node("ListItemStack", outer);
+    const menu = { id, children: [], textContent: "", getAttribute: testid("IconButton,AlbumTrackEdge_ContextMenu"), parentElement: stack };
+    stack.querySelectorAll = () => [menu];
+    outer.querySelectorAll = () => [rowNode, ...own, stack, menu];
+    pageElements.push(menu);
+  };
+  const header = (value, text) => ({ children: [], textContent: text, getAttribute: testid(value), parentElement: null });
+  pageElements.push(
+    header("PageHeaderMetadata_Headline", "New Religion"),
+    header("PageHeaderMetadata_Album", "DIRTY BLONDE [Explicit]"),
+    header("PageHeaderMetadata_Primary", "Bebe Rexha"),
+    header("PageHeaderMetadata_Primary", "&"),
+    header("PageHeaderMetadata_Primary", "Faithless")
+  );
+  entry("B0AAAAAAA1", 0, ["1", "Hysteria", "02:23"]);
+  entry("B0GWPZKWCH", 2, ["New Religion", "Bebe Rexha & Faithless", "02:54"]);
+  entry("B0GWPYNG5B", 12, ["13", "Sad Girls", "Bebe Rexha & David Guetta", "02:49"]);
+  const analyses = () => messages.filter(message => message.type === "analysis_result");
+  window.__audioLibraryAnalyze(41);
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  const result = analyses().at(-1);
+  assert.deepEqual(result.tracks.map(track => [track.id, track.title]), [
+    ["B0AAAAAAA1", "Hysteria"],
+    ["B0GWPZKWCH", "New Religion"],
+    ["B0GWPYNG5B", "Sad Girls"]
+  ]);
+  // Der Kopf nennt keinen einzelnen Künstler; nur Zeilen mit eigenem
+  // Künstlertext bekommen einen. Das Album gilt, weil die Überschrift jetzt
+  // genau eine Zeile der Liste ist.
+  assert.deepEqual(result.details.map(details => [details.id, details.album, details.artist]), [
+    ["B0AAAAAAA1", "DIRTY BLONDE [Explicit]", undefined],
+    ["B0GWPZKWCH", "DIRTY BLONDE [Explicit]", "Bebe Rexha & Faithless"],
+    ["B0GWPYNG5B", "DIRTY BLONDE [Explicit]", "Bebe Rexha & David Guetta"]
+  ]);
+  assert.deepEqual(result.playlist.tracks, ["B0AAAAAAA1", "B0GWPZKWCH", "B0GWPYNG5B"]);
+})().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

@@ -19,12 +19,18 @@ if ($projectRoot -match '^[a-z]:') {
 $manifestPath = Join-Path $projectRoot 'Cargo.toml'
 $targetDir = Join-Path $projectRoot 'target'
 if (-not $OutputPath) {
-    $manifest = [System.IO.File]::ReadAllText($manifestPath)
-    $version = [regex]::Match($manifest, '(?m)^version[ \t]*=[ \t]*"(\d+\.\d+\.\d+)"')
-    if (-not $version.Success) {
-        throw 'In Cargo.toml wurde keine Version im Format MAJOR.MINOR.PATCH gefunden.'
+    # Eine Build-Nummer aus build.ps1 (OPEN_AUDIO_LIBRARY_VERSION) geht vor,
+    # sonst gilt die Version aus Cargo.toml.
+    $versionText = $env:OPEN_AUDIO_LIBRARY_VERSION
+    if (-not $versionText) {
+        $manifest = [System.IO.File]::ReadAllText($manifestPath)
+        $version = [regex]::Match($manifest, '(?m)^version[ \t]*=[ \t]*"(\d+\.\d+\.\d+)"')
+        if (-not $version.Success) {
+            throw 'In Cargo.toml wurde keine Version im Format MAJOR.MINOR.PATCH gefunden.'
+        }
+        $versionText = $version.Groups[1].Value
     }
-    $OutputPath = Join-Path $projectRoot "dist\openAudioLibrary-v$($version.Groups[1].Value).exe"
+    $OutputPath = Join-Path $projectRoot "dist\openAudioLibrary-v$versionText.exe"
 }
 if (Test-Path -LiteralPath $OutputPath) {
     throw "Die Build-Datei existiert bereits: $OutputPath"

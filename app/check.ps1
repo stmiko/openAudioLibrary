@@ -1,6 +1,5 @@
-# -Full fuehrt cargo audit und cargo deny immer aus. Ohne den Schalter laufen
-# sie nur, wenn sich Cargo.lock, deny.toml oder dieses Skript seit dem letzten
-# erfolgreichen Lauf geaendert haben.
+# Fuehrt alle Codepruefungen aus, einschliesslich cargo audit und cargo deny.
+# -Full wird aus Kompatibilitaet noch angenommen und hat keine Wirkung mehr.
 param([switch]$Full)
 
 $ErrorActionPreference = 'Stop'
@@ -107,33 +106,21 @@ try {
         'RUSTSEC-2026-0577', 'RUSTSEC-2026-0578', 'RUSTSEC-2026-0579',
         'RUSTSEC-2026-0580', 'RUSTSEC-2026-0581', 'RUSTSEC-2026-0582'
     )
-    $depsInputs = @('Cargo.lock', 'deny.toml', 'check.ps1') | ForEach-Object {
-        (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot $_) -Algorithm SHA256).Hash
-    }
-    $depsHash = $depsInputs -join ' '
-    $depsStamp = Join-Path $PSScriptRoot 'target\checked-dependencies.txt'
-    $depsUnchanged = (-not $Full) -and (Test-Path -LiteralPath $depsStamp) -and
-        ([System.IO.File]::ReadAllText($depsStamp).Trim() -eq $depsHash)
-    if ($depsUnchanged) {
-        Write-Host 'cargo audit und cargo deny uebersprungen: Cargo.lock, deny.toml und check.ps1 unveraendert (mit -Full immer ausfuehren).'
-    } else {
-        $auditArgs = @('audit', '--file', (Join-Path $PSScriptRoot 'Cargo.lock'))
-        foreach ($id in $auditIgnore) { $auditArgs += @('--ignore', $id) }
-        Write-Host 'Pruefe Abhaengigkeiten auf Sicherheitsmeldungen (cargo audit) ...'
-        $stepTime.Restart()
-        & cargo @auditArgs
-        if ($LASTEXITCODE -ne 0) { throw 'cargo audit meldet Sicherheitsluecken.' }
-        Write-CheckDuration 'cargo audit'
+    # cargo audit und cargo deny laufen bei jedem Aufruf: Neue
+    # Sicherheitsmeldungen betreffen auch unveraenderte Abhaengigkeiten.
+    $auditArgs = @('audit', '--file', (Join-Path $PSScriptRoot 'Cargo.lock'))
+    foreach ($id in $auditIgnore) { $auditArgs += @('--ignore', $id) }
+    Write-Host 'Pruefe Abhaengigkeiten auf Sicherheitsmeldungen (cargo audit) ...'
+    $stepTime.Restart()
+    & cargo @auditArgs
+    if ($LASTEXITCODE -ne 0) { throw 'cargo audit meldet Sicherheitsluecken.' }
+    Write-CheckDuration 'cargo audit'
 
-        Write-Host 'Pruefe Lizenzen, Herkunft und Pflegezustand (cargo deny) ...'
-        $stepTime.Restart()
-        & cargo deny --manifest-path $manifest check
-        if ($LASTEXITCODE -ne 0) { throw 'cargo deny check fehlgeschlagen.' }
-        Write-CheckDuration 'cargo deny'
-
-        New-Item -ItemType Directory -Path (Split-Path -Parent $depsStamp) -Force | Out-Null
-        [System.IO.File]::WriteAllText($depsStamp, $depsHash)
-    }
+    Write-Host 'Pruefe Lizenzen, Herkunft und Pflegezustand (cargo deny) ...'
+    $stepTime.Restart()
+    & cargo deny --manifest-path $manifest check
+    if ($LASTEXITCODE -ne 0) { throw 'cargo deny check fehlgeschlagen.' }
+    Write-CheckDuration 'cargo deny'
 
     Write-Host 'Codepruefungen erfolgreich abgeschlossen.'
 } catch {

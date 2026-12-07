@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -21,9 +23,31 @@ pub enum Message {
         /// Playlist, wenn der Titel eine Zeile der geöffneten Playlist ist.
         #[serde(default)]
         playlist: Option<Playlist>,
+        /// Künstler, Album und Jahr aus der Zeile des Titels, falls die
+        /// Seite sie zeigt.
+        #[serde(default)]
+        details: Option<TrackDetails>,
     },
     NowPlaying {
         title: Option<String>,
+        /// Künstler und Album aus den Medien-Metadaten der Seite.
+        #[serde(default)]
+        artist: Option<String>,
+        #[serde(default)]
+        album: Option<String>,
+        /// Adresse des Bildes aus den Medien-Metadaten, nur zur Diagnose.
+        #[serde(default)]
+        artwork: Option<String>,
+    },
+    /// Coverbild aus den Medien-Metadaten zum gemeldeten Titeltext.
+    NowPlayingCover {
+        title: String,
+        bytes: Vec<u8>,
+    },
+    /// Coverbild aus der Zeile eines über „+ Hinzufügen“ vorgemerkten Titels.
+    TrackCover {
+        track: String,
+        bytes: Vec<u8>,
     },
     CurrentTrack {
         track: Option<Track>,
@@ -81,7 +105,7 @@ pub enum Message {
 /// Playlist, in der ein Titel vorgemerkt wird.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Playlist {
-    /// ID aus der Adresse `/user-playlists/<ID>`.
+    /// ID aus der Adresse `/user-playlists/<ID>` oder `/albums/<ID>`.
     pub id: String,
     /// Name, soweit die Seite ihn zeigt; Herkunft in `source`.
     #[serde(default)]

@@ -11,7 +11,6 @@ use std::{
     fs::File,
     io::{self, BufReader, BufWriter, Write},
     num::{NonZeroU32, NonZeroU8},
-    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -19,10 +18,9 @@ use std::{
     },
 };
 use windows::{
-    core::{HSTRING, PCWSTR},
+    core::HSTRING,
     Win32::{
         Media::MediaFoundation::*,
-        Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH},
         System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
     },
 };
@@ -350,17 +348,25 @@ impl MediaFoundationSink {
 }
 
 /// 16-Bit-PCM als Eingang der Windows-Encoder.
+///
+/// # Safety
+///
+/// Media Foundation muss auf dem aufrufenden Thread gestartet sein.
 unsafe fn pcm_type(rate: u32, channels: u16) -> windows::core::Result<IMFMediaType> {
-    let media = MFCreateMediaType()?;
-    media.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-    media.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
-    media.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
-    media.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(channels))?;
-    media.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
     let align = u32::from(channels) * 2;
-    media.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, align)?;
-    media.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, align * rate)?;
-    Ok(media)
+    // SAFETY: Media Foundation läuft laut Vertrag dieser Funktion; der
+    // Medientyp gehört allein diesem Aufruf.
+    unsafe {
+        let media = MFCreateMediaType()?;
+        media.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        media.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+        media.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
+        media.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(channels))?;
+        media.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+        media.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, align)?;
+        media.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, align * rate)?;
+        Ok(media)
+    }
 }
 
 impl Sink for MediaFoundationSink {
@@ -916,18 +922,7 @@ fn temp_path(directory: &Path, extension: &str) -> PathBuf {
 
 /// Benennt um, ohne ein vorhandenes Ziel zu überschreiben.
 fn publish(temp: &Path, target: &Path) -> io::Result<()> {
-    let from: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
-    let to: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: Beide Zeiger zeigen auf nullterminierte Pfade, die bis zum
-    // Ende des Aufrufs leben.
-    unsafe {
-        MoveFileExW(
-            PCWSTR(from.as_ptr()),
-            PCWSTR(to.as_ptr()),
-            MOVEFILE_WRITE_THROUGH,
-        )
-        .map_err(io::Error::other)
-    }
+    crate::safe_fs::publish_no_replace(temp, target)
 }
 
 fn convert_file(
@@ -1756,6 +1751,57 @@ mod sample_check {
                 output.metadata().unwrap().len(),
                 started.elapsed().as_secs_f32()
             );
+        }
+    }
+
+    /// Legt in `AUDIO_TAG_SAMPLE_DIR` eine getaggte WAV mit rotem Cover und
+    /// ihre Konvertierungen ab, um die Vorschaubilder im Explorer zu prüfen.
+    #[test]
+    #[ignore = "braucht AUDIO_TAG_SAMPLE_DIR"]
+    fn writes_tagged_files_for_the_explorer() {
+        let folder = PathBuf::from(std::env::var("AUDIO_TAG_SAMPLE_DIR").unwrap());
+        let wav = folder.join("Cover-Probe.wav");
+        assert!(!wav.exists(), "{} gibt es schon", wav.display());
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&wav, spec).unwrap();
+        for _ in 0..48_000 * 2 {
+            writer.write_sample(0i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let mut cover = Vec::new();
+        image::RgbImage::from_pixel(64, 64, image::Rgb([220, 20, 20]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut cover),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let tags = audio_tags::Tags {
+            title: Some("Cover-Probe".into()),
+            artist: Some("Probe".into()),
+            album: Some("Probe".into()),
+            cover: Some(cover),
+        };
+        audio_tags::append_to_wav(&wav, &tags).unwrap();
+        let cancel = AtomicBool::new(false);
+        // SAFETY: COM und Media Foundation für den Testthread.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+        }
+        for target in [
+            Target::Mp3,
+            Target::M4a,
+            Target::Opus,
+            Target::Vorbis,
+            Target::Flac,
+        ] {
+            let output = convert_file(&wav, target, &cancel, |_| {}).unwrap();
+            println!("{}", output.display());
         }
     }
 }

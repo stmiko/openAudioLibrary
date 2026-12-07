@@ -17,7 +17,10 @@ audio as WAV or FLAC.
 - **Tasks:** Queued tracks appear in the tasks view, along with the observed
   playback state of the web player. The user can start sequential recording
   from this view with "Liste abarbeiten", or start it by adding a track in the web player when the
-  web player is ready and playback is paused. The queue is recorded one
+  web player is ready and playback is paused. If the web player is still
+  playing when a run is started, the app pauses it itself and starts as soon
+  as the player reports paused, or gives up with a message after 5 s
+  (measured: 0.92 s from the pause command to "Paused"). The queue is recorded one
   track after another at normal speed; tracks added during a run are
   recorded after the current one. Between tracks, the app waits for five
   consecutive seconds without playback before starting the next capture.
@@ -39,28 +42,94 @@ audio as WAV or FLAC.
   `%LOCALAPPDATA%\AudioLibrary\Aufnahmeprotokolle` with track, reported
   start and end, received frames, the media clock origin, capture gaps,
   the first signal and the trimmed frames.
+  Without a default audio output device (for example in a virtual machine
+  without audio), the app cannot mute the output and does not record: the
+  tasks and recording pages show "Kein Audio-Ausgabegerät vorhanden –
+  Aufnahme nicht möglich.", and all recording buttons are disabled. The app
+  checks again every 3 s while nothing is recorded and enables recording as
+  soon as a device appears. The checkbox "Diagnose: ohne Ausgabegerät
+  aufnehmen" below the hint allows recording anyway, without muting, until
+  the app is closed. Whether Windows delivers the web player's sound without
+  an output device is not measured; a capture with only silence is reported
+  in the log. If a device appears during such a run, the automatic recording
+  stops, because playback would be audible.
+  The checkbox "PC und Bildschirm wach halten" next to "Danach:" keeps the
+  PC and the display on while a recording or an automatic run is active
+  (`SetThreadExecutionState` with `ES_SYSTEM_REQUIRED` and
+  `ES_DISPLAY_REQUIRED`); the choice is stored in `keep-awake.txt` and is
+  off by default. The display is included because a measured run on
+  07-12-2026 stopped when Windows turned the display off after its idle
+  timeout: the monitor's audio output disappeared and playback stalled.
   When an automatic recording stops before the track ends, the task row
   shows the reason on its right side and retains the latest diagnosis
   across restarts.
-  While a recording runs, the row of the currently playing track fills
-  green with its playback percentage as reported by the web player; the
-  recording view shows a bar with position and duration. The recording row
+  The task list is a plain table: title on the left, length in its own
+  column, status on the right. The row of the track being recorded has
+  the same background as the others, a thin green outline and a small red
+  dot before the title; it does not fill with progress. While a recording runs, a
+  recording card above the table shows a pulsing red "AUFNAHME" lamp, the
+  title, its album or playlist, position and length, the percentage (in
+  orange with "· Lücke" after a gap), and a level display; the recording
+  view shows the same level display. On the left of the display is the
+  waveform of the track as far as it has been recorded (top: left channel,
+  bottom: right channel; outer tone: highest peak per pixel column, inner
+  tone: RMS over all blocks of the column), with a time
+  grid, a white line at the playback position reported by the web player,
+  and every gap in the music as an orange band with a marker as soon as
+  it is filled. On the right is a stereo peak meter in dBFS
+  (IEC 60268-18 scale, green below −18, amber up to −6, red above; release
+  20 dB/s, peak hold 1.5 s, readout of the held peak). The levels come
+  from the blocks of 50 ms actually written to the WAV, including the
+  silence written for gaps. Until the track start is received, the
+  waveform stays empty and the meter already shows the level. The recording row
   shows the current playback time and the track length after the title,
-  for example "God Is a DJ (2:00 von 7:55)". Rows then show
-  "Aufgenommen" (output exists but the capture reported gaps, kept for
-  checking), "Fehler" with the reason on hover, the abort reason such as
+  for example "God Is a DJ (2:00 von 7:55)". As soon as the running
+  capture fills a gap that lies between the received start and end of the
+  track, the row shows "Aufnahme N % · Lücke" in orange; the hover text
+  gives the number of gaps, their total length and roughly where the last
+  one is in the track. Gaps in the lead-in before the received start are
+  only logged at debug level. Rows then show
+  "Lücke – prüfen" (output exists, but the capture has a gap in the music
+  that was filled with silence; the hover text names the number of gaps,
+  their total length and where the last one ends in the track, the note is
+  kept in `task-output-notes.json`, and a line above the list explains why
+  such tracks stay; an automatic run records such a track once more right
+  away under a new file name and keeps the first file, and only if the
+  repeat has a gap too does the row stay at "Lücke – prüfen" with the path
+  of the first file in the note), "Aufgenommen" (output exists but was not moved to the
+  history for another reason, given in the log), "Fehler" with the reason on hover, the abort reason such as
   "Vom Benutzer abgebrochen", "Pausiert", or "Vorgemerkt". A track recorded
   without capture problems leaves the task list and appears in the history.
+  The row buttons ("Aufnehmen", "Vorgemerkt"/"Pausiert", "Zurücksetzen",
+  "Entfernen") and "Gruppe aufnehmen" show symbols from the Windows icon
+  font (Segoe Fluent Icons or Segoe MDL2 Assets) with name and explanation
+  as tooltip; without that font they show their names. They are tinted:
+  record calm blue, reset grey, remove a subdued red. The pause button
+  shows the state of the track, not the action: a green play symbol for a
+  queued or running track that will be recorded (a click pauses it), an
+  orange pause symbol for a paused track that is skipped (a click resumes
+  it); the tooltip says what a click does.
   "Zurücksetzen" returns a single task to "Vorgemerkt" without deleting its
-  files and without starting a recording.
+  files and without starting a recording. It also works while an automatic
+  run is recording, for every track except the one being recorded; a track
+  reset during "Liste abarbeiten" is open again and is taken up like any
+  other pending track.
   Tasks can be removed individually, by checkbox selection, or all at once;
   during an automatic run every task except the running one. If a task already has
   output files, a dialog asks whether to remove only the task or the audio
   files as well. The audio option is disabled when the files no longer exist.
+  The remove button of the running track cancels it after a confirmation
+  ("Aufnahme abbrechen"): the partial recording is deleted, the task is
+  removed, and the run continues with the next open track. While the
+  recording is already being saved, the button is disabled.
 - **One recording player:** The app uses one web player for browsing,
   adding, and recording; the service does not allow several simultaneous
-  streams. An abort ends the automatic run; the aborted task is not retried
-  in the same run. While a dialog covers the music view, the web player is
+  streams. After an abort the error is shown and the automatic run
+  continues with the next open track; the aborted task is not retried in
+  the same run. When no open track is left, the run ends as usual,
+  including the chosen action after the run. Recording errors appear in
+  the top bar of the music view and of the task list, and both pages stay
+  open; on other pages the app switches to the settings as before. While a dialog covers the music view, the web player is
   parked outside the window's client area at full size instead of being
   hidden, so its page keeps playing after navigation.
 - **Add feedback:** After adding tracks, the top bar shows a short notice
@@ -82,51 +151,99 @@ audio as WAV or FLAC.
   warning sign, and the page stays on the player. Click it to dismiss; the
   next recording clears it.
 - **Silent recording:** While a recording runs, the app mutes the default
-  output device and restores its previous state afterwards. The previous
+  output device and restores its previous state afterwards. After a
+  recording ends or is aborted, the device stays muted until the web player
+  reports "paused" (at most 5 s), so a track the player starts on its own
+  is not heard briefly. The previous
   state is stored in `output-mute.txt` first, so it is restored on the next
   start after a crash. If muting fails or the default device changes during
   a run, the automatic run is aborted. A manually started recording keeps
   running and is audible if muting failed. During an automatic run, the
   speaker button in the tasks view (grey and crossed out while muted, green
-  while listening) lifts muting for the current track only; the next track
-  is muted again. The process capture is taken before the device mute, so
+  while listening) lifts muting for the current track only, at once.
+  Listening ends at the end of the track, so the next track, which the web
+  player starts on its own, is muted again. The process capture is taken before the device mute, so
   listening does not change the recording.
 - **Tags:** Automatically recorded tracks are saved with the track title
   and, when the track was queued from the page analysis of a playlist, the
-  artist, album, and the cover image shown there (64 × 64 pixels). WAV gets
+  artist, album, and the cover image shown there (64 × 64 pixels). Tracks
+  queued from an album page get the album name and artist from the page
+  header (`PageHeaderMetadata_Headline`, `PageHeaderMetadata_Primary`) and
+  the cover: the page background (`DetailPage_BackgroundImage`) carries the
+  same image ID as the mini player shows for the album, requested in
+  256 × 256. On a track page (`/tracks/<ID>`) the album track list below
+  the header gets the album from `PageHeaderMetadata_Album`, the artist from
+  `PageHeaderMetadata_Primary` and the cover from the page background, but
+  only if the track named in the header is exactly one row of that list;
+  the list then counts as album for subfolder and grouping. In album track
+  lists the first text of a row (after number and duration) is the title
+  and a second text is the artist of that row, for example "Bebe Rexha &
+  David Guetta"; without one, the album artist from the header is used.
+  The track ID is decisive: when playback of a recorded track starts, the
+  title the web player reports for that ID replaces the list title for the
+  task, the file name, the tags and the history, and the log notes the
+  change. WAV gets
   a `LIST/INFO` chunk and an ID3v2.3 `id3 ` chunk at the end of the file;
   FLAC gets a `VORBIS_COMMENT` and a `PICTURE` block. The audio data is not
-  changed. The release year is not read from the page (not measured), so
-  it is not written. The conversion page carries these tags over from the
-  source file: ID3v2.3 at the start of MP3 (the frames the Windows encoder
+  changed. The release year is read from album pages and shown in the
+  history, but it is not written into the file. The conversion page
+  carries these tags over from the source file: ID3v2.3 at the start of MP3 (the frames the Windows encoder
   writes itself, such as gapless information, are kept), iTunes items in
   `moov/udta/meta/ilst` for M4A, comments for Ogg Opus and Ogg Vorbis
   (cover as `METADATA_BLOCK_PICTURE`), and the same blocks and chunks as
   above for FLAC and WAV. Tags are written before the check that reads the
   output back.
 - **Subfolders:** Settings → "Unterordner" offers "pro Tag" (one folder per
-  recording day, e.g. `06-12-2026`, local time, DD-MM-YYYY) and "pro Playlist" (one
-  folder per playlist the track was queued from); both together give
-  `<day>\<playlist>`. Tracks queued outside a playlist get no playlist
+  recording day, e.g. `06-12-2026`, local time, DD-MM-YYYY) and "pro Playlist/Album" (one
+  folder per playlist or album the track was queued from); both together give
+  `<day>\<playlist>`. On an album page (`/albums/<ID>`) the album name from
+  the page header is used; without that name the tracks get no album
+  folder. The task list groups queued tracks under the same name, with
+  collapsible headings, numbers the tracks per group, and offers "Gruppe
+  aufnehmen" to record only the open tracks of one group. The history can
+  be collapsed per day. Task rows, the recording card and history entries
+  show the artist, album and year known for a track in muted text after
+  the title, for example "Faithless · Forever Faithless (2005)"; the
+  history search also matches them. They are taken from the page analysis,
+  from the row of a track added with "+ Hinzufügen" (with its cover), and
+  while a track is recorded from the media metadata the web player sets
+  for the Windows media keys (artist, album and image). Metadata is only
+  used when the player bar shows the ID and the metadata the title of the
+  running task; values already known are kept. The year is only known
+  from the page analysis. A history entry whose file is still on
+  disk has a play button that opens the file in the program Windows uses
+  for its file type; whether the file exists is checked at most every 2 s. Tracks queued outside a playlist get no playlist
   folder. The playlist is taken when tracks are queued from the page
   analysis of an opened playlist (`/user-playlists/<ID>`) or with
   "+ Hinzufügen" on a row of that playlist. Its name comes from the only
   visible top-level heading on the page, otherwise from the playlist tile
   that was used to open it, otherwise the playlist ID is used; the log
   states which source was used. Where the service's page shows the
-  playlist name is not measured. The conversion page lists only files
-  directly in the output folder, not in subfolders.
+  playlist name is not measured. The conversion page also finds files in
+  these subfolders (see "Conversion").
 - **Recording:** The user starts and stops recording in the music view or
-  settings. The app records audio from the WebView2 process tree, not the
-  system mix. Recordings with gaps or discontinuities can be converted, but
-  are marked unverified with a warning and are not added to history.
+  settings. The app records audio only from the WebView2 process tree; there
+  is no fallback to the system mix. The recording is written to a temporary
+  `.part` file next to the target. Trimming and tags are applied to that
+  file, and it receives its final name only after it has been checked, without
+  replacing an existing file. Recordings with gaps or discontinuities are
+  saved, but marked unverified with a warning and not added to history.
+  The capture thread registers with the Windows Multimedia Class Scheduler
+  as "Pro Audio" for the duration of the recording. The app log notes for
+  every recording the buffer size Windows actually granted and whether
+  that registration succeeded ("Aufnahmebedingungen"); a gap warning also
+  lists the first eight gaps with position and length and the event wait
+  before the affected packet reads.
   If the writing queue fills, audio packets are retained in a bounded
-  backlog. Sustained overload beyond that limit stops capture; a readable partial
-  recording containing audio can then be converted and is marked incomplete.
-  The partial WAV is retained and the FLAC filename includes `.part`.
-  Silence-only recordings and other capture failures remain errors.
+  backlog; sustained overload beyond that limit stops capture. Cancelled,
+  incomplete, empty or silence-only recordings and other capture failures
+  are errors, and the temporary file is removed. Only after a crash can a
+  `.part` file remain. A diagnostic recording started by the user is saved
+  as WAV for inspection.
 - **Output:** WAV or FLAC in a selectable folder. FLAC is compared with the
-  WAV after encoding.
+  WAV sample by sample after encoding; if it passes, only the FLAC is kept
+  and the intermediate WAV is removed. If the FLAC fails, the recording is
+  saved as WAV instead.
 - **Conversion:** The conversion page lists the WAV and FLAC files in the
   output folder and its subfolders (up to eight levels, links are not
   followed; each result is written next to its source) and converts selected files to MP3 (320 kbit/s), AAC/M4A
@@ -147,14 +264,18 @@ audio as WAV or FLAC.
   end, marked "Ende"), title, artist and album when the page analysis
   provided them, path, and format. A task recorded by an automatic run
   without capture problems moves from the task list into the history.
-  Recordings with gaps stay in the task list as "Aufgenommen".
+  Recordings with gaps in the music are recorded once more automatically;
+  if the repeat has a gap too, the track stays in the task list as
+  "Lücke – prüfen".
   "Zurücksetzen" puts an entry's track back into the task list with its
   artist and album and removes the entry; the audio file is kept. Entries
   can be removed individually or all at once, with the same dialog as for
   tasks for optionally deleting the audio files. The release year is not
   available (not read from the page). Dates are written DD-MM-YYYY.
 - **Log:** A separate, resizable window displays filterable, copyable messages from all
-  areas with time (HH:MM:SS.mmm), level (INFO/DEBUG), and area. Media events show the track
+  areas with time (HH:MM:SS.mmm), level (INFO/WARN/DEBUG), and area. WARN lines, such
+  as a gap found during a running capture, appear in orange and are shown
+  together with INFO by the INFO filter. Media events show the track
   name without its ID. Long messages wrap at the window width. While
   following is on, scrolling turns it off; it turns back on after 10 s
   without using the window.
@@ -210,8 +331,22 @@ app\build.cmd
 The script first runs all checks (`app\check.ps1`), closes running instances
 from this folder normally, and places the executable at
 `app\builds\openAudioLibrary-v<Version>.exe`. The version in `app/Cargo.toml`
-(currently 0.2.0) is not increased by the build; a new build replaces the
-executable of the same version.
+is the release version and is not changed by a build. Each build gets the
+next patch number after the highest executable of that version line in
+`app\builds`; without one, the version from `Cargo.toml` is used as it is.
+The number reaches only the release build, through the environment variable
+`OPEN_AUDIO_LIBRARY_VERSION` (window title, start log, vendor string in the
+tags, file and product version of the executable). Checks and tests
+therefore no longer rebuild the app after every build. Measured on
+07-12-2026: before, a changed version in `Cargo.toml` cost 13 s for Clippy,
+12.9 s for the tests and 17.5 s for the release build; now a whole build
+after a small code change took 19 s. The patch number stops at 199 (0.2.199); from then on a build
+replaces the executable of that version until the next release.
+`git_deploy.cmd` first runs `app\set-release-version.ps1`, which writes the
+version of the highest built executable into `app/Cargo.toml` and
+`app/Cargo.lock`; commit, release tag and the GitHub build therefore carry
+the version of the executable built last. The next build continues with the
+following number.
 `app\build.cmd -OhnePruefung` skips the checks and only builds the release
 executable; use it for quick trial runs, not for an executable you hand out.
 Locally only the app crate is rebuilt incrementally, so a release build after
@@ -242,10 +377,13 @@ powershell -NoProfile -File app\check.ps1
 
 The checks cover PowerShell and JavaScript syntax, `cargo fmt --check`,
 `cargo clippy` with `-D warnings`, Rust tests, JavaScript tests in
-`app/tests/`, `cargo audit`, and `cargo deny check`. `cargo audit` and
-`cargo deny` run only when `Cargo.lock`, `deny.toml` or `check.ps1` changed
-since the last successful run; `-Full` always runs them (`git_deploy.sh` uses
-it). Some recording tests use the actual Windows audio system.
+`app/tests/`, `cargo audit`, and `cargo deny check`, all on every run. The
+switch `-Full` is still accepted but no longer changes anything. Some
+recording tests use the actual Windows audio system.
+
+`openAudioLibrary.exe --screenshot <file.png>` saves an image of the first
+window content and exits; with `--screenshot <file.png> einstellungen` the
+image shows the settings page.
 
 ## Data
 
@@ -261,11 +399,22 @@ All data is stored locally under `%LOCALAPPDATA%\AudioLibrary`:
 - `task-paused.json`: paused tasks
 - `task-tags.json`, `task-covers`: artist, album, and cover image per queued
   track
+- `log-folder.txt`: log folder chosen in Settings; without it, `log` in the
+  output folder is used
 - `output-mute.txt`: present only while the app has muted the output device
   (previous mute state and device ID); removed when the state is restored.
 - `instance.lock`: lock preventing a second instance
 
-The log is kept in memory only.
+The log window keeps up to 5000 messages in memory. In addition, every app
+start writes a new file `Protokoll DD-MM-YYYY HH-MM-SS.log` (local time,
+INFO, WARN and DEBUG) to the log folder; messages from before the file was opened
+are written first. The log folder is set in Settings → "Protokoll"; by
+default it is `log` in the output folder (marked "Vorgabe"), and
+"Zurücksetzen" returns to that default. Changing the log folder, or the output folder while the default
+applies, closes the current file and starts a new one in the new folder
+immediately. Only the five newest log files per folder are kept; older ones
+are removed, other files in the folder are never touched. The chosen folder
+is stored in `log-folder.txt`.
 
 ## Project structure
 
@@ -285,7 +434,7 @@ The log is kept in memory only.
 - `app/src/output_mute.rs`: muting the output device during recordings
 - `app/src/audio_tags.rs`: tags in recorded and converted audio files
 - `app/src/task_store.rs`, `app/src/history_store.rs`: storage
-- `app/src/app_log.rs`: logging
+- `app/src/app_log.rs`, `app/src/log_file.rs`: logging and log files
 - `app/src/single_instance.rs`: single-instance lock
 - `app/tests/`: JavaScript tests for the web player script
 - `tools/wav-bounds/`: separate analysis tool (see below)

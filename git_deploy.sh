@@ -29,6 +29,12 @@ fi
 printf '\nBranch: %s\nRemote: %s\n\n' "$branch" "$remote"
 git status --short
 
+# app/build.cmd zaehlt die Build-Nummer nur in app/builds hoch. Vor dem Commit
+# kommt die Version der zuletzt gebauten EXE nach Cargo.toml und Cargo.lock,
+# damit Commit, Release-Tag und GitHub-Build dieselbe Version haben.
+printf '\nSetze die Release-Version...\n'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File app/set-release-version.ps1
+
 printf '\nMerke alle nicht ignorierten Aenderungen und neuen Dateien vor...\n'
 git add -A
 

@@ -1,14 +1,12 @@
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
-    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 use windows::{
-    core::{HRESULT, PCWSTR},
+    core::HRESULT,
     Win32::{
-        Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH},
         System::Com::{
             CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
             COINIT_APARTMENTTHREADED,
@@ -104,13 +102,18 @@ pub fn load() -> io::Result<Option<PathBuf>> {
 }
 
 fn load_from(path: &Path) -> io::Result<Option<PathBuf>> {
+    load_folder_from(path, "Ausgabeordner")
+}
+
+/// Gespeicherter Ordner aus `path`; `what` benennt ihn in Fehlermeldungen.
+fn load_folder_from(path: &Path, what: &str) -> io::Result<Option<PathBuf>> {
     match fs::read_to_string(path) {
         Ok(value) => {
             let folder = PathBuf::from(value);
             if !folder.is_absolute() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "Gespeicherter Ausgabeordner ist ungültig",
+                    format!("Gespeicherter {what} ist ungültig"),
                 ));
             }
             Ok(Some(folder))
@@ -122,6 +125,52 @@ fn load_from(path: &Path) -> io::Result<Option<PathBuf>> {
 
 pub fn save(folder: &Path) -> io::Result<()> {
     save_to(&settings_path()?, folder)
+}
+
+fn log_settings_path() -> io::Result<PathBuf> {
+    Ok(app_data_dir()?.join("log-folder.txt"))
+}
+
+/// Selbst gewählter Log-Ordner; `None`, wenn die Vorgabe gilt.
+///
+/// # Errors
+///
+/// Die Einstellung ist nicht lesbar oder enthält keinen absoluten Pfad.
+pub fn load_log_folder() -> io::Result<Option<PathBuf>> {
+    load_folder_from(&log_settings_path()?, "Log-Ordner")
+}
+
+/// Speichert einen eigenen Log-Ordner.
+///
+/// # Errors
+///
+/// Kein vorhandenes absolutes Verzeichnis oder Schreibfehler.
+pub fn save_log_folder(folder: &Path) -> io::Result<()> {
+    save_folder_to(&log_settings_path()?, folder, "Log-Ordner")
+}
+
+/// Entfernt den eigenen Log-Ordner; danach gilt wieder die Vorgabe.
+///
+/// # Errors
+///
+/// Die Einstellung lässt sich nicht löschen.
+pub fn reset_log_folder() -> io::Result<()> {
+    reset_log_folder_at(&log_settings_path()?)
+}
+
+fn reset_log_folder_at(settings: &Path) -> io::Result<()> {
+    match fs::remove_file(settings) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Ordner für die Protokolldateien: der eigene, sonst `<output>\log`, ohne
+/// Ausgabeordner keiner.
+pub fn log_dir(custom: Option<&Path>, output: Option<&Path>) -> Option<PathBuf> {
+    custom
+        .map(Path::to_path_buf)
+        .or_else(|| output.map(|folder| folder.join("log")))
 }
 
 /// `text` als Datei- oder Ordnername: höchstens 100 Zeichen, unter Windows
@@ -143,16 +192,29 @@ fn safe_name(text: &str) -> Option<String> {
     if name.is_empty() {
         return None;
     }
-    let base = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
-    let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (base.len() == 4
-            && (base.starts_with("COM") || base.starts_with("LPT"))
-            && matches!(base.as_bytes()[3], b'1'..=b'9'));
-    Some(if reserved {
+    let base = name.split('.').next().unwrap_or(name);
+    Some(if is_reserved(base) {
         format!("_{name}")
     } else {
         name.to_owned()
     })
+}
+
+/// Unter Windows reservierte Gerätenamen nach der Microsoft-Dokumentation
+/// „Naming Files, Paths, and Namespaces“, einschließlich `COM0`, `LPT0` und
+/// der hochgestellten Ziffern ¹, ² und ³. Leerzeichen am Ende zählen nicht.
+fn is_reserved(base: &str) -> bool {
+    let upper = base.trim_end().to_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            upper.strip_prefix(prefix).is_some_and(|rest| {
+                let mut chars = rest.chars();
+                matches!(
+                    (chars.next(), chars.next()),
+                    (Some('0'..='9' | '¹' | '²' | '³'), None)
+                )
+            })
+        })
 }
 
 pub fn recording_path(folder: &Path, title: &str, format: OutputFormat) -> io::Result<PathBuf> {
@@ -322,16 +384,21 @@ pub fn local_day() -> io::Result<String> {
 }
 
 fn save_to(settings: &Path, folder: &Path) -> io::Result<()> {
+    save_folder_to(settings, folder, "Ausgabeordner")
+}
+
+/// Speichert `folder` in `settings`; `what` benennt ihn in Fehlermeldungen.
+fn save_folder_to(settings: &Path, folder: &Path, what: &str) -> io::Result<()> {
     if !folder.is_absolute() || !folder.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Ausgabeordner ist kein vorhandenes absolutes Verzeichnis",
+            format!("{what} ist kein vorhandenes absolutes Verzeichnis"),
         ));
     }
     let value = folder.to_str().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Ausgabeordner enthält ungültiges Unicode",
+            format!("{what} enthält ungültiges Unicode"),
         )
     })?;
     atomic_write(settings, value.as_bytes())
@@ -358,17 +425,7 @@ pub fn atomic_write(settings: &Path, value: &[u8]) -> io::Result<()> {
         file.write_all(value)?;
         file.sync_all()?;
         drop(file);
-        let from: Vec<u16> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
-        let to: Vec<u16> = settings.as_os_str().encode_wide().chain(Some(0)).collect();
-        unsafe {
-            MoveFileExW(
-                PCWSTR(from.as_ptr()),
-                PCWSTR(to.as_ptr()),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-            .map_err(io::Error::other)?;
-        }
-        Ok(())
+        crate::safe_fs::replace(&temporary, settings)
     })();
     if let Err(error) = result {
         if let Err(cleanup_error) = fs::remove_file(&temporary) {
@@ -384,11 +441,22 @@ pub fn atomic_write(settings: &Path, value: &[u8]) -> io::Result<()> {
 struct ComGuard;
 impl Drop for ComGuard {
     fn drop(&mut self) {
+        // SAFETY: Gegenstück zum erfolgreichen `CoInitializeEx` in `choose`
+        // auf demselben Thread; der Wächter entsteht erst nach diesem Aufruf.
         unsafe { CoUninitialize() }
     }
 }
 
+/// Zeigt den Windows-Ordnerdialog. `Ok(None)`, wenn der Benutzer abbricht.
+///
+/// # Errors
+///
+/// COM- und Dialogfehler, außer dem Abbruch durch den Benutzer.
 pub fn choose() -> windows::core::Result<Option<PathBuf>> {
+    // SAFETY: COM wird auf diesem Thread initialisiert und über `ComGuard`
+    // wieder freigegeben; alle Schnittstellen leben nur in diesem Block. Der
+    // von `GetDisplayName` gelieferte Speicher wird genau einmal mit
+    // `CoTaskMemFree` freigegeben, nachdem der Text kopiert ist.
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let _com = ComGuard;
@@ -411,6 +479,46 @@ pub fn choose() -> windows::core::Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_folder_defaults_to_output_and_can_be_set_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("Ausgabe");
+        let custom = dir.path().join("Protokolle");
+        fs::create_dir(&output).unwrap();
+        fs::create_dir(&custom).unwrap();
+        assert_eq!(log_dir(None, None), None);
+        assert_eq!(log_dir(None, Some(&output)), Some(output.join("log")));
+        assert_eq!(log_dir(Some(&custom), Some(&output)), Some(custom.clone()));
+        assert_eq!(log_dir(Some(&custom), None), Some(custom.clone()));
+
+        let settings = dir.path().join("log-folder.txt");
+        assert_eq!(load_folder_from(&settings, "Log-Ordner").unwrap(), None);
+        save_folder_to(&settings, &custom, "Log-Ordner").unwrap();
+        assert_eq!(
+            load_folder_from(&settings, "Log-Ordner").unwrap(),
+            Some(custom.clone())
+        );
+        let missing = save_folder_to(&settings, &dir.path().join("fehlt"), "Log-Ordner");
+        assert!(missing.unwrap_err().to_string().starts_with("Log-Ordner"));
+        reset_log_folder_at(&settings).unwrap();
+        reset_log_folder_at(&settings).unwrap();
+        assert_eq!(load_folder_from(&settings, "Log-Ordner").unwrap(), None);
+    }
+
+    #[test]
+    fn all_reserved_device_names_get_a_prefix() {
+        for name in [
+            "CON", "prn", "Aux", "NUL.txt", "COM0", "COM9", "LPT0", "lpt5", "COM¹", "LPT³",
+            "CON .wav",
+        ] {
+            let safe = safe_name(name).unwrap();
+            assert_eq!(safe, format!("_{name}"), "{name}");
+        }
+        for name in ["COM", "COM10", "LPT¹2", "CONSOLE", "Comet", "NULL", "COMA"] {
+            assert_eq!(safe_name(name).unwrap(), name, "{name}");
+        }
+    }
 
     #[test]
     fn output_format_persists_and_rejects_invalid_data() {

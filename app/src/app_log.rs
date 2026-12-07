@@ -1,16 +1,20 @@
 //! Protokoll der App: Meldungen mit Zeitstempel, Stufe und Bereich.
 //!
 //! Meldungen können in jedem Thread entstehen und laufen über einen Kanal zur
-//! Oberfläche, die sie im [`Logbook`] sammelt. Gespeichert wird nur im
-//! Arbeitsspeicher. Zeitstempel sind UTC und werden erst bei der Anzeige in
-//! Ortszeit umgerechnet.
+//! Oberfläche, die sie im [`Logbook`] sammelt. Nach [`open_file`] schreibt
+//! ein eigener Thread sie zusätzlich in eine Datei (siehe [`crate::log_file`]);
+//! Meldungen von vor der ersten Datei werden dabei nachgetragen. Zeitstempel sind UTC und
+//! werden erst bei der Anzeige in Ortszeit umgerechnet.
 //!
 //! Zugangsdaten, Cookies, Adressen mit Parametern, Profilpfade und
 //! Audioinhalte gehören nicht in Meldungen.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Höchstzahl gehaltener Meldungen; ältere fallen heraus.
@@ -21,6 +25,9 @@ pub const CAPACITY: usize = 5000;
 pub enum Level {
     /// Für Benutzer relevante Vorgänge und Fehler.
     Info,
+    /// Wie `Info`, aber hervorgehoben, z. B. eine Lücke in der laufenden
+    /// Aufnahme. Der INFO-Filter blendet sie mit ein.
+    Warn,
     /// Einzelheiten zur Fehlersuche.
     Debug,
 }
@@ -30,6 +37,7 @@ impl Level {
     pub fn label(self) -> &'static str {
         match self {
             Level::Info => "INFO",
+            Level::Warn => "WARN",
             Level::Debug => "DEBUG",
         }
     }
@@ -101,17 +109,185 @@ struct Sink {
 
 static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 
+/// Sperrt das Ziel. Eine Panik in einem anderen Thread hinterlässt hier
+/// keinen halben Zustand, weil nur ganze Werte eingesetzt werden; das
+/// Protokoll läuft deshalb auch nach einer Vergiftung weiter.
+fn sink() -> MutexGuard<'static, Option<Sink>> {
+    SINK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Weg der Meldungen in die Protokolldatei.
+enum FileTarget {
+    /// Noch keine Datei: Meldungen warten, höchstens [`CAPACITY`].
+    Pending(VecDeque<Entry>),
+    /// Der Schreibthread mit dieser Nummer nimmt Meldungen an.
+    Writing(SyncSender<Entry>, u64),
+    /// Schreiben ist gescheitert; bis zur nächsten Datei geht nichts in eine
+    /// Datei.
+    Off,
+}
+
+static FILE: Mutex<FileTarget> = Mutex::new(FileTarget::Pending(VecDeque::new()));
+
+/// Nummer der zuletzt begonnenen Datei; ein Schreibthread schaltet den
+/// Dateiweg nur ab, solange er noch der aktuelle ist.
+static FILE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Meldungen, die wegen voller Warteschlange nicht in die Datei kamen.
+static FILE_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Sperrt den Dateiweg; wie bei [`sink`] werden nur ganze Werte eingesetzt.
+fn file_target() -> MutexGuard<'static, FileTarget> {
+    FILE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Schreibt das Protokoll ab jetzt in eine neue Datei in `dir`. Dort
+/// bleiben höchstens fünf Protokolldateien erhalten. Läuft schon eine Datei,
+/// wird sie abgeschlossen: Ihr Schreibthread schreibt alles bereits
+/// Übergebene und endet. Bei der ersten Datei kommen die bis dahin
+/// wartenden Meldungen zuerst.
+///
+/// # Errors
+///
+/// Ordner oder Datei lassen sich nicht anlegen, oder der Schreibthread
+/// startet nicht. Der bisherige Dateiweg bleibt dann unverändert.
+pub fn open_file(dir: &Path) -> io::Result<PathBuf> {
+    let mut target = file_target();
+    let opened = crate::log_file::open(dir, &file_stamp(now_ms()))?;
+    let (sender, receiver) = mpsc::sync_channel(CAPACITY);
+    let generation = FILE_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+    // Kopie statt Entnahme: Startet der Thread nicht, warten die Meldungen
+    // weiter auf die nächste Datei.
+    let backlog: Vec<Entry> = match &*target {
+        FileTarget::Pending(pending) => pending.iter().cloned().collect(),
+        _ => Vec::new(),
+    };
+    let file = BufWriter::new(opened.file);
+    let started = std::thread::Builder::new()
+        .name("app-log-file".into())
+        .spawn(move || write_file(file, backlog, receiver, generation));
+    if let Err(error) = started {
+        return Err(io::Error::new(
+            error.kind(),
+            format!(
+                "Schreibthread für {} nicht gestartet: {error}",
+                opened.path.display()
+            ),
+        ));
+    }
+    // Der alte Sender fällt hier weg; sein Thread leert die Warteschlange
+    // und endet.
+    *target = FileTarget::Writing(sender, generation);
+    // Erst nach dem Freigeben melden, `record` sperrt denselben Mutex.
+    drop(target);
+    info(
+        Area::App,
+        format!("Protokolldatei: {}", opened.path.display()),
+    );
+    for old in &opened.removed {
+        debug(
+            Area::App,
+            format!("Ältere Protokolldatei entfernt: {}", old.display()),
+        );
+    }
+    for (old, error) in &opened.failed {
+        info(
+            Area::App,
+            format!(
+                "Ältere Protokolldatei nicht entfernt ({}): {error}",
+                old.display()
+            ),
+        );
+    }
+    Ok(opened.path)
+}
+
+/// Schreibthread: eine Zeile je Meldung, nach jedem Schub ein `flush`, damit
+/// nach einem Absturz der App möglichst wenig fehlt.
+fn write_file(
+    mut out: BufWriter<std::fs::File>,
+    backlog: Vec<Entry>,
+    receiver: Receiver<Entry>,
+    generation: u64,
+) {
+    let mut written = || -> io::Result<()> {
+        for entry in &backlog {
+            writeln!(out, "{}", line(entry, local_date_time))?;
+        }
+        out.flush()?;
+        while let Ok(first) = receiver.recv() {
+            for entry in std::iter::once(first).chain(receiver.try_iter()) {
+                writeln!(out, "{}", line(&entry, local_date_time))?;
+            }
+            let dropped = FILE_DROPPED.swap(0, Ordering::Relaxed);
+            if dropped > 0 {
+                writeln!(
+                    out,
+                    "{} Meldungen fehlen hier, die Warteschlange war voll.",
+                    dropped
+                )?;
+            }
+            out.flush()?;
+        }
+        Ok(())
+    };
+    if let Err(error) = written() {
+        let mut target = file_target();
+        if matches!(&*target, FileTarget::Writing(_, current) if *current == generation) {
+            *target = FileTarget::Off;
+        }
+        drop(target);
+        send_to_ui(Entry {
+            utc_ms: now_ms(),
+            level: Level::Info,
+            area: Area::App,
+            text: format!("Protokolldatei: Schreiben abgebrochen: {error}"),
+        });
+    }
+}
+
+/// Gibt eine Meldung an den Dateiweg weiter, ohne je zu warten.
+fn send_to_file(entry: &Entry) {
+    let mut target = file_target();
+    match &mut *target {
+        FileTarget::Pending(queue) => push_bounded(queue, entry.clone()),
+        FileTarget::Writing(sender, _) => match sender.try_send(entry.clone()) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                FILE_DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
+            // Der Schreibthread ist beendet und hat sich schon abgemeldet.
+            Err(TrySendError::Disconnected(_)) => *target = FileTarget::Off,
+        },
+        FileTarget::Off => {}
+    }
+}
+
+/// Hängt `entry` an und hält die Höchstzahl [`CAPACITY`] ein.
+fn push_bounded(queue: &mut VecDeque<Entry>, entry: Entry) {
+    if queue.len() >= CAPACITY {
+        queue.pop_front();
+    }
+    queue.push_back(entry);
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| {
+            u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
 /// Verbindet das Protokoll mit einem neuen Empfänger. Nach jeder Meldung wird
 /// `wake` aufgerufen, damit die Oberfläche sie sofort abholt. Ein vorher
 /// verbundener Empfänger erhält danach keine Meldungen mehr.
 pub fn connect(wake: impl Fn() + Send + Sync + 'static) -> Receiver<Entry> {
     let (sender, receiver) = mpsc::channel();
-    if let Ok(mut sink) = SINK.lock() {
-        *sink = Some(Sink {
-            sender,
-            wake: Arc::new(wake),
-        });
-    }
+    *sink() = Some(Sink {
+        sender,
+        wake: Arc::new(wake),
+    });
     receiver
 }
 
@@ -120,31 +296,35 @@ pub fn info(area: Area, text: impl Into<String>) {
     record(Level::Info, area, text.into());
 }
 
+/// Hervorgehobene Meldung der Stufe WARN.
+pub fn warn(area: Area, text: impl Into<String>) {
+    record(Level::Warn, area, text.into());
+}
+
 /// Meldung der Stufe DEBUG.
 pub fn debug(area: Area, text: impl Into<String>) {
     record(Level::Debug, area, text.into());
 }
 
 fn record(level: Level, area: Area, text: String) {
-    let utc_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |time| {
-            u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
-        });
     let entry = Entry {
-        utc_ms,
+        utc_ms: now_ms(),
         level,
         area,
         text,
     };
+    send_to_file(&entry);
+    send_to_ui(entry);
+}
+
+fn send_to_ui(entry: Entry) {
     // Ohne verbundenen Empfänger, etwa in Tests, geht die Meldung verloren;
     // das Protokoll darf den eigentlichen Ablauf nie aufhalten.
     // Senden und Wecken erst nach dem Freigeben der Sperre, damit eine
     // Meldung aus dem Weckaufruf heraus nicht hängen bleibt.
-    let target = SINK.lock().ok().and_then(|sink| {
-        sink.as_ref()
-            .map(|sink| (sink.sender.clone(), Arc::clone(&sink.wake)))
-    });
+    let target = sink()
+        .as_ref()
+        .map(|sink| (sink.sender.clone(), Arc::clone(&sink.wake)));
     if let Some((sender, wake)) = target {
         if sender.send(entry).is_ok() {
             wake();
@@ -230,7 +410,7 @@ impl Logbook {
     pub fn visible(&self) -> impl Iterator<Item = &Entry> {
         self.entries.iter().rev().filter(|entry| {
             let level = match entry.level {
-                Level::Info => self.show_info,
+                Level::Info | Level::Warn => self.show_info,
                 Level::Debug => self.show_debug,
             };
             level && self.area.is_none_or(|area| area == entry.area)
@@ -304,54 +484,73 @@ pub fn utc_clock(utc_ms: u64) -> String {
     format!("{hour:02}:{minute:02}:{second:02}.{millis:03} UTC")
 }
 
-/// Uhrzeit `HH:MM:SS.mmm` in der Zeitzone des Systems. Scheitert die
-/// Umrechnung, wird die UTC-Zeit mit Zusatz angezeigt.
+/// Ortszeit zu Millisekunden seit 1970 in UTC, in denselben Teilen wie
+/// [`utc_parts`]; `None`, wenn die Umrechnung scheitert.
 #[cfg(target_os = "windows")]
-pub fn local_clock(utc_ms: u64) -> String {
+fn local_parts(utc_ms: u64) -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
     use windows::Win32::Foundation::SYSTEMTIME;
     use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 
     let (year, month, day, hour, minute, second, millis) = utc_parts(utc_ms);
     let field = |value: u64| u16::try_from(value).ok();
-    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second), Some(millis)) = (
-        field(year),
-        field(month),
-        field(day),
-        field(hour),
-        field(minute),
-        field(second),
-        field(millis),
-    ) else {
-        return utc_clock(utc_ms);
-    };
     let universal = SYSTEMTIME {
-        wYear: year,
-        wMonth: month,
+        wYear: field(year)?,
+        wMonth: field(month)?,
         wDayOfWeek: 0,
-        wDay: day,
-        wHour: hour,
-        wMinute: minute,
-        wSecond: second,
-        wMilliseconds: millis,
+        wDay: field(day)?,
+        wHour: field(hour)?,
+        wMinute: field(minute)?,
+        wSecond: field(second)?,
+        wMilliseconds: field(millis)?,
     };
     let mut local = SYSTEMTIME::default();
     // SAFETY: Beide Zeiger zeigen auf gültige, lokale Strukturen; `None`
     // wählt die aktuelle Zeitzone des Systems.
-    let converted =
-        unsafe { SystemTimeToTzSpecificLocalTime(None, &raw const universal, &raw mut local) };
-    if converted.is_err() {
-        return utc_clock(utc_ms);
-    }
-    format!(
-        "{:02}:{:02}:{:02}.{:03}",
-        local.wHour, local.wMinute, local.wSecond, local.wMilliseconds
-    )
+    unsafe { SystemTimeToTzSpecificLocalTime(None, &raw const universal, &raw mut local) }.ok()?;
+    Some((
+        u64::from(local.wYear),
+        u64::from(local.wMonth),
+        u64::from(local.wDay),
+        u64::from(local.wHour),
+        u64::from(local.wMinute),
+        u64::from(local.wSecond),
+        u64::from(local.wMilliseconds),
+    ))
 }
 
-/// Ohne Windows-Zeitzonenumrechnung wird UTC angezeigt.
+/// Ohne Windows-Zeitzonenumrechnung gibt es keine Ortszeit.
 #[cfg(not(target_os = "windows"))]
+fn local_parts(_utc_ms: u64) -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
+    None
+}
+
+/// Uhrzeit `HH:MM:SS.mmm` in der Zeitzone des Systems. Scheitert die
+/// Umrechnung, wird die UTC-Zeit mit Zusatz angezeigt.
 pub fn local_clock(utc_ms: u64) -> String {
-    utc_clock(utc_ms)
+    match local_parts(utc_ms) {
+        Some((_, _, _, hour, minute, second, millis)) => {
+            format!("{hour:02}:{minute:02}:{second:02}.{millis:03}")
+        }
+        None => utc_clock(utc_ms),
+    }
+}
+
+/// Datum und Uhrzeit `DD-MM-YYYY HH:MM:SS.mmm` in Ortszeit für die
+/// Protokolldatei; ohne Ortszeit in UTC mit Zusatz `UTC`.
+pub fn local_date_time(utc_ms: u64) -> String {
+    let (parts, zone) = match local_parts(utc_ms) {
+        Some(parts) => (parts, ""),
+        None => (utc_parts(utc_ms), " UTC"),
+    };
+    let (year, month, day, hour, minute, second, millis) = parts;
+    format!("{day:02}-{month:02}-{year:04} {hour:02}:{minute:02}:{second:02}.{millis:03}{zone}")
+}
+
+/// Zeitanteil des Dateinamens, `DD-MM-YYYY HH-MM-SS` in Ortszeit, sonst UTC.
+fn file_stamp(utc_ms: u64) -> String {
+    let (year, month, day, hour, minute, second, _) =
+        local_parts(utc_ms).unwrap_or_else(|| utc_parts(utc_ms));
+    format!("{day:02}-{month:02}-{year:04} {hour:02}-{minute:02}-{second:02}")
 }
 
 #[cfg(test)]
@@ -406,10 +605,11 @@ mod tests {
         book.push(entry(1, Level::Info, Area::Recording, "a"));
         book.push(entry(2, Level::Debug, Area::Recording, "b"));
         book.push(entry(3, Level::Debug, Area::Webplayer, "c"));
+        book.push(entry(4, Level::Warn, Area::Recording, "d"));
         let texts = |book: &Logbook| book.visible().map(|e| e.text.clone()).collect::<Vec<_>>();
-        assert_eq!(texts(&book), ["c", "b", "a"]);
+        assert_eq!(texts(&book), ["d", "c", "b", "a"]);
         book.show_debug = false;
-        assert_eq!(texts(&book), ["a"]);
+        assert_eq!(texts(&book), ["d", "a"]);
         book.show_debug = true;
         book.show_info = false;
         assert_eq!(texts(&book), ["c", "b"]);
@@ -474,12 +674,15 @@ mod tests {
             .as_millis() as u64;
         info(Area::App, "Protokolltest INFO");
         debug(Area::History, "Protokolltest DEBUG");
+        warn(Area::Recording, "Protokolltest WARN");
         // Andere Tests laufen parallel und können ebenfalls Meldungen senden.
         let ours: Vec<Entry> = receiver
             .try_iter()
             .filter(|entry| entry.text.starts_with("Protokolltest"))
             .collect();
-        assert_eq!(ours.len(), 2);
+        assert_eq!(ours.len(), 3);
+        assert_eq!(ours[2].level, Level::Warn);
+        assert!(line(&ours[2], utc_clock).contains("  WARN   Aufnahme"));
         assert_eq!(ours[0].level, Level::Info);
         assert_eq!(ours[0].area, Area::App);
         assert_eq!(ours[1].level, Level::Debug);
@@ -487,6 +690,91 @@ mod tests {
         assert!(ours.iter().all(|entry| entry.utc_ms >= before));
         // Jede angekommene Meldung weckt die Oberfläche.
         assert!(wakes.load(Ordering::Relaxed) >= 2);
+    }
+
+    #[test]
+    fn file_lines_carry_date_and_names_parse_back() {
+        let text = local_date_time(1_798_720_496_789);
+        let (date, rest) = text.split_once(' ').unwrap();
+        assert_eq!(date.len(), 10, "{text}");
+        assert_eq!(&date[2..3], "-");
+        assert_eq!(&date[5..6], "-");
+        assert!(rest.starts_with(&local_clock(1_798_720_496_789).replace(" UTC", "")));
+        let stamp = file_stamp(1_798_720_496_789);
+        assert_eq!(stamp.len(), 19, "{stamp}");
+        assert!(stamp.starts_with(date), "{stamp} / {date}");
+    }
+
+    /// Wechselt den globalen Dateiweg. Die Dateien liegen unter `target`,
+    /// die Rotation hält dort je Ordner höchstens fünf.
+    #[test]
+    fn switching_the_folder_closes_the_old_file_and_continues_in_the_new() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-logs");
+        let (first_dir, second_dir) = (base.join("erster"), base.join("zweiter"));
+        let first = open_file(&first_dir).unwrap();
+        info(Area::App, "Wechseltest vor dem Wechsel");
+        let second = open_file(&second_dir).unwrap();
+        info(Area::App, "Wechseltest nach dem Wechsel");
+        assert_eq!(first.parent(), Some(first_dir.as_path()));
+        assert_eq!(second.parent(), Some(second_dir.as_path()));
+        let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !read(&second).contains("Wechseltest nach dem Wechsel")
+            || !read(&first).contains("Wechseltest vor dem Wechsel")
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Dateien unvollständig"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let (old, new) = (read(&first), read(&second));
+        assert!(!old.contains("Wechseltest nach dem Wechsel"), "{old}");
+        assert!(!new.contains("Wechseltest vor dem Wechsel"), "{new}");
+        assert!(
+            new.contains(&format!("Protokolldatei: {}", second.display())),
+            "{new}"
+        );
+    }
+
+    #[test]
+    fn pending_file_messages_are_bounded() {
+        let mut queue = VecDeque::new();
+        for index in 0..CAPACITY as u64 + 2 {
+            push_bounded(&mut queue, entry(index, Level::Debug, Area::App, "x"));
+        }
+        assert_eq!(queue.len(), CAPACITY);
+        assert_eq!(queue.front().map(|e| e.utc_ms), Some(2));
+    }
+
+    #[test]
+    fn writer_puts_backlog_first_and_one_line_per_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Protokoll.log");
+        let file = std::fs::File::create(&path).unwrap();
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let backlog = vec![entry(1_798_720_496_000, Level::Info, Area::App, "vorher")];
+        let writer =
+            std::thread::spawn(move || write_file(BufWriter::new(file), backlog, receiver, 0));
+        sender
+            .send(entry(
+                1_798_720_497_000,
+                Level::Debug,
+                Area::Recording,
+                "danach",
+            ))
+            .unwrap();
+        drop(sender);
+        writer.join().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[0].ends_with("INFO   App        vorher"), "{text}");
+        assert!(lines[1].ends_with("DEBUG  Aufnahme   danach"), "{text}");
+        assert!(
+            lines[0].starts_with(&local_date_time(1_798_720_496_000)),
+            "{text}"
+        );
     }
 
     #[cfg(target_os = "windows")]

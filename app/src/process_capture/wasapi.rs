@@ -1,23 +1,63 @@
 //! Aktivierung und Lesen des Prozess-Loopbacks nach Microsofts
 //! `ApplicationLoopback`-Verfahren.
 
-use windows::core::{implement, ComObject, IUnknown, Interface, HRESULT};
+use windows::core::{implement, w, ComObject, IUnknown, Interface, HRESULT};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
-    CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, SetEvent,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 
 use super::target::Target;
 use super::timeline::{Flags, Packet};
 use super::wav::{CHANNELS, SAMPLE_RATE};
-use super::{Error, ReadTiming, Source, Step};
+use super::{Error, Mmcss, ReadTiming, Source, Step};
 
+/// Anmeldung des aufrufenden Threads als „Pro Audio“ beim Multimedia Class
+/// Scheduler Service. Solange sie besteht, teilt Windows dem Thread bevorzugt
+/// Rechenzeit zu; `Drop` meldet ihn auf demselben Thread wieder ab.
+pub struct ProAudio(Option<HANDLE>);
+
+impl ProAudio {
+    /// Meldet den aufrufenden Thread an. Scheitert die Anmeldung, läuft die
+    /// Aufnahme mit normaler Priorität weiter; das Ergebnis steht im
+    /// zweiten Wert.
+    pub fn register() -> (Self, Mmcss) {
+        let mut task_index = 0u32;
+        // SAFETY: Konstanter Aufgabenname, Ausgabewert auf dem Stack.
+        match unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index) } {
+            Ok(handle) => (Self(Some(handle)), Mmcss::Registered { task_index }),
+            Err(error) => (
+                Self(None),
+                Mmcss::Failed {
+                    code: error.code().0,
+                },
+            ),
+        }
+    }
+}
+
+impl Drop for ProAudio {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            // SAFETY: Das Handle stammt aus `register` auf diesem Thread.
+            let _ = unsafe { AvRevertMmThreadCharacteristics(handle) };
+        }
+    }
+}
+
+/// COM-Initialisierung (MTA) für die Dauer der Aufnahme auf diesem Thread.
 pub struct Com;
 
 impl Com {
+    /// Initialisiert COM auf dem aktuellen Thread.
+    ///
+    /// # Errors
+    ///
+    /// Fehler von `CoInitializeEx`, etwa wenn der Thread schon STA ist.
     pub fn start() -> Result<Self, Error> {
         // SAFETY: Paarweise mit `CoUninitialize` auf demselben Thread.
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
@@ -47,7 +87,10 @@ impl Drop for Event {
     fn drop(&mut self) {
         // SAFETY: Das Handle gehört diesem Wert.
         if let Err(e) = unsafe { CloseHandle(self.0) } {
-            eprintln!("CloseHandle fehlgeschlagen: {e}");
+            crate::app_log::info(
+                crate::app_log::Area::Recording,
+                format!("Ereignis-Handle der Aufnahme nicht geschlossen: {e}"),
+            );
         }
     }
 }
@@ -151,6 +194,7 @@ pub(crate) fn activate_raw(activation_type: i32, pid: u32) -> Result<IAudioClien
     }
 }
 
+/// Paketquelle des Prozess-Loopbacks.
 pub struct LoopbackSource {
     client: IAudioClient,
     capture: IAudioCaptureClient,
@@ -160,6 +204,8 @@ pub struct LoopbackSource {
     /// Beim Start schon gelesene Pakete, die `next` zuerst liefert.
     pending: Vec<Packet>,
     read_timing: Option<ReadTiming>,
+    /// Von `GetBufferSize` gemeldete Puffergröße in Frames.
+    buffer_frames: Option<u32>,
     #[cfg(test)]
     wait_timeout_ms: u32,
 }
@@ -170,6 +216,12 @@ pub struct LoopbackSource {
 const FIRST_PACKET_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl LoopbackSource {
+    /// Aktiviert, initialisiert und startet den Prozess-Loopback für `target`
+    /// und wartet auf das erste Paket.
+    ///
+    /// # Errors
+    ///
+    /// Aktivierungs- und WASAPI-Fehler sowie [`Error::NoFirstPacket`].
     pub fn open(target: Target) -> Result<Self, Error> {
         let client = activate_raw(AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK.0, target.pid)?;
         let align = CHANNELS * 2;
@@ -200,6 +252,9 @@ impl LoopbackSource {
                     None,
                 )
                 .map_err(step("Initialize"))?;
+            // Nur zur Auskunft im Protokoll; ein Fehler hier verhindert die
+            // Aufnahme nicht.
+            let buffer_frames = client.GetBufferSize().ok();
             let capture: IAudioCaptureClient = client.GetService().map_err(step("GetService"))?;
             client
                 .SetEventHandle(ready.0)
@@ -213,6 +268,7 @@ impl LoopbackSource {
                 started: 0,
                 pending: Vec::new(),
                 read_timing: None,
+                buffer_frames,
                 #[cfg(test)]
                 wait_timeout_ms: 50,
             };
@@ -283,8 +339,10 @@ impl LoopbackSource {
                     Vec::new()
                 } else {
                     std::slice::from_raw_parts(data, count * 2)
-                        .chunks(2)
-                        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&bytes| i16::from_le_bytes(bytes))
                         .collect()
                 };
                 self.capture
@@ -325,6 +383,10 @@ impl Source for LoopbackSource {
         self.started
     }
 
+    fn buffer_frames(&self) -> Option<u32> {
+        self.buffer_frames
+    }
+
     fn now(&self) -> u64 {
         now()
     }
@@ -334,13 +396,15 @@ impl Source for LoopbackSource {
         if !self.pending.is_empty() {
             return Ok(Step::Data(std::mem::take(&mut self.pending)));
         }
-        // SAFETY: Beide Handles leben in `self`. Die kurze Wartezeit sorgt
-        // dafür, dass ein Stopp auch ohne Audiopakete bemerkt wird.
+        // Die kurze Wartezeit sorgt dafür, dass ein Stopp auch ohne
+        // Audiopakete bemerkt wird.
         #[cfg(test)]
         let timeout = self.wait_timeout_ms;
         #[cfg(not(test))]
         let timeout = 50;
         let started = std::time::Instant::now();
+        // SAFETY: Beide Handles leben in `self` und bleiben bis nach dem
+        // Aufruf offen.
         let waited =
             unsafe { WaitForMultipleObjects(&[self.target.handle, self.ready.0], false, timeout) };
         let wait = (started.elapsed().as_nanos() / 100).min(u128::from(u64::MAX)) as u64;
@@ -377,7 +441,10 @@ impl Drop for LoopbackSource {
     fn drop(&mut self) {
         // SAFETY: Der Client wurde gestartet.
         if let Err(e) = unsafe { self.client.Stop() } {
-            eprintln!("IAudioClient::Stop fehlgeschlagen: {e}");
+            crate::app_log::info(
+                crate::app_log::Area::Recording,
+                format!("IAudioClient::Stop fehlgeschlagen: {e}"),
+            );
         }
     }
 }

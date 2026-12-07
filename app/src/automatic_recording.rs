@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use crate::tracks::Track;
 use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -113,6 +115,26 @@ impl Run {
         matches!(self.phase, Phase::WaitingForPlayback(deadline) | Phase::Playing(deadline) if now >= deadline)
     }
 
+    /// Übernimmt für den laufenden Titel den Titeltext, den der Webplayer zu
+    /// derselben ID meldet. Liefert den bisherigen Text, wenn er sich
+    /// geändert hat; ein ungültiger Text ändert nichts.
+    pub fn retitle(&mut self, title: &str) -> Option<String> {
+        let renamed = Track {
+            id: self.current.id.clone(),
+            title: title.to_owned(),
+        };
+        if !renamed.valid() || renamed.title == self.current.title {
+            return None;
+        }
+        Some(std::mem::replace(&mut self.current, renamed).title)
+    }
+
+    /// Stellt den laufenden Titel an den Anfang der Warteschlange; nach
+    /// `advance` wird er noch einmal aufgenommen.
+    pub fn repeat_current(&mut self) {
+        self.remaining.push_front(self.current.clone());
+    }
+
     pub fn advance(&mut self, now: Instant) -> bool {
         if self.phase != Phase::Stopping {
             return false;
@@ -167,6 +189,32 @@ mod tests {
             id: id.into(),
             title: id.into(),
         }
+    }
+
+    #[test]
+    fn retitle_takes_the_players_text_for_the_same_id_only_when_valid() {
+        let mut run = Run::new(vec![track("A")]).unwrap();
+        assert_eq!(run.retitle("A"), None);
+        assert_eq!(run.retitle(" "), None);
+        assert_eq!(run.retitle("Neu"), Some("A".into()));
+        assert_eq!(run.track().title, "Neu");
+        assert_eq!(run.track().id, "A");
+    }
+
+    #[test]
+    fn repeated_title_comes_again_before_the_rest_of_the_queue() {
+        let now = Instant::now();
+        let mut run = Run::new(vec![track("A"), track("B")]).unwrap();
+        run.capture_started(now);
+        assert!(run.start_playback(now + Duration::from_secs(1)));
+        assert!(run.playback_started(&track("A"), now, 10.0));
+        assert!(run.playback_ended(&track("A")));
+        run.repeat_current();
+        assert!(run.advance(now));
+        assert_eq!(run.track().id, "A");
+        assert!(matches!(run.phase(), Phase::WaitingForSilence { .. }));
+        // Danach geht es mit dem Rest weiter.
+        assert_eq!(run.remaining.front().map(|t| t.id.as_str()), Some("B"));
     }
 
     #[test]

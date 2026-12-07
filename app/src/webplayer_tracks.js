@@ -224,6 +224,8 @@
   }
   // Die geöffnete Playlist mit den Titel-IDs ihrer Zeilen, sonst null.
   function currentPlaylist() {
+    const album = currentAlbum();
+    if (album) return album;
     const match = (location.pathname || "").match(PLAYLIST_PATH);
     if (!match) return null;
     const tracks = playlistRowTracks().map(track => track.id);
@@ -345,7 +347,7 @@
   // eigenen „Box“. Die Titel-ID steht nur am Menüknopf
   // „AlbumTrackEdge_ContextMenu“; er liegt nicht in der Zeile. Übernommen wird
   // ein Titel nur, wenn der erste Vorfahr des Knopfs, der eine Zeile enthält,
-  // genau eine Zeile und genau einen Knopf umfasst und die Zeile genau einen
+  // genau eine Zeile und genau einen Knopf umfasst und die Zeile einen
   // Titeltext hat.
   //
   // Lage gemessen am 07-12-2026 auf der Album-Seite: Sechs Ebenen über dem
@@ -413,17 +415,115 @@
     }
     return null;
   }
-  function edgeRows() {
+  // Seitenkopf einer Album-Seite, gemessen am 07-12-2026: Albumname in
+  // „PageHeaderMetadata_Headline“, Künstler in „PageHeaderMetadata_Primary“.
+  // Eine Angabe gilt nur, wenn ihre Kennung genau einmal vorkommt.
+  const ALBUM_PATH = /^\/albums\/([a-z0-9]+)\/?$/i;
+  const ALBUM_ROW = "ListItem,album-descriptive-row-item";
+  function headerText(testid) {
     const elements = [];
     allElements(document, elements);
-    const menus = elements.filter(element => testidOfElement(element).includes(EDGE_MENU) &&
-      /^[A-Z0-9]{10}$/.test(element.id || ""));
+    const found = elements.filter(element => testidOfElement(element) === testid);
+    if (found.length !== 1) return null;
+    const text = (found[0].textContent || "").replace(/\s+/g, " ").trim();
+    return text && text.length <= 200 ? text : null;
+  }
+  // Albumcover: Das Hintergrundbild der Album-Seite
+  // („DetailPage_BackgroundImage“, z. B. „…._UR1280,688_.jpg“) trägt laut
+  // Messung vom 07-12-2026 dieselbe Bild-ID wie das Miniplayer-Bild
+  // („…._UR64,64_.jpg“), wenn ein Titel des Albums läuft. Angefragt wird
+  // dieselbe ID mit der ebenfalls gemessenen Größenangabe „_UR256,256_“.
+  const COVER_SIZE = /\._UR\d+,\d+_\.jpg$/;
+  // Die Kennung sitzt laut Messung nicht am Bild, sondern an einem Element
+  // darüber („über: DetailPage_BackgroundImage < ImageDimensionWrapper …“).
+  // Gesucht wird deshalb das Bild, dessen nächste Kennung darüber diese ist.
+  function nearestTestid(element) {
+    let node = element;
+    for (let depth = 0; node && depth < 20; depth++) {
+      node = parentAcrossShadow(node);
+      const value = testidOfElement(node);
+      if (value) return value;
+    }
+    return "";
+  }
+  function albumCover() {
+    const elements = [];
+    allElements(document, elements);
+    const found = elements.filter(element => String(element.tagName || "").toLowerCase() === "img" &&
+      nearestTestid(element) === "DetailPage_BackgroundImage");
+    if (found.length !== 1) return null;
+    try {
+      const url = new URL(found[0].currentSrc || found[0].src, location.href);
+      if (url.protocol !== "https:" || url.hostname !== COVER_HOST || url.search || !COVER_SIZE.test(url.pathname)) return null;
+      url.pathname = url.pathname.replace(COVER_SIZE, "._UR256,256_.jpg");
+      return url.href;
+    } catch (error) {
+      return null;
+    }
+  }
+  function albumHeader() {
+    if (!ALBUM_PATH.test(location.pathname || "")) return null;
+    return {
+      name: headerText("PageHeaderMetadata_Headline"),
+      artist: headerText("PageHeaderMetadata_Primary"),
+      cover: albumCover()
+    };
+  }
+  // Titelseite, gemessen am 07-12-2026 („/tracks/<id>“, „Ecuador“ von
+  // Sash!): Titel in „PageHeaderMetadata_Headline“, sein Album in
+  // „PageHeaderMetadata_Album“, Künstler in „PageHeaderMetadata_Primary“.
+  // Darunter steht die Songliste des Albums
+  // („ListItem,track-detail-album-tracklist-track-<n>“), deren erste Zeile
+  // der Titel aus der Überschrift war. Das Hintergrundbild zeigte das Cover
+  // dieses Albums. Die Angaben gelten für die Liste nur, wenn der Titel der
+  // Überschrift genau eine ihrer Zeilen ist; das belegt, dass die Liste zu
+  // diesem Album gehört.
+  const TRACK_PATH = /^\/tracks\/([a-z0-9]+)\/?$/i;
+  function trackPageAlbum(listTitles) {
+    if (!TRACK_PATH.test(location.pathname || "")) return null;
+    const headline = headerText("PageHeaderMetadata_Headline");
+    const name = headerText("PageHeaderMetadata_Album");
+    if (!headline || !name || listTitles.filter(title => title === headline).length !== 1) return null;
+    return { name, artist: headerText("PageHeaderMetadata_Primary"), cover: albumCover() };
+  }
+  // Das geöffnete Album wie eine Playlist: ID aus der Adresse, Name aus dem
+  // Seitenkopf, Titel aus den Zeilen der Songliste. Ohne Namen null. Auf
+  // einer Titelseite ist die ID die des Titels in der Adresse.
+  function currentAlbum() {
+    const path = location.pathname || "";
+    const match = path.match(ALBUM_PATH);
+    if (match) {
+      const header = albumHeader();
+      if (!header || !header.name) return null;
+      const tracks = edgeRows().filter(row => row.album).map(row => row.track.id);
+      return tracks.length ? { id: match[1], name: header.name, source: "Albumkopf", tracks } : null;
+    }
+    const track = path.match(TRACK_PATH);
+    if (!track) return null;
+    const rows = edgeRows().filter(row => row.tracklist);
+    if (!rows.length) return null;
+    return { id: track[1], name: rows[0].details.album, source: "Titelseite", tracks: rows.map(row => row.track.id) };
+  }
+  // `skipped` sammelt auf Wunsch, welcher Knopf warum keinen Titel ergibt.
+  function edgeRows(skipped) {
+    const elements = [];
+    allElements(document, elements);
+    const allMenus = elements.filter(element => testidOfElement(element).includes(EDGE_MENU));
+    const menus = allMenus.filter(element => /^[A-Z0-9]{10}$/.test(element.id || ""));
+    if (skipped) {
+      allMenus.filter(element => !menus.includes(element))
+        .forEach(element => skipped.push(`${(element.id || "-").slice(0, 20)} | ID nicht in Titel-ID-Form`));
+    }
     if (!menus.length) return [];
     const years = { album: headerYear(), tracklist: tracklistYear() };
+    const album = albumHeader();
     const result = [];
     menus.forEach(menu => {
       const entry = entryOf(menu);
-      if (!entry) return;
+      if (!entry) {
+        if (skipped) skipped.push(`${menu.id} | keine eindeutige Zeile zum Knopf`);
+        return;
+      }
       const row = entry.row;
       const rowInner = [];
       allElements(row, rowInner);
@@ -431,20 +531,51 @@
         .filter(element => element.children && !element.children.length && ownerTestid(element, row) === row)
         .map(element => (element.textContent || "").replace(/\s+/g, " ").trim())
         .filter(text => text);
-      const titles = own.filter(text => !/^\d+$/.test(text) && !DURATION_TEXT.test(text));
-      if (titles.length !== 1 || titles[0].length > 1024) return;
+      const albumRow = testidOfElement(row) === ALBUM_ROW;
+      // Nach Nummer und Dauer ist der erste Text der Titel. Ein zweiter ist
+      // der Künstler der Zeile, gemessen am 07-12-2026 etwa „Faithless [feat.
+      // Dido]“ auf einer Album-Seite und „Bebe Rexha & David Guetta“ in der
+      // Albumliste einer Titelseite. Bei der Aufnahme gilt ohnehin der Titel,
+      // den der Webplayer zur ID meldet.
+      const texts = own.filter(text => !/^\d+$/.test(text) && !DURATION_TEXT.test(text));
+      if (!texts.length || texts[0].length > 1024) {
+        if (skipped) skipped.push(`${menu.id} | kein Titeltext | ${own.join(" / ").slice(0, 200)}`);
+        return;
+      }
+      if (texts.length > 2 && skipped) {
+        skipped.push(`${menu.id} | nur der erste Text als Titel, ohne Künstler | ${own.join(" / ").slice(0, 200)}`);
+      }
+      const rowArtist = texts.length === 2 && texts[1].length <= 512 ? texts[1] : null;
       const id = menu.id;
-      const year = testidOfElement(row).startsWith("ListItem,album-") ? years.album : years.tracklist;
-      result.push({
-        track: { id, title: titles[0] },
-        details: { id, duration: own.find(text => DURATION_TEXT.test(text)) || null, year },
-        cover: null
-      });
+      const year = albumRow ? years.album : years.tracklist;
+      const details = { id, duration: own.find(text => DURATION_TEXT.test(text)) || null, year };
+      if (albumRow && album && album.name) details.album = album.name;
+      const artist = rowArtist || (albumRow && album ? album.artist : null);
+      if (artist) details.artist = artist;
+      const cover = albumRow && album ? album.cover : null;
+      result.push({ track: { id, title: texts[0] }, details, cover, album: albumRow, tracklist: false });
     });
+    const listAlbum = trackPageAlbum(result.filter(entry => !entry.album).map(entry => entry.track.title));
+    if (listAlbum) {
+      result.filter(entry => !entry.album).forEach(entry => {
+        entry.details.album = listAlbum.name;
+        if (listAlbum.artist && !entry.details.artist) entry.details.artist = listAlbum.artist;
+        entry.cover = listAlbum.cover;
+        entry.tracklist = true;
+      });
+    }
     return result;
   }
   function listRows() {
     return [...playlistRows(), ...edgeRows()];
+  }
+  // Künstler, Album und Jahr aus der Zeile des Titels, wie bei der
+  // Seitenanalyse; ohne Zeile oder ohne jede Angabe `null`.
+  function detailsFor(id) {
+    const row = listRows().find(entry => entry.track.id === id);
+    if (!row || !row.details) return null;
+    const { artist = null, album = null, year = null } = row.details;
+    return artist || album || year ? { id, artist, album, year } : null;
   }
   function collectTracks() {
     const anchors = [];
@@ -495,12 +626,41 @@
   let pageLocked = false;
   const lockBanner = document.createElement("div");
   lockBanner.textContent = "Aufnahme läuft – der Webplayer ist gesperrt. Hinzufügen bleibt möglich.";
-  Object.assign(lockBanner.style, {
-    position: "fixed", zIndex: "2147483647", top: "0", left: "50%", transform: "translateX(-50%)",
-    display: "none", padding: "6px 14px", borderRadius: "0 0 8px 8px",
+  const BANNER_AT_TOP = { top: "0", left: "50%", borderRadius: "0 0 8px 8px" };
+  Object.assign(lockBanner.style, BANNER_AT_TOP, {
+    position: "fixed", zIndex: "2147483647", transform: "translateX(-50%)",
+    display: "none", padding: "6px 14px",
     background: "rgba(196,43,28,.92)", color: "white", font: "bold 13px sans-serif",
     pointerEvents: "none"
   });
+  // Abstand des Hinweises zum angeklickten Element und zum Fensterrand.
+  const BANNER_GAP = 8;
+  // Setzt den Hinweis nach einem abgefangenen Klick unter das angeklickte
+  // Bedienelement; passt er dort nicht ins Fenster, darüber. Ohne Element
+  // dient die Klickposition.
+  function placeBanner(event) {
+    const target = event.target;
+    const control = target && typeof target.closest === "function"
+      ? target.closest("button,a,[role='button'],input,select") || target
+      : target;
+    const rect = control && typeof control.getBoundingClientRect === "function"
+      ? control.getBoundingClientRect()
+      : null;
+    let area = rect;
+    if (!area) {
+      if (typeof event.clientX !== "number" || typeof event.clientY !== "number") return;
+      area = { left: event.clientX, top: event.clientY, bottom: event.clientY, width: 0 };
+    }
+    const width = lockBanner.offsetWidth || 0;
+    const height = lockBanner.offsetHeight || 0;
+    let top = area.bottom + BANNER_GAP;
+    if (top + height > innerHeight - BANNER_GAP) top = area.top - height - BANNER_GAP;
+    const center = area.left + area.width / 2;
+    const left = Math.max(width / 2 + BANNER_GAP, Math.min(center, innerWidth - width / 2 - BANNER_GAP));
+    Object.assign(lockBanner.style, {
+      top: `${Math.max(BANNER_GAP, top)}px`, left: `${left}px`, borderRadius: "8px"
+    });
+  }
   function ownControl(event) {
     const path = event.composedPath();
     return path.includes(button) || path.includes(analysisButton);
@@ -509,6 +669,7 @@
     if (!pageLocked || !event.isTrusted || ownControl(event)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
+    if (event.type === "pointerdown") placeBanner(event);
   }
   for (const type of ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick",
     "auxclick", "contextmenu", "touchstart", "touchend", "keydown", "keypress", "keyup"]) {
@@ -539,20 +700,43 @@
     pageLocked = locked === true;
     if (pageLocked) holdPlayback = false;
     else if (wasLocked) holdPlayback = true;
+    if (pageLocked && !wasLocked) Object.assign(lockBanner.style, BANNER_AT_TOP);
     lockBanner.style.display = pageLocked ? "block" : "none";
   };
   // Coverbilder werden nach dem Ergebnis einzeln gelesen und gemeldet; ein
   // fehlendes Bild lässt die Zeile ohne Cover.
   const COVER_MAX_BYTES = 64 * 1024;
+  // Lädt ein Coverbild; nur JPEG bis COVER_MAX_BYTES, sonst `null`.
+  async function loadCover(url) {
+    const response = await fetch(url, { mode: "cors", credentials: "omit" });
+    const blob = await response.blob();
+    if (!response.ok || blob.type !== "image/jpeg" || blob.size > COVER_MAX_BYTES) return null;
+    return Array.from(new Uint8Array(await blob.arrayBuffer()));
+  }
+  // Cover eines Titels, der über „+ Hinzufügen“ kam, aus seiner Zeile.
+  async function sendTrackCover(id) {
+    if (typeof fetch !== "function") return;
+    const row = listRows().find(entry => entry.track.id === id);
+    if (!row || !row.cover) return;
+    try {
+      const bytes = await loadCover(row.cover);
+      if (bytes) window.ipc.postMessage(JSON.stringify({ type: "track_cover", track: id, bytes }));
+    } catch (error) {
+      // Ohne Bild bleibt die Datei ohne Cover.
+    }
+  }
   async function sendCovers(id, rows) {
     if (typeof fetch !== "function") return;
+    // Alle Zeilen eines Albums teilen ein Bild; jede Adresse wird nur einmal
+    // geladen.
+    const loaded = new Map();
+    const load = loadCover;
     for (const row of rows.slice(0, 500)) {
       if (!row.cover) continue;
       try {
-        const response = await fetch(row.cover, { mode: "cors", credentials: "omit" });
-        const blob = await response.blob();
-        if (!response.ok || blob.type !== "image/jpeg" || blob.size > COVER_MAX_BYTES) continue;
-        const bytes = Array.from(new Uint8Array(await blob.arrayBuffer()));
+        if (!loaded.has(row.cover)) loaded.set(row.cover, load(row.cover));
+        const bytes = await loaded.get(row.cover);
+        if (!bytes) continue;
         window.ipc.postMessage(JSON.stringify({ type: "cover", analysis: id, track: row.track.id, bytes }));
       } catch (error) {
         // Ohne Bild bleibt der Platz in der Liste leer.
@@ -700,10 +884,65 @@
         break;
       }
     }
+    // Seitenkopf: sichtbare Überschriften, kurze Textstücke unter Kennungen
+    // des Kopfs und Bilder vom Cover-Server, jeweils mit der nächsten
+    // `data-testid`. Daran soll sich ablesen lassen, wo eine Album-Seite
+    // ihren Namen, den Künstler und das Cover zeigt.
+    const header = [];
+    elements.forEach(element => {
+      if (header.length >= 30 || !element.getAttribute) return;
+      const owner = ownerTestid(element, null);
+      const testid = testidOfElement(owner) || "-";
+      const tag = String(element.tagName || "").toLowerCase();
+      if (tag === "img") {
+        let host = "-";
+        try {
+          host = new URL(element.currentSrc || element.src, location.href).hostname;
+        } catch (error) {
+          // Ungültige Adresse: nur der Platzhalter.
+        }
+        if (host === COVER_HOST) {
+          const chain = [];
+          let node = element;
+          for (let depth = 0; node && depth < 20 && chain.length < 5; depth++) {
+            node = parentAcrossShadow(node);
+            const value = testidOfElement(node);
+            if (value) chain.push(value);
+          }
+          const alt = (element.getAttribute("alt") || "").replace(/\s+/g, " ").trim().slice(0, 80);
+          header.push(`img ${element.naturalWidth}x${element.naturalHeight} | ${testid} | ${(element.currentSrc || element.src).split("/").pop()}` +
+            ` | alt=${alt || "-"} | über: ${chain.join(" < ") || "-"}`);
+        }
+        return;
+      }
+      if (!element.children || element.children.length) return;
+      const text = (element.textContent || "").replace(/\s+/g, " ").trim();
+      if (!text || text.length > 120) return;
+      const heading = /^h[1-3]$/.test(tag) || (element.closest && element.closest("h1, h2, h3"));
+      if (heading || /PageHeader|ItemMetadata/.test(testid)) header.push(`${tag} | ${text} | ${testid}`);
+    });
+    // Knöpfe der Album-Songliste, die keinen Titel ergeben, mit Grund; dazu
+    // Titel-IDs, die mit verschiedenen Titeln vorkommen und deshalb wegfallen.
+    const skipped = [];
+    const listed = [...playlistRows(), ...edgeRows(skipped)].map(row => row.track);
+    const anchors = [];
+    allAnchors(document, anchors);
+    const seen = new Map();
+    [...anchors.filter(anchor => anchor.getClientRects().length).map(trackFrom), ...listed].forEach(track => {
+      if (!track) return;
+      const titles = seen.get(track.id) || new Set();
+      titles.add(track.title);
+      seen.set(track.id, titles);
+    });
+    seen.forEach((titles, id) => {
+      if (titles.size > 1) skipped.push(`${id} | verschiedene Titel: ${Array.from(titles).join(" / ").slice(0, 200)}`);
+    });
     const top = map => Array.from(map, ([key, count]) => `${key} ×${count}`).slice(0, 20);
     const links = [];
     allAnchors(document, links);
     return {
+      header,
+      skipped: skipped.slice(0, 20),
       menu_context: menuContext,
       path: location.pathname.replace(/\/[^/]{8,}(?=\/|$)/g, "/<id>"),
       track_links: links.length,
@@ -718,7 +957,11 @@
   window.__audioLibraryAnalyze = id => {
     const rows = listRows();
     const result = { type: "analysis_result", id, tracks: collectTracks() };
-    if (result.tracks.length <= 1) result.structure = pageStructure();
+    // Auf Album- und Titelseiten wird der Aufbau immer mitgeschickt, bis der
+    // Seitenkopf gemessen ist.
+    if (result.tracks.length <= 1 || /^\/(albums|tracks)\//.test(location.pathname)) {
+      result.structure = pageStructure();
+    }
     const details = rows.map(row => row.details).filter(Boolean);
     if (details.length) result.details = details;
     const playlist = currentPlaylist();
@@ -726,15 +969,45 @@
     window.ipc.postMessage(JSON.stringify(result));
     sendCovers(id, rows);
   };
-  let lastTitle;
+  let lastNowPlaying;
+  // Bild aus den Medien-Metadaten: nur vom Cover-Server über https; trägt die
+  // Adresse eine Größenangabe, wird wie beim Albumcover 256×256 angefragt.
+  function artworkOf(metadata) {
+    const list = metadata && Array.isArray(metadata.artwork) ? metadata.artwork.slice(0, 8) : [];
+    for (const entry of list) {
+      try {
+        const url = new URL(entry && entry.src, location.href);
+        if (url.protocol !== "https:" || url.hostname !== COVER_HOST || url.search) continue;
+        url.pathname = url.pathname.replace(COVER_SIZE, "._UR256,256_.jpg");
+        return url.href;
+      } catch (error) {
+        // Unbrauchbare Adresse überspringen.
+      }
+    }
+    return null;
+  }
+  // Titel, Künstler, Album und Bild, wie der Webplayer sie für die
+  // Medientasten von Windows einträgt. Gemeldet wird jede Änderung; ein
+  // neues Bild wird geladen und zum Titeltext geschickt.
   function reportNowPlaying() {
     const metadata = navigator.mediaSession && navigator.mediaSession.metadata;
-    const title = metadata && typeof metadata.title === "string"
-      ? metadata.title.replace(/\s+/g, " ").trim().slice(0, 1024) || null
+    const field = name => metadata && typeof metadata[name] === "string"
+      ? metadata[name].replace(/\s+/g, " ").trim().slice(0, 1024) || null
       : null;
-    if (title !== lastTitle) {
-      lastTitle = title;
-      window.ipc.postMessage(JSON.stringify({ type: "now_playing", title }));
+    const now = {
+      type: "now_playing", title: field("title"), artist: field("artist"), album: field("album"),
+      artwork: artworkOf(metadata)
+    };
+    const key = JSON.stringify(now);
+    if (key === lastNowPlaying) return;
+    lastNowPlaying = key;
+    window.ipc.postMessage(key);
+    if (now.artwork && now.title && typeof fetch === "function") {
+      loadCover(now.artwork).then(bytes => {
+        if (bytes && lastNowPlaying === key) {
+          window.ipc.postMessage(JSON.stringify({ type: "now_playing_cover", title: now.title, bytes }));
+        }
+      }).catch(() => {});
     }
   }
   let lastCurrentTrack;
@@ -1018,8 +1291,10 @@
     event.stopPropagation();
     if (active) {
       window.ipc.postMessage(JSON.stringify({
-        type: "add", track: active, duration: durationOf(activeRegion), playlist: playlistOf(active.id)
+        type: "add", track: active, duration: durationOf(activeRegion), playlist: playlistOf(active.id),
+        details: detailsFor(active.id)
       }));
+      sendTrackCover(active.id);
     } else if (activePlaylist) {
       // Öffnet die Playlist über ihren eigenen Link, damit der Webplayer
       // selbst navigiert; die Auswahl folgt, sobald die Titel geladen sind.

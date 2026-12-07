@@ -1,6 +1,6 @@
 [package]
 name = "openAudioLibrary"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -64,3 +64,9 @@ windows = { version = "=0.58.0", features = [
 # umzubrechen.
 [profile.release]
 overflow-checks = true
+
+# Mit -D warnings in check.ps1 sind Warnungen Fehler. missing_docs prüft im
+# Bin-Crate nur die Crate-Doku, nicht die einzelnen Items.
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "warn"

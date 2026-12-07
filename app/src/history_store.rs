@@ -1,16 +1,13 @@
-use crate::{loopback::RecordingSummary, output_folder};
+#![forbid(unsafe_code)]
+
+use crate::{output_folder, process_loopback::RecordingSummary};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
-    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
-};
-use windows::{
-    core::PCWSTR,
-    Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH},
 };
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -200,17 +197,7 @@ fn save_to(dir: &Path, entry: &Entry) -> io::Result<()> {
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
-        let from: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
-        let to: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-        unsafe {
-            MoveFileExW(
-                PCWSTR(from.as_ptr()),
-                PCWSTR(to.as_ptr()),
-                MOVEFILE_WRITE_THROUGH,
-            )
-            .map_err(io::Error::other)?;
-        }
-        Ok(())
+        crate::safe_fs::publish_no_replace(&temp, &target)
     })();
     if let Err(error) = result {
         if let Err(cleanup) = fs::remove_file(&temp) {
@@ -226,7 +213,7 @@ fn save_to(dir: &Path, entry: &Entry) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::loopback::RecordingInfo;
+    use crate::process_loopback::RecordingInfo;
 
     #[test]
     fn persists_independent_entries_and_reports_corrupt_history() {

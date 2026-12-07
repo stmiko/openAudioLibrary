@@ -5,6 +5,7 @@
 //! sein. Es gibt keinen Weg zum Systemmix: Dieses Modul öffnet keinen
 //! Audio-Endpunkt und verwendet nur `INCLUDE_TARGET_PROCESS_TREE`.
 
+pub mod levels;
 pub mod target;
 pub mod timeline;
 mod wasapi;
@@ -25,36 +26,86 @@ use std::thread::JoinHandle;
 use timeline::{Packet, Timeline, Write};
 use wav::WavFile;
 
-pub use timeline::{Report, TimelineError};
-pub use wasapi::now as clock_now;
+pub use levels::Level;
+pub use timeline::{Gap, Report, TimelineError};
 
+/// Lücken, die der Schreibthread während der Aufnahme meldet und die ein
+/// anderer Thread abholt.
+type GapFeed = Arc<std::sync::Mutex<Vec<Gap>>>;
+pub use wasapi::now as clock_now;
+pub use wav::{SealedWav, CHANNELS, SAMPLE_RATE};
+
+/// Warum eine Aufnahme endete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndReason {
+    /// Auf Anforderung über [`Recording::stop`] oder `Drop`.
     Stopped,
+    /// Der Zielprozess hat sich beendet.
     TargetExited,
 }
 
+/// Kennzahlen einer abgeschlossenen Aufnahme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Summary {
+    /// Länge der Datei in Frames.
     pub frames: u64,
+    /// Grund für das Ende.
     pub reason: EndReason,
     /// Ergänzte Stille und gemeldete Störungen. Ungleich null heißt: Die Datei
     /// ist zeitgetreu, enthält aber eingefügte Nullframes.
     pub timeline: Report,
+    /// Laufzeiten der Abholung und des Schreibens.
     pub timing: CaptureTiming,
+    /// Größe des Aufnahmepuffers, die Windows tatsächlich vergeben hat.
+    pub buffer_frames: Option<u32>,
+    /// Anmeldung des Aufnahmethreads beim Multimedia Class Scheduler.
+    pub mmcss: Mmcss,
+}
+
+/// Ergebnis der Anmeldung des Aufnahmethreads als „Pro Audio“ beim
+/// Multimedia Class Scheduler Service (MMCSS).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Mmcss {
+    /// Keine Anmeldung versucht, etwa bei Testquellen.
+    #[default]
+    NotTried,
+    /// Angemeldet; `task_index` ist die von Windows vergebene Aufgabennummer.
+    Registered { task_index: u32 },
+    /// Abgelehnt mit dem gemeldeten HRESULT.
+    Failed { code: i32 },
+}
+
+/// Abgeschlossene Aufnahme, die noch nicht unter ihrem Zielnamen liegt.
+#[derive(Debug)]
+pub struct Captured {
+    /// Kennzahlen der Aufnahme.
+    pub summary: Summary,
+    /// Die versiegelte Datei; ohne Veröffentlichung wird sie entfernt.
+    pub wav: SealedWav,
 }
 
 /// Laufzeiten in 100-ns-Einheiten, gemessen auf der Aufnahmeuhr.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CaptureTiming {
+    /// Längste Paketabholung.
     pub longest_read: u64,
+    /// Längste Zeit zwischen zwei Abholungen.
     pub longest_between_reads: u64,
+    /// Längstes Schreiben eines Pakethaufens.
     pub longest_write: u64,
+    /// Längste Abholung, nach der eine Lücke entstand.
     pub gap_read: Option<u64>,
+    /// Längste Zeit seit der vorigen Abholung bei einer Lücke.
     pub gap_between_reads: Option<u64>,
+    /// Längstes vorangehendes Schreiben bei einer Lücke.
     pub gap_previous_write: Option<u64>,
+    /// Längstes Warten auf das Ereignis bei einer Lücke.
     pub gap_wait: Option<u64>,
+    /// Längstes Paketlesen nach dem Warten bei einer Lücke.
     pub gap_packet_read: Option<u64>,
+    /// Warten auf das Ereignis vor den ersten Abholungen mit Lücke, in
+    /// Reihenfolge. Eine Abholung kann mehrere Lücken enthalten.
+    pub gap_waits: [Option<u64>; timeline::LISTED_GAPS],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +138,9 @@ impl CaptureTiming {
         if has_gap {
             self.gap_read = Some(self.gap_read.map_or(read, |current| current.max(read)));
             if let Some(read_timing) = read_timing {
+                if let Some(slot) = self.gap_waits.iter_mut().find(|wait| wait.is_none()) {
+                    *slot = Some(read_timing.wait);
+                }
                 self.gap_wait = Some(
                     self.gap_wait
                         .map_or(read_timing.wait, |current| current.max(read_timing.wait)),
@@ -106,37 +160,55 @@ impl CaptureTiming {
     }
 }
 
+/// Fehler der Prozessaufnahme. Bei jedem Fehler nach dem Anlegen der Datei
+/// ist die Teildatei schon entfernt, außer bei [`Error::Leftover`].
 #[derive(Debug)]
 pub enum Error {
     /// PID 0 oder kein laufender, zugänglicher Prozess.
     InvalidTarget(u32),
     /// Das Ziel gehört nicht zum eigenen Prozessbaum.
     ForeignTarget(u32),
+    /// `ActivateAudioInterfaceAsync` oder sein Ergebnis meldet einen Fehler.
     Activation(windows::core::Error),
+    /// Die Aktivierung meldet sich nicht innerhalb von 10 s.
     ActivationTimeout,
     /// Nach dem Start kam innerhalb der Wartezeit kein einziges Paket.
     NoFirstPacket,
+    /// Ein WASAPI-Schritt ist gescheitert.
     Capture(&'static str, windows::core::Error),
+    /// Dateifehler.
     Io(io::Error),
     /// Die Zeitachse ist nicht widerspruchsfrei; die Datei wäre nicht zeitgetreu.
     Timeline(TimelineError),
+    /// Die Aufnahmeuhr lief rückwärts.
     ClockWentBackwards,
+    /// Der Rückstau vor dem Schreibthread ist voll.
     WriterQueueFull {
-        timing: Option<CaptureTiming>,
+        /// Laufzeiten bis dahin, wenn bekannt.
+        timing: Option<Box<CaptureTiming>>,
     },
+    /// Der Schreibthread hat schon geendet.
     WriterUnavailable,
+    /// Der Schreibthread ist abgestürzt.
     WriterPanicked,
+    /// Der Aufnahmethread ist abgestürzt.
+    CapturePanicked,
+    /// Die Aufnahme wurde schon beendet.
+    AlreadyFinished,
+    /// Fehler beim Lesen und beim Schreiben zugleich.
     CaptureAndWriter {
+        /// Fehler der Abholung.
         capture: Box<Error>,
+        /// Fehler des Schreibthreads.
         writer: Box<Error>,
     },
-    /// Aufnahme brach ab; die Teilaufnahme liegt unter `partial`.
-    Interrupted {
+    /// Die Aufnahme brach ab und ihre Teildatei ließ sich nicht entfernen.
+    Leftover {
+        /// Grund des Abbruchs.
         cause: Box<Error>,
+        /// Verbliebene Teildatei.
         partial: PathBuf,
-    },
-    PartialSeal {
-        cause: Box<Error>,
+        /// Fehler beim Entfernen.
         error: io::Error,
     },
 }
@@ -174,18 +246,20 @@ impl fmt::Display for Error {
             }
             Error::WriterUnavailable => write!(f, "Schreibthread der Prozessaufnahme ist beendet"),
             Error::WriterPanicked => write!(f, "Schreibthread der Prozessaufnahme ist abgestürzt"),
+            Error::CapturePanicked => write!(f, "Aufnahmethread ist abgestürzt"),
+            Error::AlreadyFinished => write!(f, "Aufnahme ist bereits beendet"),
             Error::CaptureAndWriter { capture, writer } => {
                 write!(f, "{capture}; zusätzlich Schreibfehler: {writer}")
             }
-            Error::Interrupted { cause, partial } => {
-                write!(f, "{cause}; Teilaufnahme in {}", partial.display())
-            }
-            Error::PartialSeal { cause, error } => {
-                write!(
-                    f,
-                    "{cause}; Teilaufnahme konnte nicht abgeschlossen werden: {error}"
-                )
-            }
+            Error::Leftover {
+                cause,
+                partial,
+                error,
+            } => write!(
+                f,
+                "{cause}; Teildatei {} konnte nicht entfernt werden: {error}",
+                partial.display()
+            ),
         }
     }
 }
@@ -213,6 +287,10 @@ trait Source {
     fn read_timing(&self) -> Option<ReadTiming> {
         None
     }
+    /// Tatsächliche Puffergröße in Frames, sofern bekannt.
+    fn buffer_frames(&self) -> Option<u32> {
+        None
+    }
     /// Beim Stopp noch vorhandene Pakete.
     fn drain(&mut self) -> Result<Vec<Packet>, Error>;
 }
@@ -234,11 +312,15 @@ fn apply(wav: &mut WavFile, write: Write) -> Result<(), Error> {
     Ok(())
 }
 
-fn with_seal_result(cause: Error, result: io::Result<()>) -> Error {
-    match result {
+/// Verwirft die Teildatei nach einem Abbruch; was sich nicht entfernen
+/// lässt, steht im Fehler.
+fn discard_after(cause: Error, wav: WavFile) -> Error {
+    let partial = wav.temp_path().to_path_buf();
+    match wav.discard() {
         Ok(()) => cause,
-        Err(error) => Error::PartialSeal {
+        Err(error) => Error::Leftover {
             cause: Box::new(cause),
+            partial,
             error,
         },
     }
@@ -317,7 +399,7 @@ fn queue_batch(
 fn with_queue_timing(cause: Error, timing: CaptureTiming) -> Error {
     match cause {
         Error::WriterQueueFull { .. } => Error::WriterQueueFull {
-            timing: Some(timing),
+            timing: Some(Box::new(timing)),
         },
         Error::CaptureAndWriter { capture, writer } => Error::CaptureAndWriter {
             capture: Box::new(with_queue_timing(*capture, timing)),
@@ -328,18 +410,34 @@ fn with_queue_timing(cause: Error, timing: CaptureTiming) -> Error {
 }
 
 /// Schreibt Pakete zeitgetreu, bis gestoppt wird, das Ziel endet oder ein
-/// Fehler auftritt. Eine unsichere Zeitachse ist ein Fehler.
-fn pump(source: &mut dyn Source, stop: &AtomicBool, wav: WavFile) -> Result<Summary, Error> {
+/// Fehler auftritt. Eine unsichere Zeitachse ist ein Fehler. Bei Erfolg ist
+/// die Datei versiegelt, aber nicht veröffentlicht; bei einem Fehler ist sie
+/// entfernt.
+#[cfg(test)]
+fn pump(source: &mut dyn Source, stop: &AtomicBool, wav: WavFile) -> Result<Captured, Error> {
     pump_with(source, stop, wav, store)
 }
 
+#[cfg(test)]
 fn pump_with(
     source: &mut dyn Source,
     stop: &AtomicBool,
+    wav: WavFile,
+    write_batch: impl FnMut(&mut Timeline, &mut WavFile, Vec<Packet>) -> Result<(), Error> + Send,
+) -> Result<Captured, Error> {
+    pump_reporting(source, stop, wav, &GapFeed::default(), write_batch)
+}
+
+/// Wie [`pump_with`]; jede ergänzte Lücke kommt zusätzlich sofort in `gaps`.
+fn pump_reporting(
+    source: &mut dyn Source,
+    stop: &AtomicBool,
     mut wav: WavFile,
+    gaps: &GapFeed,
     mut write_batch: impl FnMut(&mut Timeline, &mut WavFile, Vec<Packet>) -> Result<(), Error> + Send,
-) -> Result<Summary, Error> {
+) -> Result<Captured, Error> {
     let mut timeline = Timeline::new(wav::SAMPLE_RATE, source.start_time());
+    let buffer_frames = source.buffer_frames();
     let mut timing = CaptureTiming::default();
     let mut empty_timing = CaptureTiming::default();
     let capture = std::thread::scope(|scope| {
@@ -352,6 +450,14 @@ fn pump_with(
                     let start = std::time::Instant::now();
                     let before_gaps = timeline.report().gaps;
                     write_batch(&mut timeline, &mut wav, batch.packets)?;
+                    let new_gaps = timeline.take_new_gaps();
+                    if !new_gaps.is_empty() {
+                        // Ein vergifteter Mutex heißt nur, dass ein Leser
+                        // abgestürzt ist; die Liste selbst bleibt gültig.
+                        let mut feed = gaps.lock().unwrap_or_else(|e| e.into_inner());
+                        let room = timeline::NEW_GAPS_LIMIT.saturating_sub(feed.len());
+                        feed.extend(new_gaps.into_iter().take(room));
+                    }
                     let ticks = (start.elapsed().as_nanos() / 100).min(u128::from(u64::MAX));
                     let write = ticks as u64;
                     timing.observe(
@@ -458,41 +564,40 @@ fn pump_with(
     })();
     match outcome {
         Ok(reason) => {
-            let partial = wav.temp_path().to_path_buf();
-            match wav.publish() {
-                Ok(frames) => Ok(Summary {
-                    frames,
+            let wav = wav.finish()?;
+            Ok(Captured {
+                summary: Summary {
+                    frames: wav.frames(),
                     reason,
                     timeline: timeline.report(),
                     timing,
-                }),
-                Err(e) => Err(Error::Interrupted {
-                    cause: Box::new(Error::Io(e)),
-                    partial,
-                }),
-            }
-        }
-        Err(cause) => {
-            let partial = wav.temp_path().to_path_buf();
-            let cause = with_queue_timing(cause, timing);
-            let cause = with_seal_result(cause, wav.seal());
-            Err(Error::Interrupted {
-                cause: Box::new(cause),
-                partial,
+                    buffer_frames,
+                    mmcss: Mmcss::NotTried,
+                },
+                wav,
             })
         }
+        Err(cause) => Err(discard_after(with_queue_timing(cause, timing), wav)),
     }
 }
 
+/// Laufende Aufnahme eines eigenen Prozessbaums in einem eigenen Thread.
 pub struct Recording {
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<Result<Summary, Error>>>,
+    thread: Option<JoinHandle<Result<Captured, Error>>>,
     started: u64,
+    gaps: GapFeed,
+    levels: levels::LevelFeed,
 }
 
 impl Recording {
     /// Startet erst nach ausdrücklichem Aufruf; kehrt zurück, wenn die
     /// Aufnahme läuft oder gescheitert ist. Ohne Erfolg entsteht keine Datei.
+    ///
+    /// # Errors
+    ///
+    /// Fremdes oder ungültiges Ziel, vorhandenes Ziel, Aktivierungs- und
+    /// Dateifehler, Absturz des Aufnahmethreads.
     pub fn start(pid: u32, destination: &Path) -> Result<Self, Error> {
         // Das Handle hält die PID fest, solange aufgenommen wird.
         let target = target::open_own(pid)?;
@@ -502,6 +607,10 @@ impl Recording {
         let destination = destination.to_path_buf();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
+        let gaps = GapFeed::default();
+        let feed = gaps.clone();
+        let levels = levels::LevelFeed::default();
+        let level_feed = levels.clone();
         let (ready, started) = sync_channel::<Result<u64, Error>>(1);
         let thread = std::thread::Builder::new()
             .name("process-loopback".into())
@@ -510,6 +619,10 @@ impl Recording {
                     let _ = ready.send(Err(e));
                     Err(Error::ActivationTimeout)
                 };
+                // Bevorzugte Rechenzeit, damit das Abholen der Pakete nicht
+                // hinter anderer Arbeit zurückbleibt; die Anmeldung gilt bis
+                // zum Ende dieses Threads.
+                let (_priority, mmcss) = wasapi::ProAudio::register();
                 let _com = match wasapi::Com::start() {
                     Ok(com) => com,
                     Err(e) => return fail(e),
@@ -518,25 +631,31 @@ impl Recording {
                     Ok(source) => source,
                     Err(e) => return fail(e),
                 };
-                let wav = match WavFile::create(&destination) {
+                let mut wav = match WavFile::create(&destination) {
                     Ok(wav) => wav,
                     Err(e) => return fail(Error::Io(e)),
                 };
+                wav.measure(level_feed);
                 let _ = ready.send(Ok(source.start_time()));
-                pump(&mut source, &flag, wav)
+                pump_reporting(&mut source, &flag, wav, &feed, store).map(|mut captured| {
+                    captured.summary.mmcss = mmcss;
+                    captured
+                })
             })?;
         match started.recv() {
             Ok(Ok(started)) => Ok(Recording {
                 stop,
                 thread: Some(thread),
                 started,
+                gaps,
+                levels,
             }),
             other => {
                 let joined = thread.join();
                 match other {
                     Ok(Err(e)) => Err(e),
                     _ => match joined {
-                        Err(panic) => std::panic::resume_unwind(panic),
+                        Err(_) => Err(Error::CapturePanicked),
                         Ok(result) => Err(result.err().unwrap_or(Error::ActivationTimeout)),
                     },
                 }
@@ -549,30 +668,58 @@ impl Recording {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
+    /// Zeitstempel des ersten Pakets (100 ns, Basis `QueryPerformanceCounter`).
     pub fn start_time(&self) -> u64 {
         self.started
     }
 
-    pub fn stop(mut self) -> Result<Summary, Error> {
+    /// Lücken, die seit dem letzten Aufruf ergänzt wurden. Jede Lücke wird
+    /// einmal geliefert; die Kennzahlen am Ende zählen trotzdem alle.
+    pub fn take_gaps(&self) -> Vec<Gap> {
+        std::mem::take(&mut *self.gaps.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Pegelblöcke, die seit dem letzten Aufruf geschrieben wurden.
+    pub fn take_levels(&self) -> Vec<Level> {
+        std::mem::take(&mut *self.levels.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Beendet die Aufnahme und liefert die versiegelte, nicht
+    /// veröffentlichte Datei.
+    ///
+    /// # Errors
+    ///
+    /// Jeder Aufnahme- oder Dateifehler und ein Absturz des
+    /// Aufnahmethreads; die Teildatei ist dann entfernt, außer bei
+    /// [`Error::Leftover`] oder einem Absturz.
+    pub fn stop(mut self) -> Result<Captured, Error> {
         self.stop.store(true, Ordering::Release);
-        let thread = self
-            .thread
-            .take()
-            .expect("nur stop und drop nehmen den Thread");
-        thread
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        let Some(thread) = self.thread.take() else {
+            return Err(Error::AlreadyFinished);
+        };
+        thread.join().map_err(|_| Error::CapturePanicked)?
     }
 }
 
 impl Drop for Recording {
+    /// Eine nicht mit `stop` beendete Aufnahme wird verworfen; ihre Datei
+    /// wird nicht veröffentlicht.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            if let Ok(Err(e)) = thread.join() {
-                eprintln!("Aufnahme verworfen: {e}");
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        let message = match thread.join() {
+            Ok(Ok(captured)) => match captured.wav.discard() {
+                Ok(()) => "Aufnahme verworfen; die Datei wurde entfernt".to_owned(),
+                Err(error) => format!("Aufnahme verworfen; Datei nicht entfernt: {error}"),
+            },
+            Ok(Err(error)) => format!("Aufnahme verworfen: {error}"),
+            Err(_) => {
+                "Aufnahmethread ist abgestürzt; eine Teildatei (.part) kann verbleiben".to_owned()
             }
-        }
+        };
+        crate::app_log::info(crate::app_log::Area::Recording, message);
     }
 }
 
@@ -631,27 +778,42 @@ mod tests {
                 gap_previous_write: Some(800),
                 gap_wait: Some(220),
                 gap_packet_read: Some(300),
+                gap_waits: [Some(220), Some(100), None, None, None, None, None, None],
             }
         );
     }
 
+    /// Veröffentlicht eine gelungene Testaufnahme und liefert ihre Kennzahlen.
+    fn published(result: Result<Captured, Error>) -> Result<Summary, Error> {
+        result.map(|captured| {
+            captured.wav.publish().unwrap();
+            captured.summary
+        })
+    }
+
     #[test]
-    fn reports_capture_and_partial_seal_errors_together() {
-        let error = Error::Interrupted {
-            cause: Box::new(with_seal_result(
-                Error::InvalidTarget(12),
-                Err(io::Error::other("Schreibfehler")),
-            )),
-            partial: PathBuf::from("teil.wav"),
+    fn leftover_partial_is_named_with_its_cause() {
+        let error = Error::Leftover {
+            cause: Box::new(Error::InvalidTarget(12)),
+            partial: PathBuf::from("teil.wav.part"),
+            error: io::Error::other("gesperrt"),
         };
         let message = error.to_string();
         assert!(message.contains("Zielprozess: 12"));
-        assert!(message.contains("Schreibfehler"));
-        assert!(message.contains("teil.wav"));
-        assert!(matches!(
-            with_seal_result(Error::InvalidTarget(12), Ok(())),
-            Error::InvalidTarget(12)
-        ));
+        assert!(message.contains("teil.wav.part"));
+        assert!(message.contains("gesperrt"));
+    }
+
+    #[test]
+    fn discarding_after_an_error_removes_the_partial_file() {
+        let dir = dir("discard");
+        let path = dir.join("a.wav");
+        let mut wav = WavFile::create(&path).unwrap();
+        wav.write(&[1, 2]).unwrap();
+        let cause = discard_after(Error::ClockWentBackwards, wav);
+        assert!(matches!(cause, Error::ClockWentBackwards));
+        assert_eq!(entries(&dir), 0);
+        cleanup(&path);
     }
 
     #[test]
@@ -803,8 +965,8 @@ mod tests {
                 }
                 Ok(())
             },
-        )
-        .unwrap();
+        );
+        let result = published(result).unwrap();
         let samples = left(&path);
         assert_eq!(result.frames, 2200 * 480);
         assert!(samples.iter().all(|&value| value == 7));
@@ -921,7 +1083,7 @@ mod tests {
                 store(timeline, wav, packets)
             },
         );
-        assert_eq!(result.unwrap().frames, 960);
+        assert_eq!(published(result).unwrap().frames, 960);
         let samples = left(&path);
         assert!(samples[..480].iter().all(|&value| value == 1));
         assert!(samples[480..].iter().all(|&value| value == 2));
@@ -993,7 +1155,7 @@ mod tests {
                 store(timeline, wav, packets)
             },
         );
-        let summary = match result {
+        let summary = match published(result) {
             Ok(summary) => summary,
             Err(error) => {
                 cleanup(&path);
@@ -1008,7 +1170,7 @@ mod tests {
     }
 
     #[test]
-    fn writer_error_preserves_partial_without_publishing() {
+    fn writer_error_removes_the_partial_file() {
         let mut source = Fake::new(vec![Ok(Step::TargetExited(vec![packet(0, 480, 1)]))], 480);
         let dir = dir("writer-error");
         let path = dir.join("a.wav");
@@ -1018,17 +1180,16 @@ mod tests {
             WavFile::create(&path).unwrap(),
             |_, _, _| Err(Error::Io(io::Error::other("Schreibfehler"))),
         );
-        let Err(Error::Interrupted { cause, partial }) = result else {
+        let Err(cause) = result else {
             panic!("Schreibfehler wurde nicht gemeldet");
         };
         assert!(cause.to_string().contains("Schreibfehler"));
-        assert!(!path.exists());
-        assert!(left(&partial).is_empty());
+        assert_eq!(entries(&dir), 0);
         cleanup(&path);
     }
 
     #[test]
-    fn writer_panic_is_reported_without_publishing() {
+    fn writer_panic_is_reported_and_removes_the_partial_file() {
         let mut source = Fake::new(vec![Ok(Step::TargetExited(vec![packet(0, 480, 1)]))], 480);
         let dir = dir("writer-panic");
         let path = dir.join("a.wav");
@@ -1038,12 +1199,8 @@ mod tests {
             WavFile::create(&path).unwrap(),
             |_, _, _| panic!("simulierter Absturz"),
         );
-        let Err(Error::Interrupted { cause, partial }) = result else {
-            panic!("Absturz wurde nicht gemeldet");
-        };
-        assert!(matches!(*cause, Error::WriterPanicked));
-        assert!(!path.exists());
-        assert!(left(&partial).is_empty());
+        assert!(matches!(result, Err(Error::WriterPanicked)), "{result:?}");
+        assert_eq!(entries(&dir), 0);
         cleanup(&path);
     }
 
@@ -1156,7 +1313,7 @@ mod tests {
         if stop_at_end {
             source.stop_after = Some(flag.clone());
         }
-        let result = pump(&mut source, &flag, WavFile::create(&path).unwrap());
+        let result = published(pump(&mut source, &flag, WavFile::create(&path).unwrap()));
         (result, path)
     }
 
@@ -1280,16 +1437,15 @@ mod tests {
             START + ticks(480) - 1,
         ])));
         let (result, path) = run(source, false, "backwards-between-reads");
-        let Err(Error::Interrupted { cause, partial }) = result else {
-            panic!("Rückwärtssprung zwischen Abholungen wurde nicht gemeldet");
-        };
-        assert!(matches!(*cause, Error::ClockWentBackwards));
-        assert!(!path.exists());
-        assert!(partial.exists());
+        assert!(
+            matches!(result, Err(Error::ClockWentBackwards)),
+            "Rückwärtssprung zwischen Abholungen wurde nicht gemeldet: {result:?}"
+        );
+        assert_eq!(entries(path.parent().unwrap()), 0);
         cleanup(&path);
     }
 
-    /// Unsichere Zeitachse: sichtbarer Fehler, kein Ziel, Teildatei bleibt.
+    /// Unsichere Zeitachse: sichtbarer Fehler, kein Ziel, keine Teildatei.
     #[test]
     fn unsafe_timeline_is_an_error_not_a_success() {
         let mut flagged = packet(480, 480, 1);
@@ -1312,30 +1468,32 @@ mod tests {
             let mut source = Fake::new(steps, end);
             source.steps.push_back(Ok(Step::Data(vec![])));
             let (result, path) = run(source, true, "unsafe");
-            let Err(Error::Interrupted { cause, partial }) = &result else {
-                panic!("{name}: {result:?}");
-            };
-            assert!(matches!(**cause, Error::Timeline(_)), "{name}: {cause}");
-            assert!(!path.exists(), "{name}: Ziel darf nicht entstehen");
-            left(partial);
+            assert!(
+                matches!(result, Err(Error::Timeline(_))),
+                "{name}: {result:?}"
+            );
+            assert_eq!(
+                entries(path.parent().unwrap()),
+                0,
+                "{name}: nichts darf bleiben"
+            );
             cleanup(&path);
         }
     }
 
     #[test]
-    fn capture_error_keeps_valid_partial_and_no_destination() {
+    fn capture_error_leaves_no_file() {
         let failure = Error::Capture("GetBuffer", windows::core::Error::empty());
         let source = Fake::new(
             vec![Ok(Step::Data(vec![packet(0, 10, 9)])), Err(failure)],
             10,
         );
         let (result, path) = run(source, false, "error");
-        let Err(Error::Interrupted { partial, cause }) = result else {
-            panic!("{result:?}");
-        };
-        assert!(matches!(*cause, Error::Capture("GetBuffer", _)));
-        assert!(!path.exists());
-        assert_eq!(left(&partial), vec![9; 10]);
+        assert!(
+            matches!(result, Err(Error::Capture("GetBuffer", _))),
+            "{result:?}"
+        );
+        assert_eq!(entries(path.parent().unwrap()), 0);
         cleanup(&path);
     }
 
@@ -1363,12 +1521,41 @@ mod tests {
             &AtomicBool::new(false),
             WavFile::create(&path).unwrap(),
         );
-        assert!(matches!(
-            result,
-            Err(Error::Interrupted { cause, .. }) if matches!(*cause, Error::ClockWentBackwards)
-        ));
-        assert!(!path.exists());
+        assert!(matches!(result, Err(Error::ClockWentBackwards)));
+        assert_eq!(entries(&dir), 0);
         cleanup(&path);
+    }
+
+    #[test]
+    fn gaps_reach_the_feed_while_recording() {
+        let dir = dir("feed");
+        let path = dir.join("a.wav");
+        let mut source = Fake::new(
+            vec![
+                Ok(Step::Data(vec![packet(0, 480, 5)])),
+                Ok(Step::TargetExited(vec![packet(480 + 9600, 480, 6)])),
+            ],
+            480 + 9600 + 480,
+        );
+        let feed = GapFeed::default();
+        let captured = pump_reporting(
+            &mut source,
+            &AtomicBool::new(false),
+            WavFile::create(&path).unwrap(),
+            &feed,
+            store,
+        )
+        .unwrap();
+        assert_eq!(captured.summary.timeline.gaps, 1);
+        assert_eq!(
+            *feed.lock().unwrap(),
+            vec![Gap {
+                start: 480,
+                frames: 9600
+            }]
+        );
+        drop(captured);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1378,12 +1565,10 @@ mod tests {
         let wav = WavFile::create(&path).unwrap();
         std::fs::write(&path, b"fremd").unwrap();
         let mut source = Fake::new(vec![Ok(Step::TargetExited(vec![packet(0, 10, 1)]))], 10);
-        let result = pump(&mut source, &AtomicBool::new(false), wav);
-        assert!(
-            matches!(result, Err(Error::Interrupted { .. })),
-            "{result:?}"
-        );
+        let captured = pump(&mut source, &AtomicBool::new(false), wav).unwrap();
+        assert!(captured.wav.publish().is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"fremd");
+        assert_eq!(entries(&dir), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1515,7 +1700,8 @@ mod real_gaps {
                     }
                     store(timeline, wav, packets)
                 },
-            );
+            )
+            .map(|captured| captured.summary);
             timer.join().unwrap();
             (summary, source.packets, stalled)
         })
@@ -1576,7 +1762,8 @@ mod real_gaps {
                 &mut source,
                 &stop,
                 WavFile::create(&dir.join("a.wav")).unwrap(),
-            );
+            )
+            .map(|captured| captured.summary);
             let elapsed = clock.elapsed().as_secs_f64();
             timer.join().unwrap();
             std::fs::remove_dir_all(&dir).unwrap();

@@ -133,6 +133,25 @@ pub fn current_device() -> Result<String, String> {
     on_com_thread(|| unsafe { device_id(&default_device()?) })
 }
 
+/// `Ok`, wenn Windows ein Standard-Ausgabegerät meldet, sonst der Grund.
+/// Ohne Gerät lässt sich nicht stummschalten; die App nimmt dann nicht auf.
+#[cfg(not(test))]
+pub fn output_device_present() -> Result<(), String> {
+    current_device().map(|_| ())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// In Tests vorgegebener Grund für ein fehlendes Ausgabegerät.
+    pub static MISSING_DEVICE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub fn output_device_present() -> Result<(), String> {
+    MISSING_DEVICE.with(|missing| missing.borrow().clone().map_or(Ok(()), Err))
+}
+
 fn restore(saved: &Saved, file: &Path) -> Result<(), String> {
     let saved = saved.clone();
     on_com_thread(move || {
@@ -160,21 +179,40 @@ fn restore(saved: &Saved, file: &Path) -> Result<(), String> {
     }
 }
 
+/// Standard-Ausgabegerät für Konsolenwiedergabe.
+///
+/// # Safety
+///
+/// COM muss auf dem aufrufenden Thread initialisiert sein.
 unsafe fn default_device() -> Result<IMMDevice, String> {
-    let enumerator: IMMDeviceEnumerator =
-        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-            .map_err(|error| format!("Audiogeräte nicht erreichbar: {error}"))?;
-    enumerator
-        .GetDefaultAudioEndpoint(eRender, eConsole)
-        .map_err(|error| format!("Kein Standard-Ausgabegerät: {error}"))
+    // SAFETY: COM ist laut Vertrag dieser Funktion initialisiert.
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .map_err(|error| format!("Audiogeräte nicht erreichbar: {error}"))?;
+        enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .map_err(|error| format!("Kein Standard-Ausgabegerät: {error}"))
+    }
 }
 
+/// Liest die Geräte-ID und gibt den von Windows belegten Speicher frei.
+///
+/// # Safety
+///
+/// COM muss auf dem aufrufenden Thread initialisiert sein.
 unsafe fn device_id(device: &IMMDevice) -> Result<String, String> {
-    let id: PWSTR = device
-        .GetId()
-        .map_err(|error| format!("Geräte-ID nicht lesbar: {error}"))?;
-    let text = id.to_string();
-    CoTaskMemFree(Some(id.0.cast()));
+    // SAFETY: COM ist laut Vertrag dieser Funktion initialisiert. `GetId`
+    // liefert einen nullterminierten String, der nach dem Lesen genau einmal
+    // freigegeben wird.
+    let text = unsafe {
+        let id: PWSTR = device
+            .GetId()
+            .map_err(|error| format!("Geräte-ID nicht lesbar: {error}"))?;
+        let text = id.to_string();
+        CoTaskMemFree(Some(id.0.cast()));
+        text
+    };
     text.map_err(|error| format!("Geräte-ID ungültig: {error}"))
 }
 

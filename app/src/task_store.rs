@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use crate::{
     output_folder,
     tracks::{InterruptionReason, InterruptionTrigger, Track},
@@ -9,6 +11,10 @@ use std::{
 };
 
 pub type Outputs = HashMap<String, PathBuf>;
+
+/// Hinweis je Titel-ID, warum eine vorhandene Ausgabe nicht in den Verlauf
+/// übernommen wurde, z. B. Lücken in der Aufnahme.
+pub type Notes = HashMap<String, String>;
 
 const NOT_REPORTED: &str = "nicht gemeldet";
 
@@ -405,6 +411,46 @@ fn validate_outputs(outputs: &Outputs) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Ungültiger Status einer Aufgabenausgabe",
+        ));
+    }
+    Ok(())
+}
+
+pub fn notes_path() -> io::Result<PathBuf> {
+    Ok(output_folder::app_data_dir()?.join("task-output-notes.json"))
+}
+
+pub fn load_notes(path: &Path) -> io::Result<Notes> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let notes: Notes = serde_json::from_slice(&bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            validate_notes(&notes)?;
+            Ok(notes)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Notes::new()),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn save_notes(path: &Path, notes: &Notes) -> io::Result<()> {
+    validate_notes(notes)?;
+    let bytes = serde_json::to_vec(notes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    output_folder::atomic_write(path, &bytes)
+}
+
+fn validate_notes(notes: &Notes) -> io::Result<()> {
+    if notes.iter().any(|(id, note)| {
+        id.is_empty()
+            || id.len() > 64
+            || !id.chars().all(|c| c.is_ascii_alphanumeric())
+            || note.is_empty()
+            || note.len() > 2000
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Ungültiger Hinweis zu einer Aufgabenausgabe",
         ));
     }
     Ok(())

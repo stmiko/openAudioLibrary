@@ -31,6 +31,12 @@ jobs:
       # libopus wird beim Bauen ueber CMake uebersetzt.
       - name: CMake
         run: cmake --version
+      # check.ps1 braucht cargo-audit und cargo-deny.
+      - name: Pruefwerkzeuge
+        run: cargo install --locked cargo-audit cargo-deny
+      # Ohne bestandene Pruefung entsteht kein Paket.
+      - name: Codepruefung
+        run: ./check.ps1
       # package.ps1 baut die Release-EXE (C-Laufzeit eingebunden) nach app/dist.
       - name: Paket
         run: ./package.ps1
