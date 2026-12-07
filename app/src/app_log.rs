@@ -164,6 +164,10 @@ pub struct Logbook {
     pub area: Option<Area>,
     /// Anzeige folgt neuen Meldungen.
     pub follow: bool,
+    /// Zeit der letzten Bedienung (egui-Eingabezeit, Sekunden), solange
+    /// `follow` durch Blättern ausgeschaltet ist; `None`, wenn es an ist
+    /// oder von Hand ausgeschaltet wurde.
+    pub follow_paused_at: Option<f64>,
     /// Protokollfenster ist geöffnet.
     pub open: bool,
     /// Das Protokollfenster bleibt über normalen Fenstern.
@@ -180,6 +184,7 @@ impl Logbook {
             show_debug: true,
             area: None,
             follow: true,
+            follow_paused_at: None,
             open: false,
             pinned: false,
         }
@@ -292,13 +297,14 @@ pub fn utc_parts(utc_ms: u64) -> (u64, u64, u64, u64, u64, u64, u64) {
     )
 }
 
-/// Uhrzeit `hh:mm:ss.mmm` in UTC mit Zusatz `UTC`.
+/// Uhrzeit `HH:MM:SS.mmm` in UTC mit Zusatz `UTC`. Das Protokoll braucht
+/// die Millisekunden, um dicht aufeinander folgende Meldungen zu trennen.
 pub fn utc_clock(utc_ms: u64) -> String {
     let (_, _, _, hour, minute, second, millis) = utc_parts(utc_ms);
     format!("{hour:02}:{minute:02}:{second:02}.{millis:03} UTC")
 }
 
-/// Uhrzeit `hh:mm:ss.mmm` in der Zeitzone des Systems. Scheitert die
+/// Uhrzeit `HH:MM:SS.mmm` in der Zeitzone des Systems. Scheitert die
 /// Umrechnung, wird die UTC-Zeit mit Zusatz angezeigt.
 #[cfg(target_os = "windows")]
 pub fn local_clock(utc_ms: u64) -> String {
@@ -365,11 +371,11 @@ mod tests {
     #[test]
     fn utc_parts_match_known_dates() {
         assert_eq!(utc_parts(0), (1970, 1, 1, 0, 0, 0, 0));
-        // 29.02.2024 23:59:59.999 UTC
+        // 29-02-2024 23:59:59 UTC
         assert_eq!(utc_parts(1_709_251_199_999), (2024, 2, 29, 23, 59, 59, 999));
-        // 01.03.2024 00:00:00.000 UTC
+        // 01-03-2024 00:00:00 UTC
         assert_eq!(utc_parts(1_709_251_200_000), (2024, 3, 1, 0, 0, 0, 0));
-        // 31.12.2026 12:34:56.789 UTC
+        // 31-12-2026 12:34:56 UTC
         assert_eq!(
             utc_parts(1_798_720_496_789),
             (2026, 12, 31, 12, 34, 56, 789)

@@ -1,3 +1,7 @@
+# -OhnePruefung baut nur die Release-EXE, ohne check.ps1. Fuer schnelle
+# Probelaeufe; eine EXE zum Weitergeben wird immer mit Pruefung gebaut.
+param([switch]$OhnePruefung)
+
 $ErrorActionPreference = 'Stop'
 $buildLock = $null
 $buildTime = [System.Diagnostics.Stopwatch]::StartNew()
@@ -72,19 +76,18 @@ try {
         throw 'In [package] wurde keine Version im Format MAJOR.MINOR.PATCH gefunden.'
     }
 
-    $patch = [int]::Parse($version.Groups[3].Value)
-    if ($patch -eq [int]::MaxValue) {
-        throw 'Die Patch-Version kann nicht weiter erhoeht werden.'
-    }
-    $newVersion = '{0}.{1}.{2}' -f $version.Groups[1].Value, $version.Groups[2].Value, ($patch + 1)
+    # Die Version wird bis zum Release nicht erhoeht; jeder Bau ersetzt die
+    # Build-Datei derselben Version.
+    $newVersion = '{0}.{1}.{2}' -f $version.Groups[1].Value, $version.Groups[2].Value, $version.Groups[3].Value
     $outputPath = Join-Path $outputDir "openAudioLibrary-v$newVersion.exe"
-    if (Test-Path -LiteralPath $outputPath) {
-        throw "Die Build-Datei existiert bereits: $outputPath"
-    }
 
-    & powershell.exe -NoProfile -File (Join-Path $PSScriptRoot 'check.ps1')
-    if ($LASTEXITCODE -ne 0) {
-        throw 'Codepruefung fehlgeschlagen; Build und Versionsvergabe abgebrochen.'
+    if ($OhnePruefung) {
+        Write-Host 'Codepruefung uebersprungen (-OhnePruefung); die EXE ist ungeprueft.'
+    } else {
+        & powershell.exe -NoProfile -File (Join-Path $PSScriptRoot 'check.ps1')
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Codepruefung fehlgeschlagen; Build und Versionsvergabe abgebrochen.'
+        }
     }
 
     $closeTime = [System.Diagnostics.Stopwatch]::StartNew()
@@ -94,14 +97,8 @@ try {
         Write-Host ('App-Instanzen schliessen: {0:N2} s' -f $closeTime.Elapsed.TotalSeconds)
     }
 
-    $patchStart = $package.Index + $version.Groups[3].Index
-    $updated = $manifest.Remove($patchStart, $version.Groups[3].Length).Insert($patchStart, ($patch + 1).ToString())
-    [System.IO.File]::WriteAllText($manifestPath, $updated, [System.Text.UTF8Encoding]::new($false))
-    # Cargo.lock enthaelt die Version der App selbst. Nur dieser Eintrag wird
-    # nachgezogen; der Release-Bau mit --locked verlangt eine passende Datei.
-    & cargo update --workspace --offline --manifest-path $manifestPath
-    if ($LASTEXITCODE -ne 0) {
-        throw "Cargo.lock konnte nicht auf Version $newVersion gebracht werden. Die Version bleibt reserviert."
+    if (Test-Path -LiteralPath $outputPath) {
+        Remove-Item -LiteralPath $outputPath
     }
     Write-Host "Baue Version $newVersion ..."
 
@@ -109,7 +106,7 @@ try {
     # Release-Bau nach kleinen Aenderungen von etwa 20 s auf wenige Sekunden.
     & powershell.exe -NoProfile -File (Join-Path $PSScriptRoot 'package.ps1') -OutputPath $outputPath -Incremental
     if ($LASTEXITCODE -ne 0) {
-        throw "Release-Bau fehlgeschlagen. Die Version $newVersion bleibt reserviert."
+        throw "Release-Bau fehlgeschlagen."
     }
 } catch {
     [Console]::Error.WriteLine("Build-Fehler: $($_.Exception.Message)")

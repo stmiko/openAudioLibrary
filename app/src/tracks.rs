@@ -14,6 +14,13 @@ pub enum Message {
     },
     Add {
         track: Track,
+        /// Länge, wie die Seite sie in der Zeile des Titels anzeigt (`m:ss`),
+        /// falls dort eine steht.
+        #[serde(default)]
+        duration: Option<String>,
+        /// Playlist, wenn der Titel eine Zeile der geöffneten Playlist ist.
+        #[serde(default)]
+        playlist: Option<Playlist>,
     },
     NowPlaying {
         title: Option<String>,
@@ -54,6 +61,13 @@ pub enum Message {
         /// Nur für Playlist-Zeilen vorhanden; fehlt bei anderen Seiten.
         #[serde(default)]
         details: Vec<TrackDetails>,
+        /// Nur auf einer geöffneten Playlist vorhanden.
+        #[serde(default)]
+        playlist: Option<Playlist>,
+        /// Gezählter Seitenaufbau, nur wenn höchstens ein Titel gefunden
+        /// wurde; geht unverändert ins Protokoll.
+        #[serde(default)]
+        structure: Option<serde_json::Value>,
     },
     /// Coverbild eines Titels aus einer Seitenanalyse, als JPEG-Bytes.
     Cover {
@@ -62,6 +76,43 @@ pub enum Message {
         bytes: Vec<u8>,
     },
     OpenAnalysis,
+}
+
+/// Playlist, in der ein Titel vorgemerkt wird.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Playlist {
+    /// ID aus der Adresse `/user-playlists/<ID>`.
+    pub id: String,
+    /// Name, soweit die Seite ihn zeigt; Herkunft in `source`.
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Titel-IDs der Zeilen; nur in der Seitenanalyse.
+    #[serde(default)]
+    pub tracks: Vec<String>,
+}
+
+impl Playlist {
+    /// Name für den Unterordner: der gezeigte Name, sonst die ID. `None`,
+    /// wenn beides unbrauchbar ist.
+    pub fn folder_name(&self) -> Option<String> {
+        let usable = |text: &str| {
+            !text.trim().is_empty()
+                && text.chars().count() <= 200
+                && !text.chars().any(char::is_control)
+        };
+        let id_valid = self.id.len() <= 64
+            && self
+                .id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-');
+        match self.name.as_deref().map(str::trim) {
+            Some(name) if usable(name) => Some(name.to_owned()),
+            _ if id_valid && usable(&self.id) => Some(self.id.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// Zusatzangaben einer Playlist-Zeile für die Titelauswahl.
@@ -74,6 +125,9 @@ pub struct TrackDetails {
     pub album: Option<String>,
     #[serde(default)]
     pub duration: Option<String>,
+    /// Erscheinungsjahr aus dem Kopf einer Album-Seite, vier Ziffern.
+    #[serde(default)]
+    pub year: Option<String>,
 }
 
 impl TrackDetails {
@@ -95,11 +149,15 @@ impl TrackDetails {
                 })
         };
         let duration = self.duration.filter(|value| duration_form(value));
+        let year = self
+            .year
+            .filter(|value| value.len() == 4 && value.chars().all(|c| c.is_ascii_digit()));
         Some(Self {
             id: self.id,
             artist: text(self.artist),
             album: text(self.album),
             duration,
+            year,
         })
     }
 }
@@ -292,6 +350,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn playlist_folder_name_prefers_the_shown_name() {
+        let playlist = |name: Option<&str>, id: &str| Playlist {
+            id: id.into(),
+            name: name.map(str::to_owned),
+            ..Default::default()
+        };
+        let id = "340a73f0-6e69-4e35-9b46-a214242451ac";
+        assert_eq!(
+            playlist(Some(" Sommer "), id).folder_name().as_deref(),
+            Some("Sommer")
+        );
+        assert_eq!(playlist(None, id).folder_name().as_deref(), Some(id));
+        assert_eq!(playlist(Some("  "), id).folder_name().as_deref(), Some(id));
+        assert_eq!(playlist(None, "../x").folder_name(), None);
+        let message: Message = serde_json::from_str(
+            r#"{"type":"add","track":{"id":"B0A","title":"T"},"duration":null,"playlist":{"id":"abc","name":"Liste","source":"Kachel"}}"#,
+        )
+        .unwrap();
+        let Message::Add { playlist, .. } = message else {
+            panic!("Add erwartet");
+        };
+        assert_eq!(
+            playlist.and_then(|p| p.folder_name()).as_deref(),
+            Some("Liste")
+        );
+    }
+
+    #[test]
     fn analysis_result_carries_checked_details_and_covers() {
         let message: Message = serde_json::from_str(
             r#"{"type":"analysis_result","id":3,"tracks":[{"id":"B0A","title":"Eins"}],
@@ -302,6 +388,7 @@ mod tests {
             id,
             tracks,
             details,
+            ..
         } = message
         else {
             panic!("falscher Nachrichtentyp");
@@ -313,6 +400,7 @@ mod tests {
                 id: "B0A".into(),
                 artist: Some("Minuit Machine".into()),
                 album: Some("Infrarouge".into()),
+                year: None,
                 duration: Some("04:22".into()),
             })
         );
@@ -345,6 +433,7 @@ mod tests {
             id: id.into(),
             artist: None,
             album: Some(album.into()),
+            year: None,
             duration: Some(duration.into()),
         };
         assert_eq!(details("B0/A", "04:22", "A").checked(), None);
@@ -493,5 +582,20 @@ mod tests {
         assert!(
             serde_json::from_str::<Message>(&message.replace("clock_mismatch", "unknown")).is_err()
         );
+    }
+
+    #[test]
+    fn release_year_is_kept_only_as_four_digits() {
+        let year = |value: &str| {
+            serde_json::from_str::<TrackDetails>(&format!(r#"{{"id":"B0A","year":"{value}"}}"#))
+                .unwrap()
+                .checked()
+                .unwrap()
+                .year
+        };
+        assert_eq!(year("2012"), Some("2012".into()));
+        assert_eq!(year("12"), None);
+        assert_eq!(year("20x2"), None);
+        assert_eq!(year("04. MAI 2012"), None);
     }
 }

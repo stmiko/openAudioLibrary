@@ -12,18 +12,46 @@ use flacenc::{
     source::{Fill, FrameBuf},
 };
 use hound::{SampleFormat, WavReader};
+
+use crate::audio_tags::Tags;
 use tempfile::NamedTempFile;
 
 const BLOCK_FRAMES: usize = 4096;
 
+#[cfg(test)]
 pub fn convert_wav(input: &Path, output: &Path) -> io::Result<()> {
     let source = WavReader::open(input).map_err(wav_error)?;
     let frames = 0..source.duration();
     convert_wav_range(input, output, frames)
 }
 
+#[cfg(test)]
 /// Converts a nonempty PCM frame range (exclusive end) and verifies every sample.
 pub fn convert_wav_range(input: &Path, output: &Path, frames: Range<u32>) -> io::Result<()> {
+    convert_tagged(input, output, frames, &Tags::default())
+}
+
+/// Wie [`convert_wav_range`], ohne Bereich die ganze WAV; schreibt `tags` als
+/// Metadatenblöcke hinter `STREAMINFO`.
+pub fn convert_wav_tagged(
+    input: &Path,
+    output: &Path,
+    frames: Option<Range<u32>>,
+    tags: &Tags,
+) -> io::Result<()> {
+    let frames = match frames {
+        Some(frames) => frames,
+        None => 0..WavReader::open(input).map_err(wav_error)?.duration(),
+    };
+    convert_tagged(input, output, frames, tags)
+}
+
+fn convert_tagged(input: &Path, output: &Path, frames: Range<u32>, tags: &Tags) -> io::Result<()> {
+    let extra = if tags.is_empty() {
+        Vec::new()
+    } else {
+        crate::audio_tags::flac_blocks(tags)?
+    };
     let source = WavReader::open(input).map_err(wav_error)?;
     if frames.start >= frames.end || frames.end > source.duration() {
         return Err(io::Error::new(
@@ -37,7 +65,7 @@ pub fn convert_wav_range(input: &Path, output: &Path, frames: Range<u32>) -> io:
     let mut temporary = NamedTempFile::new_in(directory)?;
     let result = (|| {
         let mut writer = BufWriter::new(temporary.as_file_mut());
-        encode(source, &mut writer, frames.clone())?;
+        encode(source, &mut writer, frames.clone(), &extra)?;
         writer.flush()?;
         drop(writer);
         temporary.as_file().sync_all()
@@ -145,10 +173,13 @@ fn cleanup(error: io::Error, temporary: NamedTempFile) -> io::Error {
     }
 }
 
+/// `extra`: fertige Metadatenblöcke hinter `STREAMINFO`, der letzte mit
+/// gesetztem Endkennzeichen; leer für keine.
 fn encode<R: Read + Seek, W: Write>(
     mut source: WavReader<R>,
     output: &mut W,
     frames: Range<u32>,
+    extra: &[u8],
 ) -> io::Result<()> {
     let spec = source.spec();
     let channels = usize::from(spec.channels);
@@ -184,7 +215,17 @@ fn encode<R: Read + Seek, W: Write>(
     Stream::with_stream_info(info.clone())
         .write(&mut bytes)
         .map_err(flac_error)?;
-    output.write_all(bytes.as_slice())?;
+    let mut header = bytes.as_slice().to_vec();
+    if !extra.is_empty() {
+        // „fLaC“, dann der Kopf von STREAMINFO: Endkennzeichen löschen, weil
+        // weitere Blöcke folgen (RFC 9639, Abschnitt 8.1).
+        if header.get(..4) != Some(b"fLaC".as_slice()) || header.get(4) != Some(&0x80) {
+            return Err(flac_error("unerwarteter Stream-Kopf"));
+        }
+        header[4] = 0;
+        header.extend_from_slice(extra);
+    }
+    output.write_all(&header)?;
 
     let mut pcm = Vec::with_capacity(BLOCK_FRAMES * channels);
     let mut frame = FrameBuf::with_size(channels, BLOCK_FRAMES).map_err(flac_error)?;
@@ -316,7 +357,7 @@ mod tests {
             wav.finalize().unwrap();
             let mut temporary = NamedTempFile::new_in(dir.path()).unwrap();
             let wav = WavReader::open(&other).unwrap();
-            encode(wav, temporary.as_file_mut(), 0..4097).unwrap();
+            encode(wav, temporary.as_file_mut(), 0..4097, &[]).unwrap();
             let error = verify_and_publish(&source, &output, temporary, 0..4097).unwrap_err();
             assert!(error.to_string().contains("Audiodaten"));
             assert!(!output.exists());
@@ -340,6 +381,7 @@ mod tests {
             WavReader::open(&other).unwrap(),
             temporary.as_file_mut(),
             0..4097,
+            &[],
         )
         .unwrap();
         let error = verify_and_publish(&source, &output, temporary, 0..4097).unwrap_err();
@@ -353,6 +395,7 @@ mod tests {
                 WavReader::open(&source).unwrap(),
                 temporary.as_file_mut(),
                 0..4097,
+                &[],
             )
             .unwrap();
             temporary
@@ -368,7 +411,7 @@ mod tests {
 
         let mut temporary = NamedTempFile::new_in(dir.path()).unwrap();
         let wav = WavReader::open(&source).unwrap();
-        encode(wav, temporary.as_file_mut(), 0..4097).unwrap();
+        encode(wav, temporary.as_file_mut(), 0..4097, &[]).unwrap();
         let length = temporary.as_file().metadata().unwrap().len();
         temporary.as_file().set_len(length - 1).unwrap();
         assert!(verify_and_publish(&source, &output, temporary, 0..4097).is_err());
@@ -454,11 +497,57 @@ mod tests {
             WavReader::open(&other).unwrap(),
             temporary.as_file_mut(),
             1..4,
+            &[],
         )
         .unwrap();
         let error = verify_and_publish(&source, &output, temporary, 1..4).unwrap_err();
         assert!(error.to_string().contains("Audiodaten"));
         assert!(!output.exists());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn tagged_flac_keeps_the_audio_and_carries_the_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.wav");
+        let output = dir.path().join("output.flac");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
+        let samples: Vec<i16> = (0..9000).map(|i| (i as i16).wrapping_mul(613)).collect();
+        let mut writer = hound::WavWriter::create(&input, spec).unwrap();
+        for &sample in &samples {
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+        let mut cover = Vec::new();
+        image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut cover),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let tags = Tags {
+            title: Some("Titel".into()),
+            artist: Some("Künstler".into()),
+            album: Some("Album".into()),
+            cover: Some(cover),
+        };
+        convert_wav_tagged(&input, &output, Some(100..4100), &tags).unwrap();
+        let mut reader = claxon::FlacReader::open(&output).unwrap();
+        assert_eq!(reader.get_tag("TITLE").collect::<Vec<_>>(), ["Titel"]);
+        assert_eq!(reader.get_tag("ARTIST").collect::<Vec<_>>(), ["Künstler"]);
+        assert_eq!(reader.get_tag("ALBUM").collect::<Vec<_>>(), ["Album"]);
+        let decoded: Vec<_> = reader.samples().collect::<Result<_, _>>().unwrap();
+        assert!(decoded
+            .into_iter()
+            .eq(samples[200..8200].iter().map(|&s| i32::from(s))));
+        assert!(std::fs::read(&output)
+            .unwrap()
+            .windows(10)
+            .any(|w| w == b"image/jpeg"));
     }
 }

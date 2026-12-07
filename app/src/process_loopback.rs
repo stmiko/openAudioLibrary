@@ -23,6 +23,10 @@ pub fn browser_process_id(webview: &WebView) -> Result<u32, String> {
 pub struct CaptureResult {
     pub summary: crate::loopback::RecordingSummary,
     pub warning: Option<String>,
+    /// Ende (exklusiv, WAV-Frame) der letzten ergänzten Lücke, wenn die
+    /// Unterbrechung nur aus Lücken besteht. Bei Discontinuities ist die
+    /// Lage nicht bekannt und der Wert fehlt.
+    pub gaps_end: Option<u64>,
     pub incomplete: bool,
 }
 
@@ -154,6 +158,9 @@ pub fn checked_summary(summary: Summary, path: PathBuf) -> Result<CaptureResult,
             frames: summary.frames,
         },
         warning,
+        gaps_end: (summary.timeline.discontinuities == 0)
+            .then_some(summary.timeline.gap_span.map(|(_, end)| end))
+            .flatten(),
         incomplete: false,
     })
 }

@@ -22,6 +22,27 @@ pub struct Entry {
     pub frames: u64,
     pub sample_rate: u32,
     pub channels: u16,
+    /// Titel der Aufgabe, aus der die Aufnahme stammt; ältere Einträge und
+    /// manuelle Aufnahmen haben keinen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Beginn des Aufnahmeauftrags in Sekunden seit 1970 (UTC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_unix_seconds: Option<u64>,
+    /// Titel-ID der Aufgabe; damit lässt sich der Eintrag wieder vormerken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<String>,
+    /// Künstler und Album aus der Seitenanalyse, sofern bekannt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    /// Erscheinungsjahr aus der Seitenanalyse, sofern bekannt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<String>,
+    /// Hinweis zur Aufnahme, etwa ungeprüfte Titelgrenzen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// Datei des Eintrags im Verlaufsordner; wird beim Laden gesetzt.
     #[serde(skip)]
     pub file: PathBuf,
@@ -65,6 +86,13 @@ impl Entry {
             frames: summary.frames,
             sample_rate: summary.info.sample_rate,
             channels: summary.info.channels,
+            title: None,
+            started_unix_seconds: None,
+            track_id: None,
+            artist: None,
+            album: None,
+            year: None,
+            note: None,
             file: PathBuf::new(),
         };
         entry.validate()?;

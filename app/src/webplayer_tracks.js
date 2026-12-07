@@ -82,12 +82,19 @@
     target.addEventListener("pointerup", () => { target.style.filter = hovered; });
   }
 
+  // Der Knopf steht über dem Titel und überlappt ihn nur mit
+  // BUTTON_OVERLAP Pixeln, damit der Name lesbar bleibt. Die Überlappung
+  // muss bleiben: Verlässt der Zeiger den Bereich auf etwas anderes als den
+  // Knopf, verschwindet dieser.
+  const BUTTON_HEIGHT = 30;
+  const BUTTON_OVERLAP = 4;
   const button = document.createElement("button");
   button.type = "button";
   button.textContent = "+ Hinzufügen";
   button.setAttribute("aria-label", "Titel zur Aufgabenliste hinzufügen");
   Object.assign(button.style, {
-    position: "fixed", zIndex: "2147483647", display: "none", padding: "5px 12px",
+    position: "fixed", zIndex: "2147483647", display: "none", padding: "0 12px",
+    height: `${BUTTON_HEIGHT}px`, lineHeight: "16px", boxSizing: "border-box",
     border: "2px solid rgba(255,255,255,.85)", borderRadius: "20px",
     color: "white", font: "bold 13px sans-serif", cursor: "pointer",
     background: "linear-gradient(110deg, #159ad6, #6954e7, #e83db6)",
@@ -103,6 +110,8 @@
     width: "64px", height: "64px", borderRadius: "50%", cursor: "pointer", padding: "0"
   });
   styleAnalysisButton(analysisButton);
+  // Sichtbar nur bei eingeschalteter Erkennung (`__audioLibrarySetRecognition`).
+  analysisButton.style.display = "none";
   analysisButton.addEventListener("click", event => {
     event.preventDefault();
     event.stopPropagation();
@@ -115,6 +124,7 @@
 
   // Eigene Playlists haben Adressen der Form /user-playlists/<ID>. Andere
   // Playlist-Adressen sind nicht belegt und werden deshalb nicht erkannt.
+  const PLAYLIST_PATH = /^\/user-playlists\/([a-z0-9-]+)\/?$/i;
   function playlistId(anchor) {
     const url = new URL(anchor.href, location.href);
     const match = url.origin === location.origin && url.pathname.match(/^\/user-playlists\/([a-z0-9-]+)\/?$/i);
@@ -147,7 +157,7 @@
   }
   function checkPendingPlaylist() {
     if (!pendingPlaylist) return;
-    const match = (location.pathname || "").match(/^\/user-playlists\/([a-z0-9-]+)\/?$/i);
+    const match = (location.pathname || "").match(PLAYLIST_PATH);
     const onPlaylist = Boolean(match) && match[1] === pendingPlaylist.id;
     if (Date.now() > pendingPlaylist.until) {
       // Zeigt nach Ablauf, was bis dahin geladen ist; wer inzwischen eine
@@ -166,6 +176,66 @@
     } else {
       pendingCount = count;
     }
+  }
+
+  // Name einer Playlist für den Unterordner. Wo die Seite ihn zeigt, ist
+  // nicht gemessen: Genommen wird die einzige sichtbare Überschrift erster
+  // Ordnung, sonst der Text der Kachel, über die die Playlist geöffnet wurde.
+  // Die Quelle geht mit, damit das Protokoll sie zeigt.
+  const NAMES_KEY = "audioLibraryPlaylistNames";
+  function cleanName(text) {
+    const name = (text || "").replace(/\s+/g, " ").trim();
+    return name && name.length <= 200 ? name : null;
+  }
+  function rememberedNames() {
+    try {
+      const names = JSON.parse(sessionStorage.getItem(NAMES_KEY) || "{}");
+      return names && typeof names === "object" ? names : {};
+    } catch (error) {
+      return {};
+    }
+  }
+  function rememberName(id, name) {
+    if (!id || !name) return;
+    try {
+      const names = rememberedNames();
+      names[id] = name;
+      sessionStorage.setItem(NAMES_KEY, JSON.stringify(names));
+    } catch (error) {
+      // Ohne sessionStorage bleibt nur die Überschrift der Seite.
+    }
+  }
+  function allHeadings(root, result) {
+    root.querySelectorAll("h1").forEach(heading => result.push(heading));
+    root.querySelectorAll("*").forEach(element => {
+      if (element.shadowRoot) allHeadings(element.shadowRoot, result);
+    });
+  }
+  function playlistName(id) {
+    const headings = [];
+    allHeadings(document, headings);
+    const shown = headings
+      .filter(heading => heading.getClientRects().length)
+      .map(heading => cleanName(heading.textContent))
+      .filter(Boolean);
+    if (shown.length === 1) return { name: shown[0], source: "Überschrift" };
+    const remembered = cleanName(rememberedNames()[id]);
+    return remembered ? { name: remembered, source: "Kachel" } : null;
+  }
+  // Die geöffnete Playlist mit den Titel-IDs ihrer Zeilen, sonst null.
+  function currentPlaylist() {
+    const match = (location.pathname || "").match(PLAYLIST_PATH);
+    if (!match) return null;
+    const tracks = playlistRowTracks().map(track => track.id);
+    if (!tracks.length) return null;
+    const found = playlistName(match[1]);
+    return { id: match[1], name: found ? found.name : null, source: found ? found.source : null, tracks };
+  }
+  // Playlist eines Titels, wenn er eine Zeile der geöffneten Playlist ist.
+  function playlistOf(id) {
+    const playlist = currentPlaylist();
+    if (!playlist || !playlist.tracks.includes(id)) return null;
+    return { id: playlist.id, name: playlist.name, source: playlist.source };
   }
 
   function trackId(anchor) {
@@ -226,6 +296,7 @@
     return text && text.length <= 512 ? text : null;
   }
   function durationOf(row) {
+    if (!row || typeof row.querySelectorAll !== "function") return null;
     for (const element of row.querySelectorAll("*")) {
       if (element.children.length) continue;
       const text = (element.textContent || "").trim();
@@ -267,10 +338,118 @@
   function playlistRowTracks() {
     return playlistRows().map(row => row.track);
   }
+  // Songlisten eines Albums, gemessen am 07-12-2026 auf der Album-Seite
+  // (Zeile „ListItem,album-descriptive-row-item“) und auf einer Titelseite
+  // (Zeile „ListItem,track-detail-album-tracklist-track-<n>“). Direkt zur
+  // Zeile gehören Nummer, Titel und Dauer; Kennzeichen wie „HD“ liegen in einer
+  // eigenen „Box“. Die Titel-ID steht nur am Menüknopf
+  // „AlbumTrackEdge_ContextMenu“; er liegt nicht in der Zeile. Übernommen wird
+  // ein Titel nur, wenn der erste Vorfahr des Knopfs, der eine Zeile enthält,
+  // genau eine Zeile und genau einen Knopf umfasst und die Zeile genau einen
+  // Titeltext hat.
+  //
+  // Lage gemessen am 07-12-2026 auf der Album-Seite: Sechs Ebenen über dem
+  // Knopf liegt ein Element mit genau einer Zeile und genau einem Knopf; die
+  // Zeile steht dort direkt, der Knopf unter einem „ListItemStack“.
+  const EDGE_MENU = "AlbumTrackEdge_ContextMenu";
+  const EDGE_ROW = /^ListItem,(album-descriptive-row-item|track-detail-album-tracklist-track-\d+)$/;
+  const RELEASE_DATE = "[data-testid='PageHeaderMetadata_TertiaryBox_ReleaseDate']";
+  const TRACKLIST_ALBUM_INFO = "[data-testid='Box,track-detail-album-tracklist-album-info']";
+  const DURATION_TEXT = /^\d{1,2}:\d{2}(:\d{2})?$/;
+  const testidOfElement = element => (element && element.getAttribute && element.getAttribute("data-testid")) || "";
+  function parentAcrossShadow(node) {
+    const parent = node.parentNode;
+    return parent && parent.host && !parent.parentNode ? parent.host : node.parentElement;
+  }
+  function ownerTestid(element, row) {
+    let owner = element;
+    while (owner && owner !== row && !testidOfElement(owner)) {
+      owner = owner.parentElement;
+    }
+    return owner || null;
+  }
+  function yearIn(text) {
+    const match = (text || "").match(/\b(19|20)\d{2}\b/);
+    return match ? match[0] : null;
+  }
+  // Album-Seite: Datum im Seitenkopf („04. MAI 2012“).
+  function headerYear() {
+    const element = document.querySelector(RELEASE_DATE);
+    return element ? yearIn(element.textContent) : null;
+  }
+  // Titelseite: Der Seitenkopf nennt das Datum des Titels; die Songliste
+  // gehört zu einem Album mit eigenem Datum („31. Oktober 1986“) in ihrem
+  // Infokasten, neben einer Zeile mit ℗/©.
+  function tracklistYear() {
+    const box = document.querySelector(TRACKLIST_ALBUM_INFO);
+    if (!box) return null;
+    const dates = Array.from(box.querySelectorAll("*"))
+      .filter(element => element.children && !element.children.length)
+      .map(element => (element.textContent || "").replace(/\s+/g, " ").trim())
+      .filter(text => /^\d{1,2}\. \S+ (19|20)\d{2}$/.test(text));
+    return dates.length === 1 ? yearIn(dates[0]) : null;
+  }
+  function stackOf(menu) {
+    let node = menu;
+    for (let depth = 0; node && depth < 12; depth++) {
+      node = parentAcrossShadow(node);
+      if (testidOfElement(node) === "ListItemStack") return node;
+    }
+    return null;
+  }
+  // Erster Vorfahr des Knopfs, der eine Zeile enthält; nur gültig mit genau
+  // einer Zeile und genau einem Knopf darin.
+  function entryOf(menu) {
+    let node = menu;
+    for (let depth = 0; node && depth < 12; depth++) {
+      node = parentAcrossShadow(node);
+      if (!node || !node.querySelectorAll) return null;
+      const inside = [];
+      allElements(node, inside);
+      const rows = inside.filter(element => EDGE_ROW.test(testidOfElement(element)));
+      if (!rows.length) continue;
+      const menus = inside.filter(element => testidOfElement(element).includes(EDGE_MENU));
+      return rows.length === 1 && menus.length === 1 ? { row: rows[0] } : null;
+    }
+    return null;
+  }
+  function edgeRows() {
+    const elements = [];
+    allElements(document, elements);
+    const menus = elements.filter(element => testidOfElement(element).includes(EDGE_MENU) &&
+      /^[A-Z0-9]{10}$/.test(element.id || ""));
+    if (!menus.length) return [];
+    const years = { album: headerYear(), tracklist: tracklistYear() };
+    const result = [];
+    menus.forEach(menu => {
+      const entry = entryOf(menu);
+      if (!entry) return;
+      const row = entry.row;
+      const rowInner = [];
+      allElements(row, rowInner);
+      const own = rowInner
+        .filter(element => element.children && !element.children.length && ownerTestid(element, row) === row)
+        .map(element => (element.textContent || "").replace(/\s+/g, " ").trim())
+        .filter(text => text);
+      const titles = own.filter(text => !/^\d+$/.test(text) && !DURATION_TEXT.test(text));
+      if (titles.length !== 1 || titles[0].length > 1024) return;
+      const id = menu.id;
+      const year = testidOfElement(row).startsWith("ListItem,album-") ? years.album : years.tracklist;
+      result.push({
+        track: { id, title: titles[0] },
+        details: { id, duration: own.find(text => DURATION_TEXT.test(text)) || null, year },
+        cover: null
+      });
+    });
+    return result;
+  }
+  function listRows() {
+    return [...playlistRows(), ...edgeRows()];
+  }
   function collectTracks() {
     const anchors = [];
     allAnchors(document, anchors);
-    const rows = playlistRowTracks();
+    const rows = listRows().map(row => row.track);
     const found = [];
     anchors.forEach(anchor => {
       if (!anchor.getClientRects().length) return;
@@ -300,12 +479,67 @@
   }
   window.__audioLibrarySetRecognition = enabled => {
     recognitionEnabled = enabled === true;
+    analysisButton.style.display = recognitionEnabled ? "" : "none";
     if (recognitionEnabled) {
       scheduleDetect();
     } else {
       button.style.display = "none";
       window.ipc.postMessage(JSON.stringify({ type: "detected", tracks: [] }));
     }
+  };
+  // Während einer automatischen Aufnahme sperrt die App die Bedienung der
+  // Seite: Echte Klicks und Tasten erreichen den Webplayer nicht, damit kein
+  // anderer Titel startet. Blättern bleibt möglich, ebenso die eigenen Knöpfe
+  // zum Hinzufügen. Ausgelöste Klicks der App selbst (isTrusted false), etwa
+  // der Wiedergabestart, laufen weiter durch.
+  let pageLocked = false;
+  const lockBanner = document.createElement("div");
+  lockBanner.textContent = "Aufnahme läuft – der Webplayer ist gesperrt. Hinzufügen bleibt möglich.";
+  Object.assign(lockBanner.style, {
+    position: "fixed", zIndex: "2147483647", top: "0", left: "50%", transform: "translateX(-50%)",
+    display: "none", padding: "6px 14px", borderRadius: "0 0 8px 8px",
+    background: "rgba(196,43,28,.92)", color: "white", font: "bold 13px sans-serif",
+    pointerEvents: "none"
+  });
+  function ownControl(event) {
+    const path = event.composedPath();
+    return path.includes(button) || path.includes(analysisButton);
+  }
+  function blockWhileLocked(event) {
+    if (!pageLocked || !event.isTrusted || ownControl(event)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+  for (const type of ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick",
+    "auxclick", "contextmenu", "touchstart", "touchend", "keydown", "keypress", "keyup"]) {
+    window.addEventListener(type, blockWhileLocked, true);
+  }
+  // Nach dem Ende einer automatischen Aufnahme soll der Webplayer nicht von
+  // selbst weiterspielen. Wird die Sperre aufgehoben, hält die Seite jede neu
+  // startende Wiedergabe an, bis der Benutzer selbst klickt oder eine Taste
+  // drückt; danach spielt er wie gewohnt.
+  let holdPlayback = false;
+  function releaseHold(event) {
+    if (holdPlayback && !pageLocked && event.isTrusted && !ownControl(event)) holdPlayback = false;
+  }
+  function pauseWhileHeld(event) {
+    const element = event.target;
+    if (!holdPlayback || !element || typeof element.pause !== "function") return;
+    if (element.tagName !== "AUDIO" && element.tagName !== "VIDEO") return;
+    element.pause();
+  }
+  for (const type of ["pointerdown", "keydown"]) {
+    window.addEventListener(type, releaseHold, true);
+  }
+  for (const type of ["play", "playing"]) {
+    window.addEventListener(type, pauseWhileHeld, true);
+  }
+  window.__audioLibrarySetLocked = locked => {
+    const wasLocked = pageLocked;
+    pageLocked = locked === true;
+    if (pageLocked) holdPlayback = false;
+    else if (wasLocked) holdPlayback = true;
+    lockBanner.style.display = pageLocked ? "block" : "none";
   };
   // Coverbilder werden nach dem Ergebnis einzeln gelesen und gemeldet; ein
   // fehlendes Bild lässt die Zeile ohne Cover.
@@ -325,11 +559,170 @@
       }
     }
   }
+  // Findet die Analyse höchstens einen Titel, liegt die Liste der Seite in
+  // einer Form vor, die noch nicht gemessen ist. Für das Protokoll wird dann
+  // der Aufbau gezählt: Elemente, deren `id` die Form einer Titel-ID hat,
+  // gruppiert nach Tag, `data-testid` und Anfang des `aria-label`.
+  function allElements(root, result) {
+    root.querySelectorAll("*").forEach(element => {
+      result.push(element);
+      if (element.shadowRoot) allElements(element.shadowRoot, result);
+    });
+  }
+  function pageStructure() {
+    const elements = [];
+    allElements(document, elements);
+    const groups = new Map();
+    const testids = new Map();
+    elements.forEach(element => {
+      if (!element.getAttribute) return;
+      const testid = element.getAttribute("data-testid");
+      if (testid && /track|row|song|item/i.test(testid)) testids.set(testid, (testids.get(testid) || 0) + 1);
+      if (!/^[A-Z0-9]{10}$/.test(element.id || "")) return;
+      const label = (element.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim().slice(0, 40);
+      const key = [String(element.tagName || "").toLowerCase(), testid || "-", label || "-"].join(" | ");
+      groups.set(key, (groups.get(key) || 0) + 1);
+    });
+    // Textstücke mit einer Jahreszahl, mit der nächsten `data-testid`
+    // darüber: Daraus soll sich ablesen lassen, ob und wo die Seite ein
+    // Erscheinungsjahr zeigt.
+    const years = [];
+    elements.forEach(element => {
+      if (years.length >= 15 || element.children === undefined || element.children.length) return;
+      const text = (element.textContent || "").replace(/\s+/g, " ").trim();
+      if (!text || text.length > 80 || !/\b(19|20)\d{2}\b/.test(text)) return;
+      let owner = element;
+      let depth = 0;
+      while (owner && depth < 8 && !(owner.getAttribute && owner.getAttribute("data-testid"))) {
+        owner = owner.parentElement;
+        depth += 1;
+      }
+      const testid = owner && owner.getAttribute ? owner.getAttribute("data-testid") : null;
+      years.push(`${text} | ${testid || "-"}`);
+    });
+    // Inhalt der ersten drei Listenzeilen (`data-testid` beginnt mit
+    // „ListItem,“): Textstücke mit der nächsten `data-testid`, Kennungen in
+    // Titel-ID-Form und Links. Daran soll sich ablesen lassen, wo eine Zeile
+    // ihren Titel trägt.
+    const testidOf = (element, row) => {
+      let owner = element;
+      while (owner && owner !== row && !(owner.getAttribute && owner.getAttribute("data-testid"))) {
+        owner = owner.parentElement;
+      }
+      return owner && owner.getAttribute ? owner.getAttribute("data-testid") || "-" : "-";
+    };
+    const rows = elements
+      .filter(element => element.getAttribute && /^ListItem,/.test(element.getAttribute("data-testid") || ""))
+      .slice(0, 3)
+      .map(row => {
+        const inner = [];
+        allElements(row, inner);
+        return {
+          row: row.getAttribute("data-testid"),
+          texts: inner
+            .filter(element => element.children && !element.children.length)
+            .map(element => [(element.textContent || "").replace(/\s+/g, " ").trim(), element])
+            .filter(([text]) => text && text.length <= 120)
+            .slice(0, 12)
+            .map(([text, element]) => `${text} | ${testidOf(element, row)}`),
+          ids: inner
+            .filter(element => /^[A-Z0-9]{10}$/.test(element.id || ""))
+            .map(element => `${String(element.tagName || "").toLowerCase()} | ${element.id} | ${element.getAttribute("data-testid") || "-"}`),
+          links: inner
+            .filter(element => element.getAttribute && element.getAttribute("href"))
+            .slice(0, 8)
+            .map(element => `${element.getAttribute("href").split("?")[0]} | ${testidOf(element, row)}`)
+        };
+      });
+    // Vorfahren der ersten zwei Album-Menüknöpfe bis zur zehnten Stufe, über
+    // Shadow-Roots hinweg: zeigt, wo der Knopf zur Zeile steht.
+    const menuPaths = elements
+      .filter(element => testidOfElement(element).includes(EDGE_MENU))
+      .slice(0, 2)
+      .map(menu => {
+        const path = [];
+        let node = menu;
+        for (let depth = 0; node && depth < 10; depth++) {
+          const parent = node.parentNode;
+          node = parent && parent.host && !parent.parentNode ? parent.host : node.parentElement;
+          if (node && node.getAttribute) {
+            path.push(`${String(node.tagName || "").toLowerCase()}:${node.getAttribute("data-testid") || "-"}${parent && parent.host && !parent.parentNode ? " (Shadow-Host)" : ""}`);
+          }
+        }
+        const stack = stackOf(menu);
+        const inside = [];
+        if (stack) allElements(stack, inside);
+        const rows = inside.filter(element => /^ListItem,/.test(testidOfElement(element))).map(testidOfElement);
+        return `${path.join(" < ")} | Zeilen im ListItemStack: ${stack ? rows.join(", ") || "keine" : "kein Stapel"}`;
+      });
+    // Umgebung des ersten Album-Menüknopfs: vom Knopf aufwärts bis zum ersten
+    // Vorfahren, der auch eine Zeile „ListItem,…“ enthält. Gemeldet werden
+    // dessen Ebene, die Zahl der Zeilen und Knöpfe darunter, ihre Reihenfolge
+    // im Dokument (Z<n> = Zeile n, M = Knopf, die ersten 16) und die Wege vom
+    // Vorfahren hinab zur ersten Zeile und zum ersten Knopf.
+    const isRow = element => /^ListItem,/.test(testidOfElement(element));
+    const isMenu = element => testidOfElement(element).includes(EDGE_MENU);
+    const describe = node => `${String(node.tagName || "").toLowerCase()}:${testidOfElement(node) || "-"}`;
+    const pathDown = (ancestor, target) => {
+      const steps = [];
+      let node = target;
+      while (node && node !== ancestor && steps.length < 40) {
+        steps.unshift(describe(node));
+        node = parentAcrossShadow(node);
+      }
+      return node === ancestor ? steps.join(" > ") : "nicht erreichbar";
+    };
+    let menuContext = null;
+    const firstMenu = elements.find(isMenu);
+    if (firstMenu) {
+      let node = firstMenu;
+      for (let depth = 1; depth <= 40; depth++) {
+        node = parentAcrossShadow(node);
+        if (!node || !node.querySelectorAll) break;
+        const inside = [];
+        allElements(node, inside);
+        const rowsInside = inside.filter(isRow);
+        if (!rowsInside.length) continue;
+        const menusInside = inside.filter(isMenu);
+        menuContext = {
+          depth,
+          ancestor: describe(node),
+          rows: rowsInside.length,
+          menus: menusInside.length,
+          order: inside
+            .filter(element => isRow(element) || isMenu(element))
+            .slice(0, 16)
+            .map(element => (isRow(element) ? `Z${(testidOfElement(element).match(/(\d+)$/) || ["", ""])[1]}` : "M"))
+            .join(" "),
+          to_row: pathDown(node, rowsInside[0]),
+          to_menu: pathDown(node, firstMenu)
+        };
+        break;
+      }
+    }
+    const top = map => Array.from(map, ([key, count]) => `${key} ×${count}`).slice(0, 20);
+    const links = [];
+    allAnchors(document, links);
+    return {
+      menu_context: menuContext,
+      path: location.pathname.replace(/\/[^/]{8,}(?=\/|$)/g, "/<id>"),
+      track_links: links.length,
+      row_menus: playlistRows().length,
+      id_elements: top(groups),
+      testids: top(testids),
+      years,
+      rows,
+      menu_paths: menuPaths
+    };
+  }
   window.__audioLibraryAnalyze = id => {
-    const rows = playlistRows();
+    const rows = listRows();
     const result = { type: "analysis_result", id, tracks: collectTracks() };
+    if (result.tracks.length <= 1) result.structure = pageStructure();
     const details = rows.map(row => row.details).filter(Boolean);
     if (details.length) result.details = details;
+    const playlist = currentPlaylist();
+    if (playlist) result.playlist = playlist;
     window.ipc.postMessage(JSON.stringify(result));
     sendCovers(id, rows);
   };
@@ -560,7 +953,9 @@
     }
     if (!anchor) {
       active = undefined;
-      const playlist = findPlaylist(path);
+      // Gesperrt öffnet der Knopf keine Playlist: Das wäre ein Seitenwechsel
+      // mitten in der Aufnahme.
+      const playlist = pageLocked ? null : findPlaylist(path);
       activePlaylist = playlist && playlist.anchor;
       activeRegion = playlist && playlist.region;
       if (!playlist) {
@@ -587,7 +982,9 @@
     button.setAttribute("aria-label", label);
     const rect = region.getBoundingClientRect();
     button.style.left = `${Math.max(0, Math.min(rect.left, innerWidth - 120))}px`;
-    button.style.top = `${Math.max(0, rect.top)}px`;
+    const above = rect.top - BUTTON_HEIGHT + BUTTON_OVERLAP;
+    // Ohne Platz darüber, etwa in der obersten Zeile, bleibt er am Bereich.
+    button.style.top = `${Math.max(0, above >= 0 ? above : rect.top)}px`;
     button.style.display = "block";
   }
   // Eine Playlist-Kachel: der Link selbst oder ein kleiner Bereich, dessen
@@ -620,11 +1017,15 @@
     event.preventDefault();
     event.stopPropagation();
     if (active) {
-      window.ipc.postMessage(JSON.stringify({ type: "add", track: active }));
+      window.ipc.postMessage(JSON.stringify({
+        type: "add", track: active, duration: durationOf(activeRegion), playlist: playlistOf(active.id)
+      }));
     } else if (activePlaylist) {
       // Öffnet die Playlist über ihren eigenen Link, damit der Webplayer
       // selbst navigiert; die Auswahl folgt, sobald die Titel geladen sind.
-      storePending({ id: playlistId(activePlaylist), until: Date.now() + PLAYLIST_WAIT_MS });
+      const id = playlistId(activePlaylist);
+      rememberName(id, cleanName(activePlaylist.innerText) || cleanName(activePlaylist.getAttribute("aria-label")));
+      storePending({ id, until: Date.now() + PLAYLIST_WAIT_MS });
       activePlaylist.click();
     }
     button.style.display = "none";
@@ -632,6 +1033,7 @@
   function start() {
     document.body.appendChild(button);
     document.body.appendChild(analysisButton);
+    document.body.appendChild(lockBanner);
     new MutationObserver(scheduleDetect).observe(document.body, { childList: true, subtree: true });
     window.ipc.postMessage(JSON.stringify({ type: "recognition_ready" }));
     reportNowPlaying();

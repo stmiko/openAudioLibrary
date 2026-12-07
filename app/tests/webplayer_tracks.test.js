@@ -13,7 +13,13 @@ function setup(hostname = "music.amazon.de", isTop = true, reducedMotion = false
   const anchors = [];
   const currentTracks = [];
   const rowMenus = [];
+  const headings = [];
+  const pageElements = [];
+  const albumRows = [];
+  const releaseDate = { element: null };
+  const selected = {};
   const documentEvents = {};
+  const windowEvents = {};
   let now = 0;
   class Element {}
   class HTMLAnchorElement extends Element {}
@@ -39,10 +45,20 @@ function setup(hostname = "music.amazon.de", isTop = true, reducedMotion = false
       if (selector === "a[href*='/tracks/']") return anchors;
       if (selector === 'a[data-testid="MiniPlayer_Title"]') return currentTracks;
       if (selector === "button[data-testid*='PlaylistTrack_ContextMenu']") return rowMenus;
+      if (selector === "h1") return headings;
+      if (selector === "*") return pageElements;
+      if (selector === "[data-testid='ListItem,album-descriptive-row-item']") return albumRows;
       return [];
+    },
+    querySelector(selector) {
+      if (selector === "[data-testid='PageHeaderMetadata_TertiaryBox_ReleaseDate']") return releaseDate.element;
+      return selected[selector] || null;
     }
   };
-  const window = { ipc: { postMessage: value => messages.push(JSON.parse(value)) } };
+  const window = {
+    ipc: { postMessage: value => messages.push(JSON.parse(value)) },
+    addEventListener(name, callback) { (windowEvents[name] ||= []).push(callback); }
+  };
   window.top = isTop ? window : {};
   const location = { protocol: "https:", hostname, origin: `https://${hostname}`, href: `https://${hostname}/`, pathname: "/" };
   const context = {
@@ -57,13 +73,13 @@ function setup(hostname = "music.amazon.de", isTop = true, reducedMotion = false
     matchMedia: query => ({ matches: reducedMotion && query === "(prefers-reduced-motion: reduce)" })
   };
   vm.runInNewContext(script, Object.assign(context, globals));
-  return { elements, messages, window, location, media, intervals, anchors, currentTracks, rowMenus, documentEvents, Element, HTMLAnchorElement,
+  return { elements, messages, window, location, media, intervals, anchors, currentTracks, rowMenus, headings, pageElements, albumRows, releaseDate, selected, documentEvents, windowEvents, Element, HTMLAnchorElement,
     advance: milliseconds => { now += milliseconds; } };
 }
 
 for (const state of [false, true]) {
   const { elements, messages, window } = setup();
-  assert.equal(elements.length, 2);
+  assert.equal(elements.length, 3);
   const analysis = elements.find(element => element["aria-label"] === "Seite analysieren und Titel auswählen");
   assert.ok(analysis);
   assert.equal(analysis.style.position, "fixed");
@@ -81,7 +97,9 @@ for (const state of [false, true]) {
   assert.ok(breathe.options.duration >= 6000);
   analysis.events.mouseleave();
   assert.equal(drift.playbackRate, 1);
+  assert.equal(analysis.style.display, "none", "ohne Erkennung kein „+“");
   window.__audioLibrarySetRecognition(state);
+  assert.equal(analysis.style.display, state ? "" : "none");
   messages.length = 0;
   let prevented = false;
   let stopped = false;
@@ -92,7 +110,10 @@ for (const state of [false, true]) {
   assert.ok(prevented && stopped);
   assert.deepEqual(messages, [{ type: "open_analysis" }]);
   window.__audioLibraryAnalyze(37);
-  assert.deepEqual(messages[1], { type: "analysis_result", id: 37, tracks: [] });
+  assert.deepEqual(messages[1], {
+    type: "analysis_result", id: 37, tracks: [],
+    structure: { path: "/", track_links: 0, row_menus: 0, id_elements: [], testids: [], years: [], rows: [], menu_paths: [], menu_context: null }
+  });
 }
 
 {
@@ -512,6 +533,9 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   );
   messages.length = 0;
   window.__audioLibraryAnalyze(42);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].structure.track_links, anchors.length);
+  delete messages[0].structure;
   assert.deepEqual(messages, [{
     type: "analysis_result", id: 42, tracks: [{ id: "A1", title: "Testtitel" }]
   }]);
@@ -521,7 +545,7 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   assert.equal(addButton.style.display, "block");
   messages.length = 0;
   addButton.events.click({ preventDefault() {}, stopPropagation() {} });
-  assert.deepEqual(messages, [{ type: "add", track: { id: "A1", title: "Testtitel" } }]);
+  assert.deepEqual(messages, [{ type: "add", track: { id: "A1", title: "Testtitel" }, duration: null, playlist: null }]);
   documentEvents.pointerover({ composedPath: () => [anchors[1]] });
   documentEvents.pointerover({ composedPath: () => [anchors[2]] });
   assert.equal(addButton.style.display, "none");
@@ -536,25 +560,28 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   const { elements, messages, window, anchors, documentEvents, Element, HTMLAnchorElement } = setup();
   const link = (id, title) => Object.assign(new HTMLAnchorElement(), {
     href: `https://music.amazon.de/tracks/${id}`, innerText: title, textContent: title,
-    getAttribute: () => null, getClientRects: () => [1],
+    getAttribute: () => null, getClientRects: () => [1], children: [],
     getBoundingClientRect: () => ({ left: 20, top: 220, width: 120, height: 20 })
   });
+  // Länge wie in einer Titelzeile: ein Blattelement mit „m:ss“.
+  const lengthCell = { children: [], textContent: " 5:00 " };
   const coverLink = link("A1", "");
   const titleLink = link("A1", "Testtitel");
   const otherLink = link("B2", "Anderer Titel");
   anchors.push(coverLink, titleLink, otherLink);
   const region = links => Object.assign(new Element(), {
     getBoundingClientRect: () => ({ left: 10, top: 20, width: 180, height: 260 }),
-    querySelectorAll: () => links
+    querySelectorAll: selector => selector === "*" ? [...links, lengthCell] : links
   });
   const addButton = elements.find(element => element["aria-label"] === "Titel zur Aufgabenliste hinzufügen");
   window.__audioLibrarySetRecognition(true);
   documentEvents.pointerover({ composedPath: () => [region([coverLink, titleLink])] });
   assert.equal(addButton.style.display, "block");
+  // Kein Platz über dem Bereich: Der Knopf bleibt an dessen Oberkante.
   assert.equal(addButton.style.top, "20px");
   messages.length = 0;
   addButton.events.click({ preventDefault() {}, stopPropagation() {} });
-  assert.deepEqual(messages, [{ type: "add", track: { id: "A1", title: "Testtitel" } }]);
+  assert.deepEqual(messages, [{ type: "add", track: { id: "A1", title: "Testtitel" }, duration: "5:00", playlist: null }]);
   documentEvents.pointerover({ composedPath: () => [region([titleLink, otherLink])] });
   assert.equal(addButton.style.display, "none");
   window.__audioLibrarySetRecognition(false);
@@ -596,6 +623,12 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   const check = intervals.at(-1);
   window.__audioLibrarySetRecognition(true);
 
+  // Während der Sperre kein Playlist-Knopf, sonst wechselte die Seite.
+  window.__audioLibrarySetLocked(true);
+  documentEvents.pointerover({ composedPath: () => [tile([playlistLink("340a73f0-6e69-4e35-9b46-a214242451ac"), playlistLink("340a73f0-6e69-4e35-9b46-a214242451ac")])] });
+  assert.equal(addButton.style.display, "none");
+  window.__audioLibrarySetLocked(false);
+
   documentEvents.pointerover({ composedPath: () => [tile([playlistLink("340a73f0-6e69-4e35-9b46-a214242451ac"), playlistLink("340a73f0-6e69-4e35-9b46-a214242451ac")])] });
   assert.equal(addButton.style.display, "block");
   assert.equal(addButton.textContent, "+ Playlist");
@@ -635,7 +668,7 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   assert.equal(addButton.textContent, "+ Hinzufügen");
   messages.length = 0;
   addButton.events.click({ preventDefault() {}, stopPropagation() {} });
-  assert.deepEqual(messages, [{ type: "add", track: { id: "A1", title: "Eins" } }]);
+  assert.deepEqual(messages, [{ type: "add", track: { id: "A1", title: "Eins" }, duration: null, playlist: null }]);
   assert.equal(opened, 1);
 }
 
@@ -659,7 +692,8 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   documentEvents.pointerover({ composedPath: () => [inner, inner, inner, tile] });
   assert.equal(addButton.style.display, "block");
   assert.equal(addButton.textContent, "+ Playlist");
-  assert.equal(addButton.style.top, "60px");
+  // Über dem Bereich, 4 px Überlappung bei 30 px Knopfhöhe.
+  assert.equal(addButton.style.top, "34px");
 }
 
 // Medienereignisse fürs Protokoll: jedes Ereignis außer timeupdate, dieses
@@ -819,6 +853,249 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   process.exitCode = 1;
 });
 
+// Playlist für Unterordner: Die Seitenanalyse einer geöffneten Playlist
+// meldet ID, Name und die Titel-IDs ihrer Zeilen. Der Name kommt aus der
+// einzigen sichtbaren Überschrift, sonst aus der geöffneten Kachel.
+{
+  const store = new Map();
+  const sessionStorage = {
+    getItem: key => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => store.set(key, String(value)),
+    removeItem: key => store.delete(key)
+  };
+  const { elements, messages, window, location, rowMenus, headings, documentEvents, HTMLAnchorElement } =
+    setup("music.amazon.de", true, false, { sessionStorage });
+  const rowMenu = (id, label) => ({ id, getAttribute: name => (name === "aria-label" ? label : null) });
+  const id = "340a73f0-6e69-4e35-9b46-a214242451ac";
+  // Außerhalb einer Playlist: keine Angabe.
+  rowMenus.push(rowMenu("B0AAAAAAA1", "Weitere Optionen für Eins"));
+  messages.length = 0;
+  window.__audioLibraryAnalyze(1);
+  assert.equal(messages[0].playlist, undefined);
+  // Playlist ohne Überschrift und ohne Kachel: nur die ID.
+  location.pathname = `/user-playlists/${id}`;
+  messages.length = 0;
+  window.__audioLibraryAnalyze(2);
+  assert.deepEqual(messages[0].playlist, { id, name: null, source: null, tracks: ["B0AAAAAAA1"] });
+  // Über die Kachel geöffnet: deren Text.
+  const addButton = elements.find(element => element["aria-label"] === "Titel zur Aufgabenliste hinzufügen");
+  window.__audioLibrarySetRecognition(true);
+  const tile = Object.assign(new HTMLAnchorElement(), {
+    href: `https://music.amazon.de/user-playlists/${id}`, innerText: " Sommer\n Mix ",
+    getAttribute: () => null, getClientRects: () => [1],
+    getBoundingClientRect: () => ({ left: 50, top: 60, width: 197, height: 197 }),
+    querySelectorAll: () => [],
+    click() {}
+  });
+  documentEvents.pointerover({ composedPath: () => [tile] });
+  addButton.events.click({ preventDefault() {}, stopPropagation() {} });
+  messages.length = 0;
+  window.__audioLibraryAnalyze(3);
+  assert.deepEqual(messages[0].playlist, { id, name: "Sommer Mix", source: "Kachel", tracks: ["B0AAAAAAA1"] });
+  // Eine sichtbare Überschrift hat Vorrang; zwei sind nicht eindeutig.
+  headings.push({ textContent: "  Meine  Liste ", getClientRects: () => [1] });
+  headings.push({ textContent: "Verborgen", getClientRects: () => [] });
+  messages.length = 0;
+  window.__audioLibraryAnalyze(4);
+  assert.equal(messages[0].playlist.name, "Meine Liste");
+  assert.equal(messages[0].playlist.source, "Überschrift");
+  headings.push({ textContent: "Zweite", getClientRects: () => [1] });
+  messages.length = 0;
+  window.__audioLibraryAnalyze(5);
+  assert.equal(messages[0].playlist.source, "Kachel");
+}
+
 assert.equal(setup("example.com").elements.length, 0);
 assert.equal(setup("music.amazon.de", false).elements.length, 0);
 console.log("Webplayer-Analyse-Button: Tests bestanden.");
+
+// Sperre während einer Aufnahme: echte Klicks und Tasten werden abgefangen,
+// eigene Knöpfe und Klicks der App selbst nicht; das Band zeigt den Zustand.
+{
+  const { elements, window, windowEvents } = setup();
+  const banner = elements.find(element => /gesperrt/.test(element.textContent || ""));
+  assert.ok(banner);
+  assert.equal(banner.style.display, "none");
+  assert.equal(banner.style.pointerEvents, "none");
+  const addButton = elements.find(element => element["aria-label"] === "Titel zur Aufgabenliste hinzufügen");
+  const fire = (type, { trusted = true, path = [] } = {}) => {
+    let blocked = false;
+    const event = {
+      type, isTrusted: trusted, composedPath: () => path,
+      preventDefault() { blocked = true; }, stopImmediatePropagation() {}
+    };
+    for (const callback of windowEvents[type] || []) callback(event);
+    return blocked;
+  };
+  for (const type of ["click", "pointerdown", "keydown", "dblclick"]) {
+    assert.ok(windowEvents[type], type);
+  }
+  assert.equal(windowEvents.wheel, undefined);
+  assert.equal(fire("click"), false);
+  window.__audioLibrarySetLocked(true);
+  assert.equal(banner.style.display, "block");
+  assert.equal(fire("click"), true);
+  assert.equal(fire("keydown"), true);
+  assert.equal(fire("click", { trusted: false }), false);
+  assert.equal(fire("click", { path: [addButton] }), false);
+  window.__audioLibrarySetLocked(false);
+  assert.equal(banner.style.display, "none");
+  assert.equal(fire("click"), false);
+}
+
+// Findet die Analyse höchstens einen Titel, meldet sie den Seitenaufbau:
+// Elemente mit Titel-ID-förmiger `id`, gruppiert, und passende `data-testid`.
+{
+  const { messages, window, location, pageElements } = setup();
+  location.pathname = "/albums/B0ALBUM001";
+  const element = (id, testid, label) => ({
+    id, tagName: "BUTTON",
+    getAttribute: name => (name === "data-testid" ? testid : name === "aria-label" ? label : null)
+  });
+  pageElements.push(
+    element("B0AAAAAAA1", "IconButton,AlbumTrack_Menu", "Weitere Optionen für Eins"),
+    element("B0AAAAAAA2", "IconButton,AlbumTrack_Menu", "Weitere Optionen für Eins"),
+    element("kein-titel", "TrackRow", null),
+    { children: [], textContent: " 23. März 2018 ", getAttribute: () => null,
+      parentElement: { getAttribute: name => (name === "data-testid" ? "AlbumHeader_Date" : null) } },
+    { children: [], textContent: "Track 7 von 12", getAttribute: () => null, parentElement: null }
+  );
+  const row = { getAttribute: name => (name === "data-testid" ? "ListItem,tracklist-track-0" : null) };
+  const titleText = { children: [], textContent: " Eins ", getAttribute: () => null, parentElement: row };
+  const link = { children: [], textContent: "", parentElement: row,
+    getAttribute: name => (name === "href" ? "/albums/B0ALBUM001?trackAsin=B0AAAAAAA1" : null) };
+  const menu = element("B0AAAAAAA1", "IconButton,AlbumTrackEdge_ContextMenu", "Menü wird aufgerufen");
+  menu.children = [];
+  menu.parentElement = row;
+  row.querySelectorAll = () => [titleText, link, menu];
+  pageElements.push(row);
+  messages.length = 0;
+  window.__audioLibraryAnalyze(5);
+  assert.deepEqual(messages[0].structure, {
+    path: "/albums/<id>",
+    track_links: 0,
+    row_menus: 0,
+    id_elements: ["button | IconButton,AlbumTrack_Menu | Weitere Optionen für Eins ×2"],
+    testids: ["IconButton,AlbumTrack_Menu ×2", "TrackRow ×1", "ListItem,tracklist-track-0 ×1"],
+    years: ["23. März 2018 | AlbumHeader_Date"],
+    rows: [{
+      row: "ListItem,tracklist-track-0",
+      texts: ["Eins | ListItem,tracklist-track-0"],
+      ids: ["button | B0AAAAAAA1 | IconButton,AlbumTrackEdge_ContextMenu"],
+      links: ["/albums/B0ALBUM001 | ListItem,tracklist-track-0"]
+    }],
+    menu_paths: [],
+    menu_context: null
+  });
+}
+
+// Songlisten eines Albums, Aufbau wie gemessen: Ein Eintrag enthält die
+// Zeile direkt und den Menüknopf unter „ListItemStack“. Titel und Dauer kommen
+// aus der Zeile, die Titel-ID vom Knopf. Auf der Album-Seite gilt das Jahr aus
+// dem Seitenkopf, auf einer Titelseite das Datum im Infokasten der Songliste.
+// Einträge ohne genau eine Zeile und Zeilen ohne eindeutigen Titel bleiben weg.
+{
+  const { messages, window, pageElements, releaseDate, selected } = setup();
+  const testid = value => name => (name === "data-testid" ? value : null);
+  const leaf = (text, parent) => ({ children: [], textContent: text, getAttribute: () => null, parentElement: parent });
+  const node = (value, parent) => ({ children: [{}], getAttribute: testid(value), parentElement: parent, querySelectorAll: () => [] });
+  const entry = (id, rowTestid, texts, extraRow = false) => {
+    const outer = node(null, null);
+    const row = node(rowTestid, outer);
+    const box = node("Box", row);
+    const own = texts.map(text => leaf(text, row));
+    row.querySelectorAll = () => [...own, box, leaf("HD", box)];
+    const stack = node("ListItemStack", outer);
+    const inner = node(null, stack);
+    const overflow = node("OverflowMenu_Menu", inner);
+    const wrap = node(null, node(null, overflow));
+    const menu = { id, children: [], textContent: "", getAttribute: testid("IconButton,AlbumTrackEdge_ContextMenu"), parentElement: wrap };
+    stack.querySelectorAll = () => [inner, overflow, wrap, menu];
+    const rows = extraRow ? [row, { ...row }] : [row];
+    outer.querySelectorAll = () => [...rows, ...own, box, stack, inner, overflow, wrap, menu];
+    pageElements.push(menu);
+  };
+  entry("B0AAAAAAA1", "ListItem,album-descriptive-row-item", ["1", "Drei Kreuze (Dass wir hier sind)", "01:27"]);
+  entry("B0AAAAAAA2", "ListItem,album-descriptive-row-item", ["2", "Ballast der Republik", "02:39"]);
+  entry("B0AAAAAAA3", "ListItem,album-descriptive-row-item", ["3", "Zwei", "Titel", "04:28"]);
+  entry("B0AAAAAAA4", "ListItem,album-descriptive-row-item", ["4", "Doppelt", "03:04"], true);
+  entry("B0AAAAAAA5", "ListItem,track-detail-album-tracklist-track-0", ["1", "Fast As A Shark (Remixed)", "03:54"]);
+  releaseDate.element = { textContent: "04. MAI 2012" };
+  const infoBox = { querySelectorAll: () => [
+    leaf("31. Oktober 1986", null),
+    leaf("℗ This Compilation 1986 Universal Music GmbH © 2018 Universal Music GmbH", null)
+  ] };
+  selected["[data-testid='Box,track-detail-album-tracklist-album-info']"] = infoBox;
+  messages.length = 0;
+  window.__audioLibraryAnalyze(8);
+  assert.deepEqual(messages[0].tracks, [
+    { id: "B0AAAAAAA1", title: "Drei Kreuze (Dass wir hier sind)" },
+    { id: "B0AAAAAAA2", title: "Ballast der Republik" },
+    { id: "B0AAAAAAA5", title: "Fast As A Shark (Remixed)" }
+  ]);
+  assert.deepEqual(messages[0].details, [
+    { id: "B0AAAAAAA1", duration: "01:27", year: "2012" },
+    { id: "B0AAAAAAA2", duration: "02:39", year: "2012" },
+    { id: "B0AAAAAAA5", duration: "03:54", year: "1986" }
+  ]);
+  assert.equal(messages[0].structure, undefined);
+}
+
+// Umgebung des ersten Album-Menüknopfs: erster Vorfahr mit einer Zeile, die
+// Zahl der Zeilen und Knöpfe darunter, ihre Reihenfolge und beide Wege.
+{
+  const { messages, window, pageElements } = setup();
+  const testid = value => name => (name === "data-testid" ? value : null);
+  const list = { tagName: "DIV", getAttribute: testid("Box"), children: [{}] };
+  const stack = { tagName: "DIV", getAttribute: testid("ListItemStack"), children: [{}], parentElement: list,
+    querySelectorAll: () => [] };
+  const menu = { tagName: "BUTTON", id: "B0AAAAAAA1", children: [], getAttribute: testid("IconButton,AlbumTrackEdge_ContextMenu"), parentElement: stack };
+  stack.querySelectorAll = () => [menu];
+  const row = { tagName: "DIV", getAttribute: testid("ListItem,track-detail-album-tracklist-track-0"), children: [{}], parentElement: list,
+    querySelectorAll: () => [] };
+  list.querySelectorAll = () => [row, stack, menu];
+  pageElements.push(menu);
+  messages.length = 0;
+  window.__audioLibraryAnalyze(9);
+  assert.deepEqual(messages[0].structure.menu_context, {
+    depth: 2,
+    ancestor: "div:Box",
+    rows: 1,
+    menus: 1,
+    order: "Z0 M",
+    to_row: "div:ListItem,track-detail-album-tracklist-track-0",
+    to_menu: "div:ListItemStack > button:IconButton,AlbumTrackEdge_ContextMenu"
+  });
+}
+
+// Nach dem Ende einer Aufnahme hält die Seite neu startende Wiedergaben an,
+// bis der Benutzer selbst klickt oder eine Taste drückt. Ohne vorherige
+// Sperre (etwa beim Laden) wird nichts angehalten.
+{
+  const { window, windowEvents } = setup();
+  const media = () => ({ tagName: "AUDIO", paused: false, pause() { this.paused = true; } });
+  const fire = (type, init) => {
+    const event = { type, isTrusted: true, composedPath: () => [], preventDefault() {}, stopImmediatePropagation() {}, ...init };
+    for (const callback of windowEvents[type] || []) callback(event);
+  };
+  window.__audioLibrarySetLocked(false);
+  let element = media();
+  fire("play", { target: element });
+  assert.equal(element.paused, false);
+  window.__audioLibrarySetLocked(true);
+  element = media();
+  fire("play", { target: element });
+  assert.equal(element.paused, false, "während der Aufnahme spielt die App selbst");
+  window.__audioLibrarySetLocked(false);
+  element = media();
+  fire("play", { target: element });
+  assert.equal(element.paused, true, "nach der Aufnahme wird angehalten");
+  fire("pointerdown", { isTrusted: false });
+  element = media();
+  fire("playing", { target: element });
+  assert.equal(element.paused, true, "Klicks der App heben das Halten nicht auf");
+  fire("pointerdown");
+  element = media();
+  fire("play", { target: element });
+  assert.equal(element.paused, false, "nach einem echten Klick spielt der Webplayer");
+}

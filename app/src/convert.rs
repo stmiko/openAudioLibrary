@@ -6,7 +6,7 @@
 //! überschrieben. Das Original bleibt erhalten, bis der Benutzer es nach
 //! der Umwandlung ausdrücklich löscht.
 
-use crate::{app_log, flac, history_store};
+use crate::{app_log, audio_tags, flac, history_store};
 use std::{
     fs::File,
     io::{self, BufReader, BufWriter, Write},
@@ -410,21 +410,32 @@ struct VorbisSink {
 }
 
 impl VorbisSink {
-    fn new(file: File, info: &SourceInfo, serial: i32) -> io::Result<Self> {
+    fn new(
+        file: File,
+        info: &SourceInfo,
+        serial: i32,
+        tags: &audio_tags::Tags,
+    ) -> io::Result<Self> {
         let rate = NonZeroU32::new(info.rate).ok_or_else(|| invalid("Abtastrate 0"))?;
         let channels =
             NonZeroU8::new(info.channels as u8).ok_or_else(|| invalid("Keine Kanäle"))?;
-        let encoder = vorbis_rs::VorbisEncoderBuilder::new_with_serial(
+        let mut builder = vorbis_rs::VorbisEncoderBuilder::new_with_serial(
             rate,
             channels,
             BufWriter::new(file),
             serial,
-        )
-        .bitrate_management_strategy(vorbis_rs::VorbisBitrateManagementStrategy::QualityVbr {
-            target_quality: 0.6,
-        })
-        .build()
-        .map_err(|error| invalid(error.to_string()))?;
+        );
+        builder.bitrate_management_strategy(
+            vorbis_rs::VorbisBitrateManagementStrategy::QualityVbr {
+                target_quality: 0.6,
+            },
+        );
+        builder
+            .comment_tags(audio_tags::vorbis_comments(tags, true)?)
+            .map_err(|error| invalid(error.to_string()))?;
+        let encoder = builder
+            .build()
+            .map_err(|error| invalid(error.to_string()))?;
         Ok(Self {
             encoder,
             channels: usize::from(info.channels),
@@ -476,7 +487,12 @@ struct OpusSink {
 const OPUS_FRAME: usize = 960;
 
 impl OpusSink {
-    fn new(file: File, info: &SourceInfo, serial: u32) -> io::Result<Self> {
+    fn new(
+        file: File,
+        info: &SourceInfo,
+        serial: u32,
+        tags: &audio_tags::Tags,
+    ) -> io::Result<Self> {
         if info.rate != 48_000 {
             return Err(invalid(format!(
                 "Opus braucht 48000 Hz; die Quelle hat {} Hz",
@@ -504,11 +520,7 @@ impl OpusSink {
         head.extend(0i16.to_le_bytes());
         head.push(0);
         writer.write_packet(head, serial, ogg::PacketWriteEndInfo::EndPage, 0)?;
-        let vendor = b"openAudioLibrary";
-        let mut tags = b"OpusTags".to_vec();
-        tags.extend((vendor.len() as u32).to_le_bytes());
-        tags.extend(vendor);
-        tags.extend(0u32.to_le_bytes());
+        let tags = audio_tags::opus_tags_packet(tags)?;
         writer.write_packet(tags, serial, ogg::PacketWriteEndInfo::EndPage, 0)?;
         Ok(Self {
             encoder,
@@ -934,13 +946,22 @@ fn convert_file(
         return Err(invalid("Die Datei liegt bereits in diesem Format vor"));
     }
     let output = free_target(source, target.extension())?;
+    // Fehlen oder fehlerhafte Angaben in der Quelle halten die Umwandlung
+    // nicht auf.
+    let tags = audio_tags::read(source).unwrap_or_else(|error| {
+        app_log::info(
+            app_log::Area::Output,
+            format!("Tags von {} nicht gelesen: {error}", source.display()),
+        );
+        audio_tags::Tags::default()
+    });
     if target == Target::Flac {
         // Vorhandener Weg mit samplegenauer Prüfung; schreibt nie über ein
         // bestehendes Ziel.
         if info.float || info.bits != 16 {
             return Err(invalid("FLAC wird nur aus 16-Bit-WAV erzeugt"));
         }
-        flac::convert_wav(source, &output)?;
+        flac::convert_wav_tagged(source, &output, None, &tags)?;
         progress(1.0);
         return Ok(output);
     }
@@ -948,7 +969,7 @@ fn convert_file(
         .parent()
         .ok_or_else(|| invalid("Quelle ohne Ordner"))?;
     let temp = temp_path(directory, target.extension());
-    let result = encode_and_verify(source, &info, target, &temp, cancel, &progress)
+    let result = encode_and_verify(source, &info, target, &temp, &tags, cancel, &progress)
         .and_then(|()| publish(&temp, &output));
     if let Err(error) = result {
         if temp.exists() {
@@ -969,6 +990,7 @@ fn encode_and_verify(
     info: &SourceInfo,
     target: Target,
     temp: &Path,
+    tags: &audio_tags::Tags,
     cancel: &AtomicBool,
     progress: &impl Fn(f32),
 ) -> io::Result<()> {
@@ -990,11 +1012,11 @@ fn encode_and_verify(
         Target::Mp3 | Target::M4a => Box::new(MediaFoundationSink::new(temp, target, info)?),
         Target::Vorbis => {
             let file = File::options().write(true).create_new(true).open(temp)?;
-            Box::new(VorbisSink::new(file, info, serial)?)
+            Box::new(VorbisSink::new(file, info, serial, tags)?)
         }
         Target::Opus => {
             let file = File::options().write(true).create_new(true).open(temp)?;
-            Box::new(OpusSink::new(file, info, serial as u32)?)
+            Box::new(OpusSink::new(file, info, serial as u32, tags)?)
         }
         Target::Flac => return Err(invalid("FLAC läuft über einen eigenen Weg")),
     };
@@ -1019,8 +1041,15 @@ fn encode_and_verify(
     }
     if target == Target::Wav {
         verify_wav(source, info, temp)?;
+        audio_tags::append_to_wav(temp, tags)?;
         progress(1.0);
         return Ok(());
+    }
+    // Vor der Prüfung, damit sie die fertige Datei mit Tags zurückliest.
+    match target {
+        Target::Mp3 => audio_tags::prepend_id3(temp, tags)?,
+        Target::M4a => audio_tags::append_to_mp4(temp, tags)?,
+        _ => {}
     }
     let (frames, peak) = decode_lossy(temp, target, info)?;
     // Gemessen: Vorbis und Opus liefern genau die Quelllänge zurück, die
@@ -1094,24 +1123,54 @@ fn is_audio_source(path: &Path) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("wav") || ext.eq_ignore_ascii_case("flac"))
 }
 
-/// WAV- und FLAC-Dateien direkt im Ordner, nach Namen sortiert.
+/// Tiefste durchsuchte Unterordnerebene. Die Aufnahme legt höchstens zwei
+/// Ebenen an (pro Playlist und pro Tag); die Grenze hält die Suche auch in
+/// fremden, tief verschachtelten Ordnern kurz.
+const MAX_DEPTH: usize = 8;
+
+/// WAV- und FLAC-Dateien im Ordner und in seinen Unterordnern, nach dem Pfad
+/// relativ zum Ordner sortiert. Verknüpfungen werden nicht verfolgt, damit
+/// die Suche den Ordner nicht verlässt und nicht im Kreis läuft.
 fn list_sources(folder: &Path) -> io::Result<Vec<(PathBuf, u64)>> {
     let mut files = Vec::new();
-    for entry in std::fs::read_dir(folder)? {
-        let entry = entry?;
-        let metadata = entry.metadata()?;
-        let path = entry.path();
-        if metadata.is_file() && is_audio_source(&path) {
-            files.push((path, metadata.len()));
-        }
-    }
-    files.sort_by_key(|(path, _)| file_name(path).to_lowercase());
+    collect_sources(folder, 0, &mut files)?;
+    files.sort_by_key(|(path, _)| {
+        path.strip_prefix(folder)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .to_lowercase()
+    });
     Ok(files)
 }
 
+fn collect_sources(folder: &Path, depth: usize, files: &mut Vec<(PathBuf, u64)>) -> io::Result<()> {
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        // `DirEntry::file_type` folgt keiner Verknüpfung.
+        let kind = entry.file_type()?;
+        let path = entry.path();
+        if kind.is_dir() && depth < MAX_DEPTH {
+            collect_sources(&path, depth + 1, files)?;
+        } else if kind.is_file() && is_audio_source(&path) {
+            files.push((path, entry.metadata()?.len()));
+        }
+    }
+    Ok(())
+}
+
 impl ConvertPage {
+    /// `true`, solange die Umwandlung arbeitet. Das Ergebnis übernimmt erst
+    /// die Seite selbst; bis dahin gilt eine fertige Umwandlung nicht mehr
+    /// als laufend.
     pub fn running(&self) -> bool {
-        self.job.is_some()
+        self.job.as_ref().is_some_and(|job| !job.lock().finished)
+    }
+
+    /// Bricht eine laufende Umwandlung ab; die aktuelle Datei wird nicht fertig.
+    pub fn cancel(&self) {
+        if let Some(job) = &self.job {
+            job.cancel();
+        }
     }
 
     fn rescan(&mut self, folder: &Path) {
@@ -1353,7 +1412,7 @@ impl ConvertPage {
         }
         ui.separator();
         if self.files.is_empty() {
-            ui.label("Keine WAV- oder FLAC-Dateien im Ausgabeordner.");
+            ui.label("Keine WAV- oder FLAC-Dateien im Ausgabeordner und seinen Unterordnern.");
         }
         egui::ScrollArea::vertical().show(ui, |ui| {
             for file in &mut self.files {
@@ -1370,7 +1429,12 @@ impl ConvertPage {
                     if !usable {
                         response.on_disabled_hover_text("Liegt bereits im Zielformat vor.");
                     }
-                    ui.label(file_name(&file.path));
+                    // In Unterordnern steht der Pfad ab dem Ausgabeordner.
+                    let shown = file.path.strip_prefix(folder).map_or_else(
+                        |_| file_name(&file.path),
+                        |relative| relative.display().to_string(),
+                    );
+                    ui.label(shown);
                     ui.label(
                         egui::RichText::new(format!("{:.1} MB", file.size as f64 / 1_048_576.0))
                             .color(muted),
@@ -1470,6 +1534,20 @@ impl ConvertPage {
 mod tests {
     use super::*;
 
+    #[test]
+    fn finished_job_no_longer_counts_as_running() {
+        let mut page = ConvertPage::default();
+        assert!(!page.running());
+        page.job = Some(Job::start(Vec::new(), Target::Mp3));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while page.running() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!page.running());
+        // Das Ergebnis liegt noch bei der Seite, bis sie es abholt.
+        assert!(page.job.is_some());
+    }
+
     fn write_wav(path: &Path, rate: u32, frames: usize) {
         let spec = hound::WavSpec {
             channels: 2,
@@ -1497,6 +1575,51 @@ mod tests {
             MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
         }
         convert_file(source, target, &cancel, |_| {})
+    }
+
+    #[test]
+    fn tags_of_the_source_reach_every_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("Titel.wav");
+        write_wav(&wav, 48_000, 48_000);
+        let mut cover = Vec::new();
+        image::RgbImage::from_pixel(4, 4, image::Rgb([200, 10, 10]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut cover),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let tags = audio_tags::Tags {
+            title: Some("Empty Shell".into()),
+            artist: Some("Minuit Machine".into()),
+            album: Some("Infrarouge".into()),
+            cover: Some(cover.clone()),
+        };
+        audio_tags::append_to_wav(&wav, &tags).unwrap();
+        let contains = |bytes: &[u8], part: &[u8]| bytes.windows(part.len()).any(|w| w == part);
+        for target in [Target::Mp3, Target::M4a, Target::Opus, Target::Vorbis] {
+            let output = convert(&wav, target).unwrap();
+            let bytes = std::fs::read(&output).unwrap();
+            match target {
+                Target::Mp3 => {
+                    assert!(bytes.starts_with(b"ID3\x03"));
+                    assert!(contains(&bytes, &cover));
+                }
+                Target::M4a => {
+                    assert!(contains(&bytes, b"\xA9nam"));
+                    assert!(contains(&bytes, b"Minuit Machine"));
+                    assert!(contains(&bytes, &cover));
+                }
+                _ => {
+                    assert!(contains(&bytes, b"ARTIST=Minuit Machine"), "{target:?}");
+                    assert!(contains(&bytes, b"METADATA_BLOCK_PICTURE="), "{target:?}");
+                }
+            }
+        }
+        let flac = convert(&wav, Target::Flac).unwrap();
+        assert_eq!(audio_tags::read(&flac).unwrap(), tags);
+        let back = convert(&flac, Target::Wav).unwrap();
+        assert_eq!(audio_tags::read(&back).unwrap(), tags);
     }
 
     #[test]
@@ -1566,6 +1689,36 @@ mod tests {
             .map(|(path, _)| file_name(&path))
             .collect();
         assert_eq!(names, ["a.flac", "b.WAV"]);
+    }
+
+    #[test]
+    fn listing_includes_subfolders_up_to_the_depth_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = dir.path().join("Playlist").join("07-12-2026");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("Titel.wav"), b"x").unwrap();
+        std::fs::write(day.join("Titel.mp3"), b"x").unwrap();
+        std::fs::write(dir.path().join("Oben.flac"), b"x").unwrap();
+        let mut deep = dir.path().to_path_buf();
+        for level in 0..=MAX_DEPTH {
+            deep = deep.join(format!("e{level}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("zu-tief.wav"), b"x").unwrap();
+        let relative: Vec<PathBuf> = list_sources(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|(path, _)| path.strip_prefix(dir.path()).unwrap().to_path_buf())
+            .collect();
+        assert_eq!(
+            relative,
+            [
+                PathBuf::from("Oben.flac"),
+                PathBuf::from("Playlist")
+                    .join("07-12-2026")
+                    .join("Titel.wav"),
+            ]
+        );
     }
 }
 

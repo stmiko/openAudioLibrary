@@ -57,11 +57,8 @@ impl Abort {
         let timestamp = self.utc_ms.map_or_else(
             || NOT_REPORTED.to_owned(),
             |ms| {
-                let (year, month, day, hour, minute, second, millis) =
-                    crate::app_log::utc_parts(ms);
-                format!(
-                    "{day:02}.{month:02}.{year} {hour:02}:{minute:02}:{second:02}.{millis:03} UTC"
-                )
+                let (year, month, day, hour, minute, second, millis) = crate::app_log::utc_parts(ms);
+                format!("{day:02}-{month:02}-{year:04} {hour:02}:{minute:02}:{second:02}.{millis:03} UTC")
             },
         );
         let seconds = |value: Option<f64>| {
@@ -172,6 +169,206 @@ pub fn save_durations(path: &Path, durations: &Durations) -> io::Result<()> {
     }
     let bytes = serde_json::to_vec(durations).map_err(io::Error::other)?;
     output_folder::atomic_write(path, &bytes)
+}
+
+/// Playlist, in der ein Titel vorgemerkt wurde, nach Titel-ID; der Wert ist
+/// der Name, unter dem der Unterordner angelegt wird.
+pub type Playlists = HashMap<String, String>;
+
+fn valid_playlist(id: &str, name: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|c| c.is_ascii_alphanumeric())
+        && !name.trim().is_empty()
+        && name.chars().count() <= 200
+        && !name.chars().any(char::is_control)
+}
+
+pub fn playlists_path() -> io::Result<PathBuf> {
+    Ok(output_folder::app_data_dir()?.join("task-playlists.json"))
+}
+
+pub fn load_playlists(path: &Path) -> io::Result<Playlists> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let playlists: Playlists = serde_json::from_slice(&bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            if playlists.iter().any(|(id, name)| !valid_playlist(id, name)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Ungültige Playlist in der Aufgabenliste",
+                ));
+            }
+            Ok(playlists)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Playlists::new()),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn save_playlists(path: &Path, playlists: &Playlists) -> io::Result<()> {
+    if playlists.iter().any(|(id, name)| !valid_playlist(id, name)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Ungültige Playlist in der Aufgabenliste",
+        ));
+    }
+    let bytes = serde_json::to_vec(playlists).map_err(io::Error::other)?;
+    output_folder::atomic_write(path, &bytes)
+}
+
+/// Pausierte Titel-IDs: Sie bleiben in der Liste, die automatische Aufnahme
+/// überspringt sie aber.
+pub type Paused = std::collections::BTreeSet<String>;
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|c| c.is_ascii_alphanumeric())
+}
+
+pub fn paused_path() -> io::Result<PathBuf> {
+    Ok(output_folder::app_data_dir()?.join("task-paused.json"))
+}
+
+pub fn load_paused(path: &Path) -> io::Result<Paused> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let paused: Paused = serde_json::from_slice(&bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            if !paused.iter().all(|id| valid_id(id)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Ungültige Titel-ID bei den pausierten Aufgaben",
+                ));
+            }
+            Ok(paused)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Paused::new()),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn save_paused(path: &Path, paused: &Paused) -> io::Result<()> {
+    if !paused.iter().all(|id| valid_id(id)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Ungültige Titel-ID bei den pausierten Aufgaben",
+        ));
+    }
+    let bytes = serde_json::to_vec(paused).map_err(io::Error::other)?;
+    output_folder::atomic_write(path, &bytes)
+}
+
+/// Künstler und Album je Titel-ID, wie die Seitenanalyse sie zeigte; sie
+/// werden beim Speichern der Aufnahme als Tags geschrieben.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct TrackTags {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<String>,
+}
+
+pub type Tags = HashMap<String, TrackTags>;
+
+fn valid_tag_text(value: &Option<String>) -> bool {
+    value.as_deref().is_none_or(|text| {
+        !text.trim().is_empty()
+            && text.chars().count() <= 512
+            && !text.chars().any(char::is_control)
+    })
+}
+
+fn valid_tags(id: &str, tags: &TrackTags) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|c| c.is_ascii_alphanumeric())
+        && valid_tag_text(&tags.artist)
+        && valid_tag_text(&tags.album)
+}
+
+pub fn tags_path() -> io::Result<PathBuf> {
+    Ok(output_folder::app_data_dir()?.join("task-tags.json"))
+}
+
+pub fn load_tags(path: &Path) -> io::Result<Tags> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let tags: Tags = serde_json::from_slice(&bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            if tags.iter().any(|(id, tags)| !valid_tags(id, tags)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Ungültige Titelangaben in der Aufgabenliste",
+                ));
+            }
+            Ok(tags)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Tags::new()),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn save_tags(path: &Path, tags: &Tags) -> io::Result<()> {
+    if tags.iter().any(|(id, tags)| !valid_tags(id, tags)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Ungültige Titelangaben in der Aufgabenliste",
+        ));
+    }
+    let bytes = serde_json::to_vec(tags).map_err(io::Error::other)?;
+    output_folder::atomic_write(path, &bytes)
+}
+
+/// Größtes Coverbild, das gespeichert wird; die Seitenanalyse liefert
+/// höchstens 64 KiB.
+const MAX_COVER_BYTES: usize = 64 * 1024;
+
+fn cover_file(folder: &Path, id: &str) -> io::Result<PathBuf> {
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Ungültige Titel-ID für das Coverbild",
+        ));
+    }
+    Ok(folder.join(format!("{id}.jpg")))
+}
+
+pub fn covers_dir() -> io::Result<PathBuf> {
+    Ok(output_folder::app_data_dir()?.join("task-covers"))
+}
+
+pub fn save_cover(folder: &Path, id: &str, jpeg: &[u8]) -> io::Result<()> {
+    if jpeg.len() > MAX_COVER_BYTES || !jpeg.starts_with(&[0xFF, 0xD8]) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Coverbild ist kein JPEG oder zu groß",
+        ));
+    }
+    let path = cover_file(folder, id)?;
+    fs::create_dir_all(folder)?;
+    output_folder::atomic_write(&path, jpeg)
+}
+
+/// Coverbild eines Titels; `None`, wenn keins gespeichert ist.
+pub fn load_cover(folder: &Path, id: &str) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(cover_file(folder, id)?) {
+        Ok(bytes) if bytes.len() <= MAX_COVER_BYTES => Ok(Some(bytes)),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Gespeichertes Coverbild ist zu groß",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn remove_cover(folder: &Path, id: &str) -> io::Result<()> {
+    match fs::remove_file(cover_file(folder, id)?) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 pub fn outputs_path() -> io::Result<PathBuf> {
@@ -300,6 +497,103 @@ mod tests {
         assert_eq!(load_durations(&path).unwrap().len(), 1);
         fs::write(&path, br#"{"B123":-5}"#).unwrap();
         assert!(load_durations(&path).is_err());
+    }
+
+    #[test]
+    fn paused_titles_survive_restart_and_bad_ids_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paused.json");
+        let mut paused = load_paused(&path).unwrap();
+        assert!(paused.is_empty());
+        paused.insert("B123".into());
+        save_paused(&path, &paused).unwrap();
+        assert!(load_paused(&path).unwrap().contains("B123"));
+        let mut invalid = paused.clone();
+        invalid.insert("bad/id".into());
+        assert!(save_paused(&path, &invalid).is_err());
+        fs::write(&path, br#"["bad/id"]"#).unwrap();
+        assert!(load_paused(&path).is_err());
+    }
+
+    #[test]
+    fn playlists_survive_restart_and_invalid_values_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("playlists.json");
+        let mut playlists = load_playlists(&path).unwrap();
+        assert!(playlists.is_empty());
+        playlists.insert("B123".into(), "Sommer 2026".into());
+        save_playlists(&path, &playlists).unwrap();
+        assert_eq!(
+            load_playlists(&path)
+                .unwrap()
+                .get("B123")
+                .map(String::as_str),
+            Some("Sommer 2026")
+        );
+        for bad in [
+            "",
+            "  ",
+            "Zeile
+Umbruch",
+            &"x".repeat(201),
+        ] {
+            let mut invalid = playlists.clone();
+            invalid.insert("C1".into(), bad.to_owned());
+            assert!(save_playlists(&path, &invalid).is_err(), "{bad:?}");
+        }
+        fs::write(&path, br#"{"bad/id":"Liste"}"#).unwrap();
+        assert!(load_playlists(&path).is_err());
+    }
+
+    #[test]
+    fn tags_and_covers_survive_restart_and_bad_data_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tags.json");
+        let mut tags = load_tags(&path).unwrap();
+        assert!(tags.is_empty());
+        tags.insert(
+            "B123".into(),
+            TrackTags {
+                artist: Some("Künstler".into()),
+                album: None,
+                year: None,
+            },
+        );
+        save_tags(&path, &tags).unwrap();
+        assert_eq!(load_tags(&path).unwrap(), tags);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            r#"{"B123":{"artist":"Künstler"}}"#
+        );
+        let mut bad = tags.clone();
+        bad.insert(
+            "C1".into(),
+            TrackTags {
+                artist: Some(
+                    "a
+b"
+                    .into(),
+                ),
+                album: None,
+                year: None,
+            },
+        );
+        assert!(save_tags(&path, &bad).is_err());
+        fs::write(&path, br#"{"../x":{}}"#).unwrap();
+        assert!(load_tags(&path).is_err());
+
+        let covers = dir.path().join("covers");
+        assert_eq!(load_cover(&covers, "B123").unwrap(), None);
+        save_cover(&covers, "B123", &[0xFF, 0xD8, 1, 2]).unwrap();
+        assert_eq!(
+            load_cover(&covers, "B123").unwrap(),
+            Some(vec![0xFF, 0xD8, 1, 2])
+        );
+        assert!(save_cover(&covers, "B123", b"PNG").is_err());
+        assert!(save_cover(&covers, "../x", &[0xFF, 0xD8]).is_err());
+        remove_cover(&covers, "B123").unwrap();
+        remove_cover(&covers, "B123").unwrap();
+        assert_eq!(load_cover(&covers, "B123").unwrap(), None);
     }
 
     #[test]

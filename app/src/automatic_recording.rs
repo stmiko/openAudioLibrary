@@ -47,6 +47,15 @@ impl Run {
         }
     }
 
+    /// Nimmt einen noch nicht begonnenen Titel aus der Warteschlange; der
+    /// laufende Titel bleibt.
+    pub fn forget(&mut self, id: &str) {
+        self.remaining.retain(|track| track.id != id);
+        if self.current.id != id {
+            self.seen.remove(id);
+        }
+    }
+
     pub fn track(&self) -> &Track {
         &self.current
     }
@@ -261,5 +270,23 @@ mod tests {
         assert!(!run.playback_timed_out(now + Duration::from_secs(39)));
         assert!(run.playback_timed_out(now + Duration::from_secs(40)));
         assert!(!run.advance(now));
+    }
+
+    #[test]
+    fn forgotten_title_leaves_the_queue_but_not_the_running_one() {
+        let mut run = Run::new(vec![track("A"), track("B"), track("C")]).unwrap();
+        run.forget("B");
+        run.forget("A");
+        assert_eq!(run.track().id, "A");
+        assert_eq!(
+            run.remaining
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["C"]
+        );
+        // Ein vergessener Titel kann später wieder eingereiht werden.
+        run.add(track("B"));
+        assert_eq!(run.remaining.len(), 2);
     }
 }
