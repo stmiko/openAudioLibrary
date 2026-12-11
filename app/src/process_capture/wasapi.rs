@@ -215,6 +215,11 @@ pub struct LoopbackSource {
 /// hängende Audio-Engine von einer langsam anlaufenden.
 const FIRST_PACKET_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Bei `Initialize` angeforderte Pufferdauer: 200 ms in 100-ns-Einheiten.
+/// Windows vergibt unabhängig davon 480 Frames; gemessen mit
+/// `buffer_duration_against_stalled_reader` von 0 bis 2000 ms.
+const BUFFER_DURATION: i64 = 2_000_000;
+
 impl LoopbackSource {
     /// Aktiviert, initialisiert und startet den Prozess-Loopback für `target`
     /// und wartet auf das erste Paket.
@@ -223,6 +228,11 @@ impl LoopbackSource {
     ///
     /// Aktivierungs- und WASAPI-Fehler sowie [`Error::NoFirstPacket`].
     pub fn open(target: Target) -> Result<Self, Error> {
+        Self::open_with_buffer(target, BUFFER_DURATION)
+    }
+
+    /// Wie [`Self::open`] mit eigener Pufferdauer in 100-ns-Einheiten.
+    pub(super) fn open_with_buffer(target: Target, buffer: i64) -> Result<Self, Error> {
         let client = activate_raw(AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK.0, target.pid)?;
         let align = CHANNELS * 2;
         // Der virtuelle Prozess-Loopback hat kein Mixformat; der Aufrufer
@@ -246,7 +256,7 @@ impl LoopbackSource {
                     AUDCLNT_STREAMFLAGS_LOOPBACK
                         | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                         | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-                    2_000_000,
+                    buffer,
                     0,
                     &format,
                     None,

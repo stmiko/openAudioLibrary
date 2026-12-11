@@ -1,7 +1,7 @@
-//! Pegelanzeige der laufenden Aufnahme: Wellenform des Titels mit
-//! Abspielposition, Zeitraster und Lücken, daneben ein Stereo-
-//! Aussteuerungsmesser in dBFS. Grundlage sind die Pegel der Blöcke, die
-//! tatsächlich in die WAV geschrieben wurden.
+//! Pegelanzeige der laufenden oder zuletzt beendeten Aufnahme: Wellenform
+//! des Titels mit Abspielposition, Zeitraster und roten Linien an
+//! Fehlerstellen, daneben ein Stereo-Aussteuerungsmesser in dBFS. Grundlage
+//! sind die Pegel der Blöcke, die tatsächlich in die Datei geschrieben wurden.
 
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,7 @@ const RELEASE_DB_PER_SECOND: f32 = 20.0;
 const HOLD_SECONDS: f32 = 1.5;
 /// Höchstens zwei Stunden Blöcke; danach wächst die Liste nicht weiter.
 const MAX_BLOCKS: usize = 2 * 60 * 60 * 20;
-/// Skalenwerte unter dem Messer.
+/// Skalenwerte zwischen den beiden Balken des Messers.
 const SCALE: [f32; 5] = [-48.0, -24.0, -12.0, -6.0, 0.0];
 
 const PANEL: egui::Color32 = egui::Color32::from_rgb(20, 25, 32);
@@ -25,11 +25,21 @@ const PANEL_EDGE: egui::Color32 = egui::Color32::from_rgb(48, 57, 70);
 const WAVE_PEAK: egui::Color32 = egui::Color32::from_rgb(44, 128, 92);
 const WAVE_RMS: egui::Color32 = egui::Color32::from_rgb(118, 214, 158);
 const SCALE_TEXT: egui::Color32 = egui::Color32::from_rgb(120, 132, 146);
-const METER_GREEN: egui::Color32 = egui::Color32::from_rgb(64, 196, 124);
-const METER_AMBER: egui::Color32 = egui::Color32::from_rgb(232, 190, 84);
-const METER_RED: egui::Color32 = egui::Color32::from_rgb(236, 92, 84);
+const METER_RED: egui::Color32 = egui::Color32::from_rgb(232, 72, 66);
+const METER_TRACK: egui::Color32 = egui::Color32::from_rgb(11, 14, 18);
+/// Farben des Messers in dBFS; dazwischen gehen sie weich ineinander über.
+const METER_COLORS: [(f32, egui::Color32); 6] = [
+    (FLOOR_DB, egui::Color32::from_rgb(26, 112, 84)),
+    (-18.0, egui::Color32::from_rgb(70, 196, 130)),
+    (-12.0, egui::Color32::from_rgb(176, 206, 92)),
+    (-6.0, egui::Color32::from_rgb(238, 186, 72)),
+    (-3.0, egui::Color32::from_rgb(238, 122, 62)),
+    (0.0, METER_RED),
+];
+/// Linie an einer Fehlerstelle.
+pub const FAULT: egui::Color32 = egui::Color32::from_rgb(255, 48, 48);
 
-/// Pegel und Lücken der laufenden Aufnahme, nach WAV-Frames.
+/// Pegel und Lücken einer Aufnahme, nach WAV-Frames.
 #[derive(Debug, Default)]
 pub struct Levels {
     blocks: Vec<Level>,
@@ -86,6 +96,32 @@ impl Levels {
 
     pub fn add_gap(&mut self, gap: Gap) {
         self.gaps.push(gap);
+    }
+
+    /// Alle gemeldeten Lücken in Frames der Aufnahme.
+    pub fn gaps(&self) -> &[Gap] {
+        &self.gaps
+    }
+
+    /// Alle Lücken sind gefüllt; die Linien entfallen.
+    pub fn clear_gaps(&mut self) {
+        self.gaps.clear();
+    }
+
+    /// Höchste Spitze des ganzen Titels je Kanal, für die stehende Anzeige.
+    fn title_peak(&self, base: Option<&Timebase>) -> [Reading; 2] {
+        let mut peak = [0.0_f32; 2];
+        if let Some(base) = base {
+            for level in &self.blocks {
+                if base.seconds(level.start).is_some() {
+                    peak = [peak[0].max(level.peak[0]), peak[1].max(level.peak[1])];
+                }
+            }
+        }
+        peak.map(|peak| Reading {
+            level: FLOOR_DB,
+            hold: decibels(peak),
+        })
     }
 
     /// Anzeige des Messers: sofortiger Anstieg, Rücklauf mit
@@ -196,15 +232,20 @@ fn scale_position(db: f32) -> f32 {
     percent / 100.0
 }
 
-/// Farbe der Messerzone.
-fn zone(db: f32) -> egui::Color32 {
-    if db >= -6.0 {
-        METER_RED
-    } else if db >= -18.0 {
-        METER_AMBER
-    } else {
-        METER_GREEN
+/// Farbe des Messers bei einem Pegel, auf der Skala zwischen den Stützwerten
+/// von [`METER_COLORS`] gemischt.
+fn meter_color(db: f32) -> egui::Color32 {
+    let position = scale_position(db);
+    for pair in METER_COLORS.windows(2) {
+        let [(low, from), (high, to)] = pair else {
+            continue;
+        };
+        if db <= *high {
+            let (start, end) = (scale_position(*low), scale_position(*high));
+            return from.lerp_to_gamma(*to, ((position - start) / (end - start)).clamp(0.0, 1.0));
+        }
     }
+    METER_RED
 }
 
 /// Abstand der Rasterlinien in Sekunden, damit sie mindestens `min_px`
@@ -225,18 +266,48 @@ fn clock(seconds: f64) -> String {
 
 /// Was die Anzeige zeigt.
 pub struct View {
-    /// Ohne bekannten Titelstart bleibt die Wellenform leer.
+    /// Ohne bekannten Titelstart bleibt die Wellenform leer und zeigt `hint`.
     pub base: Option<Timebase>,
+    pub hint: &'static str,
     pub position: f64,
     pub duration: f64,
+    /// Stelle im Titel, an der die Aufnahme abbrach, Sekunden.
+    pub broken_at: Option<f64>,
     /// Die Aufnahme läuft; die Anzeige wird laufend neu gezeichnet.
     pub live: bool,
-    pub gap_color: egui::Color32,
+}
+
+/// Text zu den roten Linien; höchstens fünf Stellen einzeln.
+fn fault_text(levels: &Levels, view: &View) -> Option<String> {
+    const LISTED: usize = 5;
+    let marks = view
+        .base
+        .as_ref()
+        .map(|base| levels.gap_marks(base))
+        .unwrap_or_default();
+    let mut lines: Vec<String> = marks
+        .iter()
+        .take(LISTED)
+        .map(|(from, to)| {
+            format!(
+                "Lücke bei {} ({:.0} ms)",
+                clock(*from),
+                (to - from) * 1000.0
+            )
+        })
+        .collect();
+    if marks.len() > LISTED {
+        lines.push(format!("und {} weitere Lücken", marks.len() - LISTED));
+    }
+    if let Some(at) = view.broken_at {
+        lines.push(format!("Abbruch bei {}", clock(at)));
+    }
+    (!lines.is_empty()).then(|| format!("Rote Linie: {}", lines.join(", ")))
 }
 
 /// Höhe der großen Anzeige in der Aufnahmeansicht.
 pub const HEIGHT: f32 = 92.0;
-const METER_WIDTH: f32 = 176.0;
+const METER_WIDTH: f32 = 216.0;
 
 /// Anzeige über die volle Breite: Wellenform mit Zeitbeschriftung, Messer
 /// mit Skala und Zahlen je Kanal.
@@ -248,7 +319,11 @@ pub fn show(ui: &mut egui::Ui, levels: &Levels, view: &View, now: Instant) -> eg
     if view.live {
         ui.ctx().request_repaint_after(Duration::from_millis(40));
     }
-    let readings = levels.meter(now);
+    let readings = if view.live {
+        levels.meter(now)
+    } else {
+        levels.title_peak(view.base.as_ref())
+    };
     if ui.is_rect_visible(rect) {
         let painter = ui.painter_at(rect);
         let meter_width = METER_WIDTH.min(rect.width() * 0.4);
@@ -260,11 +335,21 @@ pub fn show(ui: &mut egui::Ui, levels: &Levels, view: &View, now: Instant) -> eg
         paint_wave(&painter, wave, levels, view);
         paint_meter(&painter, meter, readings);
     }
-    response.on_hover_text(format!(
-        "Pegel der Aufnahme (dBFS), Spitze der letzten {HOLD_SECONDS} s: L {} · R {}\nOrange: Lücke, mit Stille gefüllt",
+    let span = if view.live {
+        format!("Spitze der letzten {HOLD_SECONDS} s")
+    } else {
+        "Spitze des Titels".to_owned()
+    };
+    let mut text = format!(
+        "Pegel der Aufnahme (dBFS), {span}: L {} · R {}",
         readout(readings[0].hold),
         readout(readings[1].hold)
-    ))
+    );
+    if let Some(faults) = fault_text(levels, view) {
+        text.push('\n');
+        text.push_str(&faults);
+    }
+    response.on_hover_text(text)
 }
 
 fn readout(db: f32) -> String {
@@ -329,7 +414,7 @@ fn paint_wave(painter: &egui::Painter, rect: egui::Rect, levels: &Levels, view: 
         painter.text(
             inner.center(),
             egui::Align2::CENTER_CENTER,
-            "Warte auf den Titelstart",
+            view.hint,
             egui::FontId::proportional(11.0),
             SCALE_TEXT,
         );
@@ -355,80 +440,103 @@ fn paint_wave(painter: &egui::Painter, rect: egui::Rect, levels: &Levels, view: 
         mesh.add_colored_rect(bar(center, down(column.rms[1])), WAVE_RMS);
     }
     painter.add(egui::Shape::mesh(mesh));
-    // Lücken: Band über die volle Höhe und Marke oben, auch wenn sie
-    // schmaler als ein Pixel sind.
-    let marker = 4.0;
+    // Fehlerstellen: rote Linie über die volle Höhe mit Marke oben. Eine
+    // Lücke, die breiter als die Linie ist, bekommt zusätzlich ein Band.
     for (from, to) in levels.gap_marks(&base) {
-        let left = x_of(from);
-        let right = x_of(to).max(left + 2.0);
-        painter.rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(left, inner.min.y),
-                egui::pos2(right, inner.max.y),
-            ),
-            0,
-            view.gap_color.gamma_multiply(0.45),
-        );
-        let mid = (left + right) / 2.0;
-        painter.add(egui::Shape::convex_polygon(
-            vec![
-                egui::pos2(mid - marker, rect.min.y + 1.0),
-                egui::pos2(mid + marker, rect.min.y + 1.0),
-                egui::pos2(mid, rect.min.y + 1.0 + marker),
-            ],
-            view.gap_color,
-            egui::Stroke::NONE,
-        ));
+        let (left, right) = (x_of(from), x_of(to));
+        if right - left > FAULT_WIDTH {
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(left, inner.min.y),
+                    egui::pos2(right, inner.max.y),
+                ),
+                0,
+                FAULT.gamma_multiply(0.35),
+            );
+        }
+        paint_fault(painter, left, rect);
     }
-    // Abspielposition.
-    let x = x_of(view.position).round() + 0.5;
-    painter.line_segment(
-        [
-            egui::pos2(x, inner.min.y - 2.0),
-            egui::pos2(x, rect.max.y - 1.0),
-        ],
-        egui::Stroke::new(1.0, egui::Color32::from_white_alpha(220)),
-    );
+    if let Some(at) = view.broken_at {
+        paint_fault(painter, x_of(at), rect);
+    }
+    if view.live {
+        let x = x_of(view.position).round() + 0.5;
+        painter.line_segment(
+            [
+                egui::pos2(x, inner.min.y - 2.0),
+                egui::pos2(x, rect.max.y - 1.0),
+            ],
+            egui::Stroke::new(1.0, egui::Color32::from_white_alpha(220)),
+        );
+    }
 }
 
-/// Leuchtsegmente eines Kanals von `left` bis `right`: an bis zum Pegel,
-/// darüber nur angedeutet; dazu die Haltemarke.
-fn paint_bar(
-    painter: &egui::Painter,
-    left: f32,
-    right: f32,
-    top: f32,
-    height: f32,
-    reading: Reading,
-) {
-    const SEGMENT: f32 = 3.0;
-    let width = right - left;
-    let mut mesh = egui::Mesh::default();
-    let mut x = left;
-    while x + SEGMENT <= right {
-        let middle = (x + SEGMENT / 2.0 - left) / width;
-        let db = db_at(middle);
-        let color = if middle <= scale_position(reading.level) {
-            zone(db)
-        } else {
-            zone(db).gamma_multiply(0.12)
-        };
-        mesh.add_colored_rect(
-            egui::Rect::from_min_size(egui::pos2(x, top), egui::vec2(SEGMENT - 1.0, height)),
-            color,
-        );
-        x += SEGMENT;
+/// Breite der roten Linie an einer Fehlerstelle.
+const FAULT_WIDTH: f32 = 2.0;
+
+/// Rote Linie mit Dreiecksmarke; am Rand bleibt sie ganz sichtbar.
+fn paint_fault(painter: &egui::Painter, x: f32, rect: egui::Rect) {
+    const MARKER: f32 = 4.0;
+    let x = x.clamp(rect.min.x + FAULT_WIDTH, rect.max.x - FAULT_WIDTH);
+    let top = rect.min.y + 1.0;
+    painter.line_segment(
+        [egui::pos2(x, top), egui::pos2(x, rect.max.y - 1.0)],
+        egui::Stroke::new(FAULT_WIDTH, FAULT),
+    );
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(x - MARKER, top),
+            egui::pos2(x + MARKER, top),
+            egui::pos2(x, top + MARKER),
+        ],
+        FAULT,
+        egui::Stroke::NONE,
+    ));
+}
+
+/// Balken eines Kanals: dunkle Rinne, bis zum Pegel mit Farbverlauf gefüllt,
+/// dazu eine feine Linie an der gehaltenen Spitze.
+fn paint_bar(painter: &egui::Painter, bar: egui::Rect, reading: Reading) {
+    painter.rect_filled(bar, 2, METER_TRACK);
+    let x_of = |db: f32| bar.min.x + scale_position(db) * bar.width();
+    let end = x_of(reading.level);
+    if end > bar.min.x {
+        // Nach unten etwas dunkler, damit der Balken nicht flach wirkt.
+        let mut mesh = egui::Mesh::default();
+        let inside = METER_COLORS.iter().map(|(db, _)| *db);
+        for db in inside
+            .filter(|db| *db < reading.level)
+            .chain([reading.level])
+        {
+            let color = meter_color(db);
+            mesh.colored_vertex(egui::pos2(x_of(db), bar.min.y + 1.0), color);
+            mesh.colored_vertex(
+                egui::pos2(x_of(db), bar.max.y - 1.0),
+                color.lerp_to_gamma(METER_TRACK, 0.28),
+            );
+        }
+        let columns = u32::try_from(mesh.vertices.len() / 2).unwrap_or(0);
+        for left in (0..columns.saturating_sub(1)).map(|column| column * 2) {
+            mesh.add_triangle(left, left + 1, left + 2);
+            mesh.add_triangle(left + 1, left + 2, left + 3);
+        }
+        painter.add(egui::Shape::mesh(mesh));
     }
-    painter.add(egui::Shape::mesh(mesh));
+    painter.rect_stroke(
+        bar,
+        2,
+        egui::Stroke::new(1.0, egui::Color32::from_white_alpha(14)),
+        egui::StrokeKind::Inside,
+    );
     if reading.hold > FLOOR_DB {
-        let hold = left + scale_position(reading.hold) * width;
+        let x = x_of(reading.hold).clamp(bar.min.x + 1.0, bar.max.x - 1.0);
         painter.rect_filled(
-            egui::Rect::from_min_size(
-                egui::pos2((hold - 2.0).max(left), top - 1.0),
-                egui::vec2(2.0, height + 2.0),
+            egui::Rect::from_min_max(
+                egui::pos2(x - 0.75, bar.min.y + 1.0),
+                egui::pos2(x + 0.75, bar.max.y - 1.0),
             ),
             0,
-            zone(reading.hold),
+            meter_color(reading.hold).lerp_to_gamma(egui::Color32::WHITE, 0.45),
         );
     }
 }
@@ -437,61 +545,66 @@ fn readout_color(db: f32) -> egui::Color32 {
     if db >= -0.1 {
         METER_RED
     } else {
-        egui::Color32::from_gray(205)
+        egui::Color32::from_gray(215)
     }
 }
 
+/// Messer mit der Skala zwischen den Balken, sodass beide Kanäle an ihr
+/// ablesbar sind.
 fn paint_meter(painter: &egui::Painter, rect: egui::Rect, readings: [Reading; 2]) {
+    const BAR_HEIGHT: f32 = 12.0;
+    /// Abstand der Balkenmitten von der Mitte der Skala.
+    const OFFSET: f32 = 22.0;
     panel(painter, rect);
-    let small = egui::FontId::proportional(9.5);
-    let bars = egui::Rect::from_min_max(
-        egui::pos2(rect.min.x + 18.0, rect.min.y + 8.0),
-        egui::pos2(rect.max.x - 40.0, rect.max.y - 16.0),
-    );
-    let bar_height = 10.0;
-    for (channel, (name, reading)) in ["L", "R"].into_iter().zip(readings).enumerate() {
-        let top = bars.min.y + channel as f32 * (bar_height + 6.0);
+    let (left, right) = (rect.min.x + 24.0, rect.max.x - 52.0);
+    let middle = rect.center().y;
+    for (name, reading, side) in [("L", readings[0], -1.0), ("R", readings[1], 1.0)] {
+        let y = middle + side * OFFSET;
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(left, y - BAR_HEIGHT / 2.0),
+            egui::pos2(right, y + BAR_HEIGHT / 2.0),
+        );
         painter.text(
-            egui::pos2(rect.min.x + 8.0, top + bar_height / 2.0),
+            egui::pos2(rect.min.x + 13.0, y),
             egui::Align2::CENTER_CENTER,
             name,
-            small.clone(),
+            egui::FontId::proportional(11.0),
             SCALE_TEXT,
         );
-        paint_bar(painter, bars.min.x, bars.max.x, top, bar_height, reading);
+        paint_bar(painter, bar, reading);
         painter.text(
-            egui::pos2(rect.max.x - 6.0, top + bar_height / 2.0),
+            egui::pos2(rect.max.x - 10.0, y),
             egui::Align2::RIGHT_CENTER,
             readout(reading.hold),
-            egui::FontId::monospace(10.0),
+            egui::FontId::monospace(12.0),
             readout_color(reading.hold),
         );
+        for db in SCALE {
+            let x = (left + scale_position(db) * (right - left)).round() - 0.5;
+            let edge = y - side * (BAR_HEIGHT / 2.0 + 2.0);
+            painter.line_segment(
+                [egui::pos2(x, edge), egui::pos2(x, edge - side * 3.0)],
+                egui::Stroke::new(1.0, SCALE_TEXT.gamma_multiply(0.55)),
+            );
+        }
     }
+    let small = egui::FontId::proportional(9.5);
     for db in SCALE {
-        let x = bars.min.x + scale_position(db) * bars.width();
         painter.text(
-            egui::pos2(x, rect.max.y - 3.0),
-            egui::Align2::CENTER_BOTTOM,
+            egui::pos2(left + scale_position(db) * (right - left), middle),
+            egui::Align2::CENTER_CENTER,
             format!("{}", db as i32).replace('-', "−"),
             small.clone(),
             SCALE_TEXT,
         );
     }
-}
-
-/// Umkehrung von [`scale_position`] durch Halbierung, für die Farbe der
-/// Segmente.
-fn db_at(position: f32) -> f32 {
-    let (mut low, mut high) = (FLOOR_DB, 0.0);
-    for _ in 0..24 {
-        let middle = (low + high) / 2.0;
-        if scale_position(middle) < position {
-            low = middle;
-        } else {
-            high = middle;
-        }
-    }
-    (low + high) / 2.0
+    painter.text(
+        egui::pos2(rect.max.x - 10.0, middle),
+        egui::Align2::RIGHT_CENTER,
+        "dBFS",
+        small,
+        SCALE_TEXT.gamma_multiply(0.7),
+    );
 }
 
 #[cfg(test)]
@@ -582,7 +695,79 @@ mod tests {
     }
 
     #[test]
-    fn scale_is_finer_near_full_scale_and_reversible() {
+    fn faults_are_red_lines_at_their_place() {
+        let mut levels = Levels::default();
+        levels.add_gap(Gap {
+            start: 24_000,
+            frames: 480,
+        });
+        let view = View {
+            base: Some(Timebase {
+                start_frame: 0,
+                start_seconds: 0.0,
+                end_frame: None,
+            }),
+            hint: "",
+            position: 0.0,
+            duration: 2.0,
+            broken_at: Some(1.0),
+            live: false,
+        };
+        let ctx = egui::Context::default();
+        let mut width = 0.0;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let rect = show(ui, &levels, &view, Instant::now()).rect;
+            width = rect.width();
+        });
+        let lines: Vec<f32> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::LineSegment { points, stroke } if stroke.color == FAULT => {
+                    assert!(points[1].y - points[0].y > HEIGHT - 4.0, "volle Höhe");
+                    Some(points[0].x)
+                }
+                _ => None,
+            })
+            .collect();
+        output.textures_delta.clear();
+        assert_eq!(lines.len(), 2);
+        // Lücke bei einem Viertel, Abbruch in der Mitte der Wellenform.
+        let wave = width - METER_WIDTH.min(width * 0.4) - 8.0 - 2.0;
+        assert!((lines[1] - lines[0] - wave / 4.0).abs() < 0.5, "{lines:?}");
+        assert_eq!(
+            fault_text(&levels, &view).as_deref(),
+            Some("Rote Linie: Lücke bei 0:00 (10 ms), Abbruch bei 0:01")
+        );
+        // Gefüllte Lücken und Aufnahmen ohne Abbruch zeigen keine Linie.
+        levels.clear_gaps();
+        let clean = View {
+            broken_at: None,
+            ..view
+        };
+        assert_eq!(fault_text(&levels, &clean), None);
+    }
+
+    #[test]
+    fn finished_title_shows_its_highest_peak() {
+        let mut levels = Levels::default();
+        levels.add(
+            vec![level(0, 1.0), level(1, 0.5), level(2, 0.1)],
+            Instant::now(),
+        );
+        let base = Timebase {
+            start_frame: BLOCK,
+            start_seconds: 0.0,
+            end_frame: None,
+        };
+        let [left, right] = levels.title_peak(Some(&base));
+        assert!((left.hold - -6.02).abs() < 0.01, "{left:?}");
+        assert!((right.hold - -12.04).abs() < 0.01, "{right:?}");
+        assert_eq!(levels.title_peak(None)[0].hold, FLOOR_DB);
+    }
+
+    #[test]
+    fn scale_is_finer_near_full_scale_and_colors_match_their_levels() {
         assert_eq!(scale_position(FLOOR_DB), 0.0);
         assert_eq!(scale_position(0.0), 1.0);
         assert_eq!(scale_position(-20.0), 0.5);
@@ -590,12 +775,10 @@ mod tests {
             scale_position(-6.0) - scale_position(-12.0)
                 > scale_position(-48.0) - scale_position(-54.0)
         );
-        for db in [-60.0, -24.0, -6.0, -1.0] {
-            assert!((db_at(scale_position(db)) - db).abs() < 0.01, "{db}");
+        for (db, color) in METER_COLORS {
+            assert_eq!(meter_color(db), color, "{db}");
         }
-        assert_eq!(zone(-3.0), METER_RED);
-        assert_eq!(zone(-12.0), METER_AMBER);
-        assert_eq!(zone(-30.0), METER_GREEN);
+        assert_eq!(meter_color(3.0), METER_RED);
     }
 
     #[test]

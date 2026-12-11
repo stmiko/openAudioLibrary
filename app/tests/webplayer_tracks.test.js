@@ -5,7 +5,7 @@ const vm = require("node:vm");
 
 const script = fs.readFileSync(path.join(__dirname, "..", "src", "webplayer_tracks.js"), "utf8");
 
-function setup(hostname = "music.amazon.de", isTop = true, reducedMotion = false, globals = {}) {
+function setup(hostname = "music.amazon.de", isTop = true, reducedMotion = false, globals = {}, windowValues = {}, pathname = "/") {
   const elements = [];
   const messages = [];
   const media = [];
@@ -18,6 +18,7 @@ function setup(hostname = "music.amazon.de", isTop = true, reducedMotion = false
   const albumRows = [];
   const releaseDate = { element: null };
   const selected = {};
+  const ldScripts = [];
   const documentEvents = {};
   const windowEvents = {};
   let now = 0;
@@ -47,6 +48,7 @@ function setup(hostname = "music.amazon.de", isTop = true, reducedMotion = false
       if (selector === "button[data-testid*='PlaylistTrack_ContextMenu']") return rowMenus;
       if (selector === "h1") return headings;
       if (selector === "*") return pageElements;
+      if (selector === 'script[type="application/ld+json"]') return ldScripts;
       if (selector === "[data-testid='ListItem,album-descriptive-row-item']") return albumRows;
       return [];
     },
@@ -60,7 +62,8 @@ function setup(hostname = "music.amazon.de", isTop = true, reducedMotion = false
     addEventListener(name, callback) { (windowEvents[name] ||= []).push(callback); }
   };
   window.top = isTop ? window : {};
-  const location = { protocol: "https:", hostname, origin: `https://${hostname}`, href: `https://${hostname}/`, pathname: "/" };
+  Object.assign(window, windowValues);
+  const location = { protocol: "https:", hostname, origin: `https://${hostname}`, href: `https://${hostname}${pathname}`, pathname };
   const context = {
     window, document,
     location,
@@ -73,8 +76,67 @@ function setup(hostname = "music.amazon.de", isTop = true, reducedMotion = false
     matchMedia: query => ({ matches: reducedMotion && query === "(prefers-reduced-motion: reduce)" })
   };
   vm.runInNewContext(script, Object.assign(context, globals));
-  return { elements, messages, window, location, media, intervals, anchors, currentTracks, rowMenus, headings, pageElements, albumRows, releaseDate, selected, documentEvents, windowEvents, Element, HTMLAnchorElement,
+  return { elements, messages, window, location, media, intervals, anchors, currentTracks, rowMenus, headings, pageElements, albumRows, releaseDate, selected, ldScripts, documentEvents, windowEvents, Element, HTMLAnchorElement,
     advance: milliseconds => { now += milliseconds; } };
+}
+
+// Ansicht zum Stöbern: nichts spielt, Abspielknöpfe sind gesperrt, der Rest
+// der Seite bleibt bedienbar.
+{
+  let paused = 0;
+  class HTMLMediaElement { pause() { paused += 1; } play() { return Promise.resolve(); } }
+  class DOMException extends Error { constructor(text, name) { super(text); this.name = name; } }
+  const { elements, windowEvents } = setup("music.amazon.de", true, false, { DOMException },
+    { HTMLMediaElement, __audioLibraryBrowseOnly: true });
+  new HTMLMediaElement().play().then(
+    () => assert.fail("Wiedergabe gestartet"),
+    error => assert.equal(error.name, "NotAllowedError")
+  );
+  assert.equal(paused, 1);
+  for (const callback of windowEvents.playing) callback({ type: "playing", target: new HTMLMediaElement() });
+  assert.equal(paused, 2);
+
+  const analysis = elements.find(element => element["aria-label"] === "Seite analysieren und Titel auswählen");
+  assert.equal(analysis.style.display, "");
+  const node = (tagName, attributes = {}, values = {}) => ({
+    tagName, getAttribute: name => attributes[name] || null, ...values
+  });
+  const blocked = (type, path) => {
+    let result = false;
+    const event = {
+      type, isTrusted: true, composedPath: () => path, target: null, clientX: 10, clientY: 10,
+      preventDefault() { result = true; }, stopImmediatePropagation() {}
+    };
+    for (const callback of windowEvents[type] || []) callback(event);
+    return result;
+  };
+  for (const control of [
+    node("BUTTON", { "aria-label": "Spielen" }),
+    node("BUTTON", { "aria-label": "Nico Moreno spielen" }),
+    node("BUTTON", { "aria-label": "Vorschau", "data-testid": "IconButton,Toolbar_Play_Button" }),
+    node("BUTTON", { "aria-label": "Zufallswiedergabe" }),
+    node("BUTTON", { "aria-label": "Im Shufflemodus wiedergeben" }),
+    node("A", {}, { href: "https://music.amazon.de/tracks/B0A?do=play" })
+  ]) assert.equal(blocked("click", [node("SPAN"), control]), true);
+  const banner = elements.find(element => /Abspielen ist in dieser Ansicht/.test(element.textContent || ""));
+  assert.equal(banner.style.display, "block");
+  for (const control of [
+    node("BUTTON", { "aria-label": "Weitere Optionen für Titel", "data-testid": "PlaylistTrack_ContextMenu" }),
+    node("BUTTON", { "aria-label": "Bibliothek", "data-testid": "TopNavBar_LibraryTab" }),
+    node("A", { "data-testid": "MiniPlayer_Title" }, { href: "https://music.amazon.de/albums/B0A" })
+  ]) assert.equal(blocked("click", [node("SPAN"), control]), false);
+  assert.equal(blocked("dblclick", [node("DIV")]), true);
+  assert.equal(blocked("keydown", [node("INPUT")]), false);
+}
+
+// Ohne die Kennung bleibt die Wiedergabe unangetastet.
+{
+  class HTMLMediaElement { play() { return "läuft"; } }
+  const { windowEvents } = setup("music.amazon.de", true, false, {}, { HTMLMediaElement });
+  assert.equal(new HTMLMediaElement().play(), "läuft");
+  const event = { type: "click", isTrusted: true, composedPath: () => [{ tagName: "BUTTON", getAttribute: () => "Spielen" }],
+    preventDefault() { assert.fail("Klick gesperrt"); }, stopImmediatePropagation() {} };
+  for (const callback of windowEvents.click) callback(event);
 }
 
 for (const state of [false, true]) {
@@ -781,7 +843,7 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
     { type: "now_playing", title: "God Is a DJ", artist: "Faithless", album: null, artwork: null }
   ]);
   mediaSession.metadata.album = "Sunday 8PM";
-  // Fremde Bildquelle wird übergangen, die Größe des Cover-Servers auf 256 gesetzt.
+  // Fremde Bildquelle wird übergangen, die Größe des Cover-Servers auf 1000 gesetzt.
   mediaSession.metadata.artwork = [
     { src: "https://example.com/x.jpg" },
     { src: "https://m.media-amazon.com/images/I/41jG5Sk5jfL._UR64,64_.jpg" }
@@ -789,8 +851,12 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   intervals.forEach(callback => callback());
   assert.deepEqual(nowPlaying().slice(2), [{
     type: "now_playing", title: "God Is a DJ", artist: "Faithless", album: "Sunday 8PM",
-    artwork: "https://m.media-amazon.com/images/I/41jG5Sk5jfL._UR256,256_.jpg"
+    artwork: "https://m.media-amazon.com/images/I/41jG5Sk5jfL._SL1000_.jpg"
   }]);
+  // So liefert der Webplayer die Adresse.
+  mediaSession.metadata.artwork = [{ src: "https://m.media-amazon.com/images/I/91us7magJcL._SS512_.jpg" }];
+  intervals.forEach(callback => callback());
+  assert.equal(nowPlaying().at(-1).artwork, "https://m.media-amazon.com/images/I/91us7magJcL._SL1000_.jpg");
 }
 
 // Das Bild aus den Medien-Metadaten wird geladen und zum Titeltext gemeldet.
@@ -805,6 +871,21 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(messages.filter(message => message.type === "now_playing_cover"),
     [{ type: "now_playing_cover", title: "Eins", bytes: [255, 216, 255, 217] }]);
+
+  // Gibt es das große Bild nicht, kommt das kleine.
+  const asked = [];
+  const onlySmall = async url => {
+    asked.push(url);
+    return { ok: url.includes("_UR256,256_"), blob: (await fetch(url)).blob };
+  };
+  const second = setup("music.amazon.de", true, false, { fetch: onlySmall, navigator: { mediaSession } });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(asked, [
+    "https://m.media-amazon.com/images/I/a._SL1000_.jpg",
+    "https://m.media-amazon.com/images/I/a._UR256,256_.jpg"
+  ]);
+  assert.equal(second.messages.filter(message => message.type === "now_playing_cover").length, 1);
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;
@@ -1462,6 +1543,67 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
     ["B0GWPYNG5B", "DIRTY BLONDE [Explicit]", "Bebe Rexha & David Guetta"]
   ]);
   assert.deepEqual(result.playlist.tracks, ["B0AAAAAAA1", "B0GWPZKWCH", "B0GWPYNG5B"]);
+})().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});
+
+// Nachschlagen einer Titelseite, gemessen am 11-12-2026 auf „/tracks/…“.
+(async () => {
+  const recording = (id, values) => [{ textContent: JSON.stringify({ "@type": "BreadcrumbList" }) }, { textContent: "kein JSON" }, {
+    textContent: JSON.stringify({ "@type": "MusicRecording", url: `https://music.amazon.de/tracks/${id}`, ...values })
+  }];
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const lookup = async (id, scripts, prepare, rounds, fails) => {
+    const requested = [];
+    const fetch = async url => {
+      requested.push(url);
+      return { ok: !(fails && fails(url)), blob: async () => ({ type: "image/jpeg", size: 3, arrayBuffer: async () => new Uint8Array([255, 216, 255]).buffer }) };
+    };
+    const page = setup("music.amazon.de", true, false, { fetch, Uint8Array },
+      { __audioLibraryBrowseOnly: true, __audioLibraryLookup: true }, `/tracks/${id}`);
+    page.ldScripts.push(...scripts);
+    prepare(page);
+    for (let i = 0; i < rounds; i++) for (const callback of page.intervals) callback();
+    await settle();
+    await settle();
+    return { messages: page.messages, requested, elements: page.elements };
+  };
+  const testid = value => name => (name === "data-testid" ? value : null);
+  const header = (value, text) => ({ children: [], textContent: text, getAttribute: testid(value), parentElement: null });
+
+  // Oberfläche mit „music-detail-header“: Angaben sofort, Bild ohne Größe.
+  const image = { getAttribute: name => (name === "image-src" ? "https://m.media-amazon.com/images/I/61aeoFQXEYL.jpg" : null) };
+  const first = await lookup("B0BTWRZPPH", recording("B0BTWRZPPH", {
+    byArtist: { name: "Nightwish" }, inAlbum: { name: "&quot;Oceanborn&quot; &amp; mehr" }, datePublished: "1998-12-07T10:00Z"
+  }), page => { page.selected["music-detail-header[image-src]"] = image; }, 2);
+  assert.deepEqual(first.requested, ["https://m.media-amazon.com/images/I/61aeoFQXEYL._SL1000_.jpg"]);
+  assert.deepEqual(first.messages, [
+    { type: "track_cover", track: "B0BTWRZPPH", bytes: [255, 216, 255] },
+    { type: "track_details", details: { id: "B0BTWRZPPH", artist: "Nightwish", album: '"Oceanborn" & mehr', year: "1998" } }
+  ]);
+  assert.equal(first.elements.length, 0);
+
+  // Das große Bild fehlt: das kleine wird genommen.
+  const small = await lookup("B0BTWRZPPH", [], page => { page.selected["music-detail-header[image-src]"] = image; }, 40,
+    url => url.includes("_SL1000_"));
+  assert.equal(small.requested.at(-1), "https://m.media-amazon.com/images/I/61aeoFQXEYL._UR256,256_.jpg");
+  assert.equal(small.messages[0].type, "track_cover");
+
+  // Andere Oberfläche: der Kopf nennt alle Künstler, das JSON-LD nur einen.
+  const guest = recording("B0GWPZKWCH", {
+    byArtist: { name: "Bebe Rexha" }, inAlbum: { name: "DIRTY BLONDE [Explicit]" }, datePublished: "2026-03-06T00:00:00.000Z"
+  });
+  const parts = page => page.pageElements.push(...["Bebe Rexha", "&", "Faithless"].map(text => header("PageHeaderMetadata_Primary", text)));
+  const early = await lookup("B0GWPZKWCH", guest, parts, 39);
+  assert.deepEqual(early.messages, [], "wartet auf das Bild");
+  const late = await lookup("B0GWPZKWCH", guest, parts, 45);
+  assert.deepEqual(late.messages, [{ type: "track_details", details: {
+    id: "B0GWPZKWCH", artist: "Bebe Rexha & Faithless", album: "DIRTY BLONDE [Explicit]", year: "2026" } }]);
+
+  // Beschreibung eines anderen Titels: lieber keine Angabe als eine falsche.
+  const other = await lookup("B0GWPZKWCH", recording("B0BTWRZPPH", { byArtist: { name: "Nightwish" } }), () => {}, 40);
+  assert.deepEqual(other.messages, [{ type: "track_details", details: { id: "B0GWPZKWCH", artist: null, album: null, year: null } }]);
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

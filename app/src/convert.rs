@@ -1588,6 +1588,7 @@ mod tests {
             title: Some("Empty Shell".into()),
             artist: Some("Minuit Machine".into()),
             album: Some("Infrarouge".into()),
+            year: Some("2019".into()),
             cover: Some(cover.clone()),
         };
         audio_tags::append_to_wav(&wav, &tags).unwrap();
@@ -1784,6 +1785,7 @@ mod sample_check {
             title: Some("Cover-Probe".into()),
             artist: Some("Probe".into()),
             album: Some("Probe".into()),
+            year: None,
             cover: Some(cover),
         };
         audio_tags::append_to_wav(&wav, &tags).unwrap();

@@ -536,6 +536,7 @@ mod tests {
             title: Some("Titel".into()),
             artist: Some("Künstler".into()),
             album: Some("Album".into()),
+            year: Some("2005".into()),
             cover: Some(cover),
         };
         convert_wav_tagged(&input, &output, Some(100..4100), &tags).unwrap();

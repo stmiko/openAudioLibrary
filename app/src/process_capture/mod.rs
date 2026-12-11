@@ -93,6 +93,12 @@ pub struct CaptureTiming {
     pub longest_between_reads: u64,
     /// Längstes Schreiben eines Pakethaufens.
     pub longest_write: u64,
+    /// Längstes Warten auf das Ereignis, auch bei Abholungen ohne Pakete.
+    pub longest_wait: u64,
+    /// Längstes Paketlesen nach dem Warten, auch ohne Pakete.
+    pub longest_packet_read: u64,
+    /// Wie oft das Warten länger als [`LATE_WAIT`] dauerte.
+    pub late_waits: u32,
     /// Längste Abholung, nach der eine Lücke entstand.
     pub gap_read: Option<u64>,
     /// Längste Zeit seit der vorigen Abholung bei einer Lücke.
@@ -107,6 +113,11 @@ pub struct CaptureTiming {
     /// Reihenfolge. Eine Abholung kann mehrere Lücken enthalten.
     pub gap_waits: [Option<u64>; timeline::LISTED_GAPS],
 }
+
+/// Ab dieser Wartezeit (70 ms in 100-ns-Einheiten) kam der Aufnahmethread zu
+/// spät wieder an die Reihe: Das Warten endet nach 50 ms, dazu kommt
+/// höchstens ein Takt des Windows-Zeitgebers (15,6 ms).
+pub const LATE_WAIT: u64 = 700_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ReadTiming {
@@ -125,6 +136,11 @@ impl CaptureTiming {
         read_timing: Option<ReadTiming>,
     ) {
         self.longest_read = self.longest_read.max(read);
+        if let Some(read_timing) = read_timing {
+            self.longest_wait = self.longest_wait.max(read_timing.wait);
+            self.longest_packet_read = self.longest_packet_read.max(read_timing.packets);
+            self.late_waits += u32::from(read_timing.wait > LATE_WAIT);
+        }
         if let Some(between) = between_reads {
             self.longest_between_reads = self.longest_between_reads.max(between);
             if has_gap {
@@ -555,6 +571,11 @@ fn pump_reporting(
     timing.longest_between_reads = timing
         .longest_between_reads
         .max(empty_timing.longest_between_reads);
+    timing.longest_wait = timing.longest_wait.max(empty_timing.longest_wait);
+    timing.longest_packet_read = timing
+        .longest_packet_read
+        .max(empty_timing.longest_packet_read);
+    timing.late_waits += empty_timing.late_waits;
     let outcome = (|| {
         let (reason, end) = capture?;
         for write in timeline.finish(end).map_err(Error::Timeline)? {
@@ -773,6 +794,9 @@ mod tests {
                 longest_read: 600,
                 longest_between_reads: 900,
                 longest_write: 800,
+                longest_wait: 900,
+                longest_packet_read: 900,
+                late_waits: 0,
                 gap_read: Some(600),
                 gap_between_reads: Some(250),
                 gap_previous_write: Some(800),
@@ -1123,6 +1147,13 @@ mod tests {
                     .map_err(|error| Error::Io(io::Error::other(error)))?;
                 Ok(Step::TargetExited(vec![packet(480, 480, 2)]))
             }
+            fn read_timing(&self) -> Option<ReadTiming> {
+                // Nur eine Abholung ohne Pakete wartet zu lange.
+                (self.step == 5).then_some(ReadTiming {
+                    wait: LATE_WAIT + 1,
+                    packets: 7,
+                })
+            }
             fn drain(&mut self) -> Result<Vec<Packet>, Error> {
                 Ok(Vec::new())
             }
@@ -1162,6 +1193,9 @@ mod tests {
                 panic!("{error}");
             }
         };
+        assert_eq!(summary.timing.longest_wait, LATE_WAIT + 1);
+        assert_eq!(summary.timing.longest_packet_read, 7);
+        assert_eq!(summary.timing.late_waits, 1);
         assert_eq!(summary.frames, 960);
         let samples = left(&path);
         assert!(samples[..480].iter().all(|&value| value == 1));
@@ -1817,5 +1851,70 @@ mod real_gaps {
         );
         let stalled: u64 = stalls.iter().map(|&(_, l)| l).sum();
         assert!(summary.timeline.gap_frames * 1000 / 48_000 >= stalled / 2);
+    }
+
+    /// Verlorene Zeit je angeforderter Pufferdauer und Stau des Lesers.
+    #[test]
+    #[ignore = "Messung: verschiedene Pufferdauern mit absichtlich gestautem Leser"]
+    fn buffer_duration_against_stalled_reader() {
+        const STALLS: [u64; 6] = [20, 40, 80, 150, 300, 600];
+        for requested_ms in [0, 20, 200, 500, 1000, 2000] {
+            std::thread::spawn(move || {
+                let _com = wasapi::Com::start().unwrap();
+                let target = target::open_own(std::process::id()).unwrap();
+                let inner =
+                    match wasapi::LoopbackSource::open_with_buffer(target, requested_ms * 10_000) {
+                        Ok(inner) => inner,
+                        Err(error) => {
+                            println!("{requested_ms} ms angefordert: {error}");
+                            return;
+                        }
+                    };
+                let buffer = inner.buffer_frames();
+                let mut source = Stalling {
+                    start: inner.start_time(),
+                    inner,
+                    stalls: STALLS
+                        .iter()
+                        .enumerate()
+                        .map(|(index, &length)| {
+                            (
+                                Duration::from_secs(1 + index as u64),
+                                Duration::from_millis(length),
+                            )
+                        })
+                        .collect(),
+                    began: Instant::now(),
+                    packets: Vec::new(),
+                    first: None,
+                    stop_time: None,
+                };
+                source.start_with_first_packet();
+                let dir = tempfile::tempdir().unwrap();
+                let stop = Arc::new(AtomicBool::new(false));
+                let flag = stop.clone();
+                let timer = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(7500));
+                    flag.store(true, Ordering::Release);
+                });
+                let wav = WavFile::create(&dir.path().join("a.wav")).unwrap();
+                let summary = pump(&mut source, &stop, wav).unwrap().summary;
+                timer.join().unwrap();
+                let gaps: Vec<String> = summary
+                    .timeline
+                    .gap_list
+                    .iter()
+                    .flatten()
+                    .map(|gap| format!("{:.1}", gap.frames as f64 / 48.0))
+                    .collect();
+                println!(
+                    "{requested_ms} ms angefordert, {buffer:?} Frames gemeldet: Stau {STALLS:?} ms, Lücken {} [{}] ms",
+                    summary.timeline.gaps,
+                    gaps.join(", ")
+                );
+            })
+            .join()
+            .unwrap();
+        }
     }
 }

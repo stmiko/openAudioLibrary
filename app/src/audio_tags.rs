@@ -24,6 +24,8 @@ pub struct Tags {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub album: Option<String>,
+    /// Erscheinungsjahr, vier Ziffern.
+    pub year: Option<String>,
     /// Coverbild als JPEG.
     pub cover: Option<Vec<u8>>,
 }
@@ -39,6 +41,7 @@ impl Tags {
             ("TITLE", b"INAM", b"TIT2", &self.title),
             ("ARTIST", b"IART", b"TPE1", &self.artist),
             ("ALBUM", b"IPRD", b"TALB", &self.album),
+            ("DATE", b"ICRD", b"TYER", &self.year),
         ]
         .into_iter()
         .filter_map(|(vorbis, riff, id3, value)| {
@@ -299,7 +302,7 @@ pub fn flac_blocks(tags: &Tags) -> io::Result<Vec<u8>> {
 /// geschrieben). Ohne Angaben bleibt sie unverändert. Gemessen: Der
 /// Windows-MP3-Encoder legt selbst einen ID3v2.3-Tag an (`TFLT` und `COMM`
 /// mit `iTunSMPB`, den Angaben zu Vor- und Nachlauf). Dessen Rahmen bleiben
-/// erhalten, nur Titel, Künstler, Album und Cover werden ersetzt.
+/// erhalten, nur Titel, Künstler, Album, Jahr und Cover werden ersetzt.
 pub fn prepend_id3(path: &Path, tags: &Tags) -> io::Result<()> {
     if tags.is_empty() {
         return Ok(());
@@ -326,7 +329,7 @@ pub fn prepend_id3(path: &Path, tags: &Tags) -> io::Result<()> {
             let length =
                 u32::from_be_bytes(frames[at + 4..at + 8].try_into().unwrap_or_default()) as usize;
             let frame = frames.get(at..at + 10 + length).ok_or_else(unsupported)?;
-            if !matches!(&frame[..4], b"TIT2" | b"TPE1" | b"TALB" | b"APIC") {
+            if !matches!(&frame[..4], b"TIT2" | b"TPE1" | b"TALB" | b"TYER" | b"APIC") {
                 kept.extend_from_slice(frame);
             }
             at += 10 + length;
@@ -434,6 +437,7 @@ pub fn append_to_mp4(path: &Path, tags: &Tags) -> io::Result<()> {
         (b"\xA9nam", &tags.title),
         (b"\xA9ART", &tags.artist),
         (b"\xA9alb", &tags.album),
+        (b"\xA9day", &tags.year),
     ] {
         let Some(value) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
             continue;
@@ -488,7 +492,7 @@ pub fn append_to_mp4(path: &Path, tags: &Tags) -> io::Result<()> {
     file.sync_all()
 }
 
-/// Liest Titel, Künstler, Album und Cover aus einer WAV (`LIST/INFO`,
+/// Liest Titel, Künstler, Album, Jahr und Cover aus einer WAV (`LIST/INFO`,
 /// `id3 `) oder FLAC (`VORBIS_COMMENT`, `PICTURE`). Andere Dateien und
 /// Dateien ohne Angaben ergeben leere Tags.
 pub fn read(path: &Path) -> io::Result<Tags> {
@@ -538,6 +542,7 @@ fn read_wav(file: &mut std::fs::File) -> io::Result<Tags> {
         tags.title = tags.title.or(found.title);
         tags.artist = tags.artist.or(found.artist);
         tags.album = tags.album.or(found.album);
+        tags.year = tags.year.or(found.year);
         tags.cover = found.cover;
     }
     Ok(tags)
@@ -559,6 +564,7 @@ fn read_info(mut body: &[u8], tags: &mut Tags) {
             b"INAM" => tags.title = text,
             b"IART" => tags.artist = text,
             b"IPRD" => tags.album = text,
+            b"ICRD" => tags.year = text,
             _ => {}
         }
         body = body.get(8 + size + size % 2..).unwrap_or_default();
@@ -626,6 +632,8 @@ fn read_id3(tag: &[u8]) -> Tags {
                 b"TIT2" => tags.title = id3_text(encoding, rest),
                 b"TPE1" => tags.artist = id3_text(encoding, rest),
                 b"TALB" => tags.album = id3_text(encoding, rest),
+                // ID3v2.4 nennt den Zeitpunkt statt des Jahres.
+                b"TYER" | b"TDRC" => tags.year = id3_text(encoding, rest),
                 b"APIC" if tags.cover.is_none() => tags.cover = apic_jpeg(encoding, rest),
                 _ => {}
             }
@@ -711,6 +719,7 @@ fn read_comments(body: &[u8], tags: &mut Tags) {
             "TITLE" if tags.title.is_none() => tags.title = value,
             "ARTIST" if tags.artist.is_none() => tags.artist = value,
             "ALBUM" if tags.album.is_none() => tags.album = value,
+            "DATE" if tags.year.is_none() => tags.year = value,
             _ => {}
         }
     }
@@ -732,7 +741,7 @@ fn picture_jpeg(body: &[u8]) -> Option<Vec<u8>> {
     (jpeg && data.starts_with(&[0xFF, 0xD8])).then(|| data.to_vec())
 }
 
-fn jpeg_size(bytes: &[u8]) -> io::Result<(u32, u32)> {
+pub(crate) fn jpeg_size(bytes: &[u8]) -> io::Result<(u32, u32)> {
     let reader = image::ImageReader::with_format(io::Cursor::new(bytes), image::ImageFormat::Jpeg);
     reader
         .into_dimensions()
@@ -748,6 +757,7 @@ mod tests {
             title: Some("Club Bizarre".into()),
             artist: Some("Künstler & Co".into()),
             album: Some(" Ein Album ".into()),
+            year: Some("1998".into()),
             cover,
         }
     }
@@ -858,6 +868,7 @@ mod tests {
         let text = String::from_utf8_lossy(&only);
         assert!(text.contains("ARTIST=Künstler & Co"));
         assert!(text.contains("ALBUM=Ein Album"));
+        assert!(text.contains("DATE=1998"));
     }
 
     #[test]
@@ -891,9 +902,9 @@ mod tests {
         let names: Vec<&str> = comments.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(
             names,
-            ["TITLE", "ARTIST", "ALBUM", "METADATA_BLOCK_PICTURE"]
+            ["TITLE", "ARTIST", "ALBUM", "DATE", "METADATA_BLOCK_PICTURE"]
         );
-        assert_eq!(comments[3].1, base64(&picture_body(&cover).unwrap()));
+        assert_eq!(comments[4].1, base64(&picture_body(&cover).unwrap()));
         let packet = opus_tags_packet(&tags(None)).unwrap();
         assert!(packet.starts_with(b"OpusTags"));
         let mut parsed = Tags::default();
@@ -953,6 +964,7 @@ mod tests {
         assert_eq!(moov_at + moov_size as usize, bytes.len());
         assert!(bytes.windows(4).any(|w| w == b"udta"));
         assert!(bytes.windows(12).any(|w| w == b"Club Bizarre"));
+        assert!(bytes.windows(4).any(|w| w == b"\xA9day"));
         // Wie gemessen: udta mit meta, hdlr und leerer ilst, dazu Xtra.
         let mut handler = vec![0u8; 8];
         handler.extend_from_slice(b"mdir");

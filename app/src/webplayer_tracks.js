@@ -1,6 +1,41 @@
 (() => {
   if (location.protocol !== "https:" || location.hostname !== "music.amazon.de" || window !== window.top) return;
 
+  // Ansicht zum Stöbern während einer Aufnahme: Sie teilt Anmeldung und
+  // Browserprozess mit dem aufnehmenden Webplayer und darf deshalb nichts
+  // abspielen. Die App setzt die Kennung vor diesem Skript.
+  const browseOnly = window.__audioLibraryBrowseOnly === true;
+  if (browseOnly) blockPlayback();
+  // Knöpfe, die eine Wiedergabe auslösen. Gemessen am 11-12-2026 ohne
+  // Anmeldung: „Spielen“, „<Name> spielen“, „Im Shufflemodus
+  // wiedergeben“ und „Vorschau“ mit `Toolbar_Play_Button`. Ein Klick darauf lädt den Titel schon vor `play()`.
+  // „Playlist“ und „Player“ in einer Kennung gehören nicht dazu.
+  const PLAY_LABEL = /(^|\s)(ab)?spielen$|wiedergeben$|shuffle|^(vorschau|wiedergabe|zufallswiedergabe|play)/i;
+  const PLAY_TESTID = /play(?!list|er)|shuffle/i;
+  function isPlayControl(path) {
+    const control = path.find(node => node && (node.tagName === "BUTTON" || node.tagName === "MUSIC-BUTTON"
+      || (typeof node.getAttribute === "function" && node.getAttribute("role") === "button")));
+    if (control && typeof control.getAttribute === "function"
+      && (PLAY_LABEL.test((control.getAttribute("aria-label") || control.innerText || "").trim())
+        || PLAY_TESTID.test(control.getAttribute("data-testid") || ""))) return true;
+    return path.some(node => node && node.tagName === "A" && /[?&]do=play\b/.test(node.href || ""));
+  }
+  function blockPlayback() {
+    const media = window.HTMLMediaElement && window.HTMLMediaElement.prototype;
+    if (media) {
+      media.play = function () {
+        this.pause();
+        return Promise.reject(new DOMException("Abspielen ist in dieser Ansicht gesperrt", "NotAllowedError"));
+      };
+    }
+    // Für Elemente, die ohne `play()` starten, etwa über `autoplay`.
+    for (const type of ["play", "playing"]) {
+      window.addEventListener(type, event => {
+        if (event.target && typeof event.target.pause === "function") event.target.pause();
+      }, true);
+    }
+  }
+
   // Leichtes Glanzlicht, drei Farbflecken und ein heller Grund.
   const ANALYSIS_LAYERS = [
     "radial-gradient(circle at 32% 24%, rgba(255,255,255,.35), rgba(255,255,255,0) 32%)",
@@ -433,7 +468,9 @@
   // Messung vom 07-12-2026 dieselbe Bild-ID wie das Miniplayer-Bild
   // („…._UR64,64_.jpg“), wenn ein Titel des Albums läuft. Angefragt wird
   // dieselbe ID mit der ebenfalls gemessenen Größenangabe „_UR256,256_“.
-  const COVER_SIZE = /\._UR\d+,\d+_\.jpg$/;
+  // Die Medien-Metadaten tragen „_SS512_“ (gemessen am 11-12-2026); auch
+  // diese Bild-ID gibt es in der Größe „_UR256,256_“.
+  const COVER_SIZE = /\._(?:UR\d+,\d+|S[SL]\d+)_\.jpg$/;
   // Die Kennung sitzt laut Messung nicht am Bild, sondern an einem Element
   // darüber („über: DetailPage_BackgroundImage < ImageDimensionWrapper …“).
   // Gesucht wird deshalb das Bild, dessen nächste Kennung darüber diese ist.
@@ -661,6 +698,23 @@
       top: `${Math.max(BANNER_GAP, top)}px`, left: `${left}px`, borderRadius: "8px"
     });
   }
+  // In der Ansicht zum Stöbern sind nur Abspielknöpfe und Doppelklicks auf
+  // Titelzeilen gesperrt.
+  let bannerTimer;
+  function blockPlayClicks(event) {
+    if (ownControl(event)) return;
+    if (event.type !== "dblclick" && !isPlayControl(event.composedPath())) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    lockBanner.textContent = "Abspielen ist in dieser Ansicht nicht möglich. Hinzufügen geht.";
+    lockBanner.style.display = "block";
+    placeBanner(event);
+    clearTimeout(bannerTimer);
+    bannerTimer = setTimeout(() => { lockBanner.style.display = "none"; }, 3000);
+  }
+  if (browseOnly) {
+    for (const type of ["click", "dblclick"]) window.addEventListener(type, blockPlayClicks, true);
+  }
   function ownControl(event) {
     const path = event.composedPath();
     return path.includes(button) || path.includes(analysisButton);
@@ -706,11 +760,16 @@
   // Coverbilder werden nach dem Ergebnis einzeln gelesen und gemeldet; ein
   // fehlendes Bild lässt die Zeile ohne Cover.
   const COVER_MAX_BYTES = 64 * 1024;
-  // Lädt ein Coverbild; nur JPEG bis COVER_MAX_BYTES, sonst `null`.
-  async function loadCover(url) {
+  // Das Bild des laufenden Titels kommt in die Audiodatei und wird dafür in
+  // höchstens 1000 Pixeln angefragt. Gemessen am 11-12-2026: „_SL1000_“ lässt
+  // kleinere Originale (500×500), wie sie sind; „_SS1000_“ füllt sie mit einem
+  // weißen Rand auf.
+  const ARTWORK_MAX_BYTES = 1024 * 1024;
+  // Lädt ein Coverbild; nur JPEG bis `limit`, sonst `null`.
+  async function loadCover(url, limit = COVER_MAX_BYTES) {
     const response = await fetch(url, { mode: "cors", credentials: "omit" });
     const blob = await response.blob();
-    if (!response.ok || blob.type !== "image/jpeg" || blob.size > COVER_MAX_BYTES) return null;
+    if (!response.ok || blob.type !== "image/jpeg" || blob.size > limit) return null;
     return Array.from(new Uint8Array(await blob.arrayBuffer()));
   }
   // Cover eines Titels, der über „+ Hinzufügen“ kam, aus seiner Zeile.
@@ -971,14 +1030,14 @@
   };
   let lastNowPlaying;
   // Bild aus den Medien-Metadaten: nur vom Cover-Server über https; trägt die
-  // Adresse eine Größenangabe, wird wie beim Albumcover 256×256 angefragt.
+  // Adresse eine Größenangabe, werden höchstens 1000 Pixel angefragt.
   function artworkOf(metadata) {
     const list = metadata && Array.isArray(metadata.artwork) ? metadata.artwork.slice(0, 8) : [];
     for (const entry of list) {
       try {
         const url = new URL(entry && entry.src, location.href);
         if (url.protocol !== "https:" || url.hostname !== COVER_HOST || url.search) continue;
-        url.pathname = url.pathname.replace(COVER_SIZE, "._UR256,256_.jpg");
+        url.pathname = url.pathname.replace(COVER_SIZE, "._SL1000_.jpg");
         return url.href;
       } catch (error) {
         // Unbrauchbare Adresse überspringen.
@@ -1003,7 +1062,8 @@
     lastNowPlaying = key;
     window.ipc.postMessage(key);
     if (now.artwork && now.title && typeof fetch === "function") {
-      loadCover(now.artwork).then(bytes => {
+      const small = now.artwork.replace(COVER_SIZE, "._UR256,256_.jpg");
+      loadCover(now.artwork, ARTWORK_MAX_BYTES).then(bytes => bytes || loadCover(small)).then(bytes => {
         if (bytes && lastNowPlaying === key) {
           window.ipc.postMessage(JSON.stringify({ type: "now_playing_cover", title: now.title, bytes }));
         }
@@ -1305,7 +1365,103 @@
     }
     button.style.display = "none";
   });
+  // Ansicht, die nur die Angaben einer Titelseite liest. Gemessen am
+  // 11-12-2026: Der Dienst liefert zwei Oberflächen. Beide beschreiben den
+  // Titel als JSON-LD „MusicRecording“ mit Künstler, Album und Datum, die eine
+  // dort mit Entitäten („&quot;“) und nur mit dem ersten Künstler. Deren
+  // Seitenkopf nennt alle, deshalb hat er Vorrang.
+  function plainText(value) {
+    if (typeof value !== "string") return null;
+    const text = value
+      .replace(/&quot;/g, '"').replace(/&(?:#0?39|apos);/g, "'")
+      .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")
+      .replace(/\s+/g, " ").trim();
+    return text && text.length <= 200 ? text : null;
+  }
+  function recordingOf(id) {
+    for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+      try {
+        const data = JSON.parse(script.textContent);
+        if (data["@type"] !== "MusicRecording" || new URL(data.url).pathname !== `/tracks/${id}`) continue;
+        return {
+          artist: plainText(data.byArtist && data.byArtist.name),
+          album: plainText(data.inAlbum && data.inAlbum.name),
+          year: yearIn((/^\d{4}/.exec(data.datePublished) || [])[0])
+        };
+      } catch (error) {
+        // Andere Beschreibungen der Seite gehören nicht zum Titel.
+      }
+    }
+    return {};
+  }
+  // Mehrere Künstler stehen einzeln im Kopf: „Bebe Rexha“, „&“, „Faithless“.
+  function headerArtists() {
+    const single = headerText("PageHeaderMetadata_Primary");
+    if (single) return single;
+    const elements = [];
+    allElements(document, elements);
+    const parts = elements
+      .filter(element => testidOfElement(element) === "PageHeaderMetadata_Primary")
+      .map(element => (element.textContent || "").trim());
+    return parts.includes("&") ? plainText(parts.join(" ").replace(/ ,/g, ",")) : null;
+  }
+  // Die andere Oberfläche nennt das Bild ohne Größenangabe im Seitenkopf.
+  function recordingCover() {
+    const cover = albumCover();
+    if (cover) return cover;
+    const header = document.querySelector("music-detail-header[image-src]");
+    try {
+      const url = new URL(header.getAttribute("image-src"));
+      if (url.protocol !== "https:" || url.hostname !== COVER_HOST || url.search) return null;
+      const image = /^(\/images\/I\/[^./]+)(?:\._[^/]*)?\.jpg$/.exec(url.pathname);
+      return image ? `${url.origin}${image[1]}._UR256,256_.jpg` : null;
+    } catch (error) {
+      return null;
+    }
+  }
+  async function sendTrackDetails(details, cover) {
+    let bytes = null;
+    try {
+      if (cover) {
+        bytes = await loadCover(cover.replace(COVER_SIZE, "._SL1000_.jpg"), ARTWORK_MAX_BYTES) || await loadCover(cover);
+      }
+    } catch (error) {
+      // Ohne Bild bleiben die übrigen Angaben brauchbar.
+    }
+    if (bytes) window.ipc.postMessage(JSON.stringify({ type: "track_cover", track: details.id, bytes }));
+    window.ipc.postMessage(JSON.stringify({ type: "track_details", details }));
+  }
+  function readTrackPage() {
+    const page = TRACK_PATH.exec(location.pathname || "");
+    if (!page) return;
+    const id = page[1];
+    let checks = 0;
+    let done = false;
+    setInterval(() => {
+      if (done) return;
+      checks += 1;
+      // Kopf und Songliste kommen später als das JSON-LD; nach 5 s reicht es.
+      const late = checks > 10 || Boolean(document.querySelector("music-detail-header[image-src]"));
+      const recording = recordingOf(id);
+      const details = {
+        id,
+        artist: headerArtists() || (late ? recording.artist : null) || null,
+        album: headerText("PageHeaderMetadata_Album") || recording.album || null,
+        // Das Album kann ein anderes Jahr haben als der Titel; es hat Vorrang.
+        year: tracklistYear() || (late ? recording.year || headerYear() : null) || null
+      };
+      const cover = recordingCover();
+      const complete = details.artist && details.album && details.year && cover;
+      if (!complete && checks < 40) return;
+      done = true;
+      sendTrackDetails(details, cover);
+    }, 500);
+  }
   function start() {
+    if (window.__audioLibraryLookup === true) {
+      readTrackPage();
+      return;
+    }
     document.body.appendChild(button);
     document.body.appendChild(analysisButton);
     document.body.appendChild(lockBanner);
@@ -1319,6 +1475,8 @@
     setInterval(reportPlayback, 1000);
     restorePending();
     setInterval(checkPendingPlaylist, 500);
+    // Automatische Aufnahmen setzen die Erkennung voraus; hier ist sie immer an.
+    if (browseOnly) window.__audioLibrarySetRecognition(true);
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true });
   else start();

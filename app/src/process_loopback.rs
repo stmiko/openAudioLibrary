@@ -14,8 +14,9 @@ use std::{
 };
 
 use crate::app_log;
+use crate::dropouts;
 use crate::process_capture::{Captured, EndReason, Gap, Level, Mmcss, SealedWav, Summary};
-use crate::process_capture::{Recording, CHANNELS, SAMPLE_RATE};
+use crate::process_capture::{Recording, CHANNELS, LATE_WAIT, SAMPLE_RATE};
 use wry::{WebView, WebViewExtWindows};
 
 /// Prozess-ID des WebView2-Browserprozesses dieser Webansicht.
@@ -73,6 +74,47 @@ pub struct CaptureResult {
     pub gaps: u32,
     /// Frames, die für die Lücken eingefügt wurden.
     pub gap_frames: u64,
+    /// Alle ergänzten Lücken einzeln (WAV-Frames der Rohaufnahme). Fehlt,
+    /// wenn es mehr sind, als einzeln festgehalten werden, oder wenn
+    /// Discontinuities gemeldet wurden, deren Lage nicht bekannt ist.
+    pub gap_list: Option<Vec<Gap>>,
+    /// Abrupte Stille im Inhalt (WAV-Frames der Rohaufnahme), die nicht schon
+    /// als Lücke einzeln festgehalten ist.
+    pub silences: Vec<Gap>,
+}
+
+/// Abrupte Stille in der Aufnahme ohne die Stellen, an denen die
+/// Prozessaufnahme selbst eine Lücke gefüllt hat.
+fn unreported_silences(path: &Path, summary: &Summary) -> std::io::Result<Vec<Gap>> {
+    let mut silences = dropouts::find(path)?;
+    // Sind nicht alle Lücken einzeln bekannt, gilt der ganze Bereich
+    // zwischen der ersten und der letzten als gemeldet.
+    let unlisted = summary.timeline.gap_span.filter(|_| {
+        summary.timeline.gap_list.iter().flatten().count() < summary.timeline.gaps as usize
+    });
+    if let Some((from, to)) = unlisted {
+        silences.retain(|silence| silence.start >= to || silence.start + silence.frames <= from);
+    }
+    silences.retain(|silence| {
+        !summary.timeline.gap_list.iter().flatten().any(|gap| {
+            gap.start < silence.start + silence.frames && silence.start < gap.start + gap.frames
+        })
+    });
+    Ok(silences)
+}
+
+/// Siehe [`CaptureResult::gap_list`].
+fn complete_gap_list(summary: &Summary) -> Option<Vec<Gap>> {
+    let gaps: Vec<Gap> = summary
+        .timeline
+        .gap_list
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    (summary.timeline.discontinuities == 0
+        && u32::try_from(gaps.len()) == Ok(summary.timeline.gaps))
+    .then_some(gaps)
 }
 
 /// Entfernt eine abgelehnte Aufnahme und ergänzt die Meldung um das Ergebnis.
@@ -113,6 +155,26 @@ fn conditions(summary: &Summary) -> String {
         }
     };
     format!("Aufnahmebedingungen: {buffer}, {mmcss}")
+}
+
+/// Wo die Zeit beim Abholen blieb und wie weit Paketzeitstempel angepasst
+/// wurden. Steht bei jeder Aufnahme im Protokoll, auch ohne Lücke, damit
+/// sich gute und gestörte Aufnahmen vergleichen lassen.
+fn timing_line(summary: &Summary) -> String {
+    let timing = &summary.timing;
+    format!(
+        "Zeitmessung der Aufnahme: längste Paketabholung {} ms (Warten höchstens {} ms, Paketlesen höchstens {} ms), {} Wartezeiten über {} ms, längste Zeit zwischen Abholungen {} ms, längstes Schreiben {} ms; {} Paketzeitstempel angepasst, höchstens {} Frames früher und {} Frames später",
+        milliseconds(timing.longest_read),
+        milliseconds(timing.longest_wait),
+        milliseconds(timing.longest_packet_read),
+        timing.late_waits,
+        LATE_WAIT / 10_000,
+        milliseconds(timing.longest_between_reads),
+        milliseconds(timing.longest_write),
+        summary.timeline.adjusted_packets,
+        summary.timeline.earliest_adjustment,
+        summary.timeline.latest_adjustment,
+    )
 }
 
 /// Stelle und Länge der einzeln festgehaltenen Lücken sowie die Wartezeit
@@ -262,6 +324,7 @@ fn verify_wav(path: &Path, frames: u64) -> Result<bool, hound::Error> {
 pub fn checked_summary(captured: Captured) -> Result<CaptureResult, String> {
     let Captured { summary, wav } = captured;
     app_log::info(app_log::Area::Recording, conditions(&summary));
+    app_log::info(app_log::Area::Recording, timing_line(&summary));
     if summary.reason != EndReason::Stopped {
         return Err(rejected(
             "Der Webplayer-Prozess wurde beendet; die Aufnahme ist unvollständig".into(),
@@ -289,6 +352,15 @@ pub fn checked_summary(captured: Captured) -> Result<CaptureResult, String> {
             ))
         }
     }
+    let silences = match unreported_silences(wav.temp_path(), &summary) {
+        Ok(silences) => silences,
+        Err(error) => {
+            return Err(rejected(
+                format!("Inhalt der Aufnahme konnte nicht geprüft werden: {error}"),
+                wav,
+            ))
+        }
+    };
     Ok(CaptureResult {
         summary: RecordingSummary {
             info: RecordingInfo {
@@ -304,6 +376,8 @@ pub fn checked_summary(captured: Captured) -> Result<CaptureResult, String> {
             .flatten(),
         gaps: summary.timeline.gaps,
         gap_frames: summary.timeline.gap_frames,
+        gap_list: complete_gap_list(&summary),
+        silences,
         wav,
     })
 }
@@ -329,7 +403,7 @@ pub enum Event {
     /// Pegel der zuletzt geschriebenen Blöcke von je 50 ms.
     Levels(Vec<Level>),
     /// Die Aufnahme ist beendet und geprüft.
-    Finished(Result<CaptureResult, String>),
+    Finished(Box<Result<CaptureResult, String>>),
 }
 
 /// Aufnahme des Webplayer-Prozessbaums in einem eigenen Thread.
@@ -357,7 +431,7 @@ impl ProcessRecording {
                     Ok(recording) => recording,
                     Err(error) => {
                         if event_tx
-                            .send(Event::Finished(Err(error.to_string())))
+                            .send(Event::Finished(Box::new(Err(error.to_string()))))
                             .is_err()
                         {
                             app_log::info(
@@ -395,7 +469,7 @@ impl ProcessRecording {
                     }
                 }
                 let result = checked_recording(recording.stop());
-                if event_tx.send(Event::Finished(result)).is_err() {
+                if event_tx.send(Event::Finished(Box::new(result))).is_err() {
                     // Mit dem Ergebnis fällt auch die Datei weg (`SealedWav`).
                     app_log::info(
                         app_log::Area::Recording,
@@ -503,7 +577,9 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
         match event {
-            Event::Finished(Err(error)) => assert!(error.contains("Zielprozess")),
+            Event::Finished(result) => {
+                assert!(result.unwrap_err().contains("Zielprozess"));
+            }
             other => panic!("unexpected event: {other:?}"),
         }
         assert!(!output.exists());
@@ -619,6 +695,9 @@ mod tests {
                     longest_read: 6_000_000,
                     longest_between_reads: 300_000,
                     longest_write: 25_000,
+                    longest_wait: 3_000_000,
+                    longest_packet_read: 5_000,
+                    late_waits: 1,
                     gap_read: Some(6_000_000),
                     gap_between_reads: Some(200_000),
                     gap_previous_write: Some(25_000),
@@ -634,6 +713,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result.gaps_end, None);
+        assert_eq!(result.gap_list, None, "Lage der Discontinuities unbekannt");
         let error = result.warning.expect("Unterbrechung muss sichtbar sein");
         assert!(
             error.contains("48000 Frames, 1 Lücken mit 480 eingefügten Frames, 2 Discontinuities")
@@ -657,6 +737,84 @@ mod tests {
         assert!(error.contains(
             "Aufnahmebedingungen: Puffer 9600 Frames (200 ms), MMCSS „Pro Audio“ angemeldet (Aufgabe 1)"
         ));
+    }
+
+    #[test]
+    fn silence_in_the_content_is_listed_unless_already_reported_as_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("stille.wav");
+        let mut samples = vec![1000; 48_000 * 2];
+        samples[20_000..20_960].fill(0);
+        samples[60_000..60_960].fill(0);
+        let known = Gap {
+            start: 10_000,
+            frames: 480,
+        };
+        let mut timeline = Report {
+            gaps: 1,
+            gap_frames: 480,
+            gap_span: Some((10_000, 10_480)),
+            ..Report::default()
+        };
+        timeline.gap_list[0] = Some(known);
+        let result = checked_summary(Captured {
+            summary: Summary {
+                timeline,
+                ..valid(48_000)
+            },
+            wav: sealed(&destination, &samples),
+        })
+        .unwrap();
+        assert_eq!(
+            result.silences,
+            [Gap {
+                start: 30_000,
+                frames: 480
+            }]
+        );
+        assert_eq!(result.gap_list, Some(vec![known]));
+
+        // Mehr Lücken als einzeln festgehalten: Der Bereich ist gemeldet.
+        timeline.gaps = 9;
+        timeline.gap_span = Some((10_000, 40_000));
+        let result = checked_summary(Captured {
+            summary: Summary {
+                timeline,
+                ..valid(48_000)
+            },
+            wav: sealed(&dir.path().join("viele.wav"), &samples),
+        })
+        .unwrap();
+        assert!(result.silences.is_empty());
+        assert_eq!(result.gap_list, None);
+    }
+
+    #[test]
+    fn timing_line_separates_waiting_from_reading_without_any_gap() {
+        let summary = Summary {
+            timeline: Report {
+                adjusted_packets: 3,
+                latest_adjustment: 17,
+                ..Report::default()
+            },
+            timing: CaptureTiming {
+                longest_read: 2_810_000,
+                longest_wait: 2_809_000,
+                longest_packet_read: 1_000,
+                late_waits: 2,
+                ..CaptureTiming::default()
+            },
+            ..valid(480)
+        };
+        let line = timing_line(&summary);
+        for part in [
+            "längste Paketabholung 281.000 ms (Warten höchstens 280.900 ms, Paketlesen höchstens 0.100 ms)",
+            "2 Wartezeiten über 70 ms",
+            "3 Paketzeitstempel angepasst, höchstens 0 Frames früher und 17 Frames später",
+        ] {
+            assert!(line.contains(part), "{line}");
+        }
+        assert_eq!(interruption(&summary), None);
     }
 
     #[test]

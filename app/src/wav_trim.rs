@@ -81,6 +81,16 @@ fn layout(reader: &mut (impl Read + Seek)) -> io::Result<Layout> {
     }
 }
 
+/// Byteposition des ersten Abtastwerts einer 16-Bit-PCM-WAV.
+///
+/// # Errors
+///
+/// Lesefehler und Dateien, die kein 16-Bit-PCM-WAV sind.
+pub fn data_start(reader: &mut (impl Read + Seek)) -> io::Result<u64> {
+    reader.seek(SeekFrom::Start(0))?;
+    Ok(layout(reader)?.data_start)
+}
+
 /// Erster Frame mit einem Abtastwert außerhalb von ±1; `None`, wenn es
 /// keinen gibt. Gelesen wird nur bis zu diesem Frame.
 ///

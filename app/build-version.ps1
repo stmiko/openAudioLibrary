@@ -1,10 +1,10 @@
 # Gemeinsame Funktionen fuer build.ps1 und set-release-version.ps1.
 # Wird per Dot-Sourcing eingebunden.
 
-# Bis nach dem Release bleibt die Version aus Cargo.toml stehen (Wunsch vom
-# 07-12-2026: 0.3.0). build.ps1 ersetzt dann die Build-Datei dieser Version,
-# set-release-version.ps1 aendert nichts. Nach dem Release auf $false
-# setzen, dann zaehlt die Patch-Nummer wieder hoch.
+# Mit $true bleibt die Version aus Cargo.toml stehen: build.ps1 ersetzt dann
+# die Build-Datei dieser Version, set-release-version.ps1 aendert nichts.
+# Mit $false zaehlt jeder Bau die Patch-Nummer hoch (0.4.1, 0.4.2, ...).
+# Bis zum Release 0.4.0 festgehalten, danach wieder auf $false setzen.
 $HoldPackageVersion = $true
 
 # Liest die Version aus dem Abschnitt [package] von Cargo.toml.

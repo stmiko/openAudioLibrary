@@ -44,10 +44,15 @@ pub enum Message {
         title: String,
         bytes: Vec<u8>,
     },
-    /// Coverbild aus der Zeile eines über „+ Hinzufügen“ vorgemerkten Titels.
+    /// Coverbild zu einem vorgemerkten Titel, aus seiner Zeile oder von der
+    /// Titelseite.
     TrackCover {
         track: String,
         bytes: Vec<u8>,
+    },
+    /// Angaben von der Titelseite; kommt nach dem Cover desselben Titels.
+    TrackDetails {
+        details: TrackDetails,
     },
     CurrentTrack {
         track: Option<Track>,
@@ -100,6 +105,21 @@ pub enum Message {
         bytes: Vec<u8>,
     },
     OpenAnalysis,
+}
+
+/// Wahr, wenn die Nachricht von der Seite des Webplayers stammt.
+pub fn from_webplayer(scheme: Option<&str>, host: Option<&str>) -> bool {
+    scheme == Some("https") && host == Some("music.amazon.de")
+}
+
+/// Liest eine Nachricht der Seite.
+pub fn parse(body: &str) -> Result<Message, String> {
+    // Ein Coverbild bis 1 MiB kommt als Zahlenliste, also mit bis zu vier
+    // Zeichen je Byte.
+    if body.len() > 4_500_000 {
+        return Err("Nachricht ist zu groß".into());
+    }
+    serde_json::from_str(body).map_err(|error| format!("Ungültige Nachricht: {error}"))
 }
 
 /// Playlist, in der ein Titel vorgemerkt wird.
@@ -255,26 +275,26 @@ pub enum InterruptionReason {
 impl InterruptionReason {
     pub fn description(self) -> &'static str {
         match self {
-            Self::ElementRemoved => "Medienelement entfernt",
-            Self::MultipleMedia => "mehrere Medienelemente",
-            Self::Seeking => "Positionssuche",
-            Self::Loop => "Wiederholung aktiv",
-            Self::PlaybackRate => "abweichende Wiedergabegeschwindigkeit",
-            Self::InvalidTimes => "ungültige Medienzeit",
-            Self::Emptied => "Medienelement geleert",
-            Self::Error => "Medienfehler",
-            Self::Loadstart => "Medienladevorgang begonnen",
-            Self::Waiting => "Warten auf Mediendaten",
-            Self::Stalled => "Medienladevorgang stockt",
-            Self::ClockRegression => "Beobachtungsuhr rückwärts",
-            Self::BackwardProgress => "Medienposition rückwärts",
-            Self::ForwardProgress => "Medienposition vorwärts gesprungen",
-            Self::ClockMismatch => "Medienfortschritt und Beobachtungszeit weichen ab",
-            Self::DurationChanged => "Mediendauer geändert",
-            Self::EndUnconfirmed => "Endereignis nicht zuordenbar",
-            Self::TrackChanged => "Titelzuordnung geändert",
-            Self::SourceChanged => "Medienquelle geändert",
-            Self::Paused => "Medienelement pausiert",
+            Self::ElementRemoved => "Player wurde von der Seite entfernt",
+            Self::MultipleMedia => "mehrere Player auf der Seite, Zuordnung unklar",
+            Self::Seeking => "im Titel gesprungen",
+            Self::Loop => "Wiederholung ist eingeschaltet",
+            Self::PlaybackRate => "Wiedergabegeschwindigkeit ist nicht normal",
+            Self::InvalidTimes => "Player meldet keine gültige Zeit",
+            Self::Emptied => "Titel wurde aus dem Player entladen",
+            Self::Error => "Player meldet einen Wiedergabefehler",
+            Self::Loadstart => "Player hat neu geladen",
+            Self::Waiting => "Wiedergabe wartete auf Daten",
+            Self::Stalled => "Laden ist ins Stocken geraten",
+            Self::ClockRegression => "Zeitmessung lief rückwärts",
+            Self::BackwardProgress => "Wiedergabe ist zurückgesprungen",
+            Self::ForwardProgress => "Wiedergabe ist vorgesprungen",
+            Self::ClockMismatch => "Wiedergabe lief nicht gleichmäßig",
+            Self::DurationChanged => "gemeldete Titellänge hat sich geändert",
+            Self::EndUnconfirmed => "Titelende ließ sich nicht sicher zuordnen",
+            Self::TrackChanged => "anderer Titel wurde angezeigt",
+            Self::SourceChanged => "Player hat die Quelle gewechselt",
+            Self::Paused => "Wiedergabe angehalten",
         }
     }
 }
@@ -338,14 +358,14 @@ pub enum PlaybackState {
 impl PlaybackState {
     pub fn description(self) -> &'static str {
         match self {
-            Self::NoMedia => "Kein Medienelement",
-            Self::MultipleMedia => "Mehrere Medienelemente – nicht eindeutig",
-            Self::Loading => "Medienelement lädt",
-            Self::DurationUnavailable => "Medienelement meldet keine nutzbare Dauer",
-            Self::Seeking => "Medienelement sucht Position",
-            Self::Ended => "Medienelement beendet",
-            Self::Paused => "Medienelement pausiert",
-            Self::Playing => "Medienelement nicht pausiert",
+            Self::NoMedia => "Kein Titel geladen",
+            Self::MultipleMedia => "Mehrere Player auf der Seite, Zuordnung unklar",
+            Self::Loading => "Titel wird geladen",
+            Self::DurationUnavailable => "Titellänge noch nicht bekannt",
+            Self::Seeking => "Springt zu einer anderen Stelle",
+            Self::Ended => "Titel zu Ende gespielt",
+            Self::Paused => "Wiedergabe angehalten",
+            Self::Playing => "Wiedergabe läuft",
         }
     }
 }

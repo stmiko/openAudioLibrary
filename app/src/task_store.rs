@@ -327,11 +327,10 @@ pub fn save_tags(path: &Path, tags: &Tags) -> io::Result<()> {
     output_folder::atomic_write(path, &bytes)
 }
 
-/// Größtes Coverbild, das gespeichert wird; die Seitenanalyse liefert
-/// höchstens 64 KiB.
-const MAX_COVER_BYTES: usize = 64 * 1024;
+/// Größtes Coverbild, das gespeichert wird; so viel lädt die Seite höchstens.
+const MAX_COVER_BYTES: usize = 1024 * 1024;
 
-fn cover_file(folder: &Path, id: &str) -> io::Result<PathBuf> {
+pub fn cover_file(folder: &Path, id: &str) -> io::Result<PathBuf> {
     if id.is_empty() || id.len() > 64 || !id.bytes().all(|c| c.is_ascii_alphanumeric()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
