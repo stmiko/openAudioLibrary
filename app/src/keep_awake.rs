@@ -1,25 +1,25 @@
-//! Hält PC und Bildschirm wach, solange aufgenommen wird.
+//! Keep the PC and screen awake while recording.
 //!
-//! Gemessen am 07-12-2026: Nach 15 min ohne Eingabe schaltete Windows den
-//! Bildschirm ab. Dabei verschwand der Audioausgang des Monitors
-//! (Kernel-PnP 1010 „überraschend entfernt“), die Wiedergabe blieb stehen und
-//! die Aufnahme von „God Is a DJ“ brach bei 411 s ab. Deshalb verlangt die
-//! Option neben dem System auch den Bildschirm (`ES_DISPLAY_REQUIRED`).
+//! Measured on 07-12-2026: After 15 minutes without input, Windows turned off the screen.
+//! The audio output of the monitor (Kernel-PnP 1010 "surprisingly removed") disappeared, the
+//! playback stopped and the recording of "God Is a DJ" broke off at 411 s. Therefore, in
+//! addition to the system, the option also requires the screen (`ES_DISPLAY_REQUIRED`).
 //!
-//! `SetThreadExecutionState` gilt für den aufrufenden Thread. Die App ruft
-//! [`set`] nur aus dem Thread der Oberfläche auf, der bis zum Ende läuft.
+//! `SetThreadExecutionState` applies to the calling thread. The app only calls [`set`] from
+//! the thread of the interface, which runs to the end.
 
 use std::fs;
 use std::io;
 use std::path::Path;
 
 use crate::output_folder::{app_data_dir, atomic_write};
+use crate::tr;
 
 const SETTING_FILE: &str = "keep-awake.txt";
 const ON: &str = "an";
 const OFF: &str = "aus";
 
-/// Gespeicherte Wahl; ohne Datei ist die Option aus.
+/// Saved choice; without file, the option is off.
 pub fn load() -> io::Result<bool> {
     load_from(&app_data_dir()?.join(SETTING_FILE))
 }
@@ -35,11 +35,15 @@ fn load_from(path: &Path) -> io::Result<bool> {
         OFF => Ok(false),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Gespeicherte Einstellung „wach halten“ ist ungültig",
+            tr!(
+                "Gespeicherte Einstellung „wach halten“ ist ungültig",
+                "Saved setting “keep awake” is invalid"
+            ),
         )),
     }
 }
 
+/// Saves the setting; the state of Windows does not change.
 pub fn save(on: bool) -> io::Result<()> {
     save_to(&app_data_dir()?.join(SETTING_FILE), on)
 }
@@ -48,12 +52,12 @@ fn save_to(path: &Path, on: bool) -> io::Result<()> {
     atomic_write(path, if on { ON } else { OFF }.as_bytes())
 }
 
-/// `true`: System und Bildschirm bleiben an, bis `set(false)` folgt.
-/// `false`: Windows darf wieder nach seinen Energieeinstellungen abschalten.
+/// `true`: System and screen remain on until `set(false)` follows. `false`: Windows is
+/// allowed to turn off again according to its power settings.
 ///
 /// # Errors
 ///
-/// Windows lehnt den Aufruf ab (Rückgabewert 0).
+/// Windows rejects the call (return value 0).
 #[cfg(not(test))]
 pub fn set(on: bool) -> Result<(), String> {
     use windows::Win32::System::Power::{
@@ -64,11 +68,14 @@ pub fn set(on: bool) -> Result<(), String> {
     } else {
         ES_CONTINUOUS
     };
-    // SAFETY: Die Funktion nimmt nur Flags und greift auf keinen Speicher des
-    // Aufrufers zu.
+    // SAFETY: The function only takes flags and does not access any memory of the caller.
     let previous = unsafe { SetThreadExecutionState(flags) };
     if previous.0 == 0 {
-        Err("Windows hat SetThreadExecutionState abgelehnt".into())
+        Err(tr!(
+            "Windows hat SetThreadExecutionState abgelehnt",
+            "Windows refused SetThreadExecutionState"
+        )
+        .into())
     } else {
         Ok(())
     }
@@ -76,12 +83,16 @@ pub fn set(on: bool) -> Result<(), String> {
 
 #[cfg(test)]
 thread_local! {
-    /// Angeforderte Zustände; in Tests wird Windows nicht gefragt.
+    /// Requested states; Windows is not asked in tests.
     pub static REQUESTED: std::cell::RefCell<Vec<bool>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Testfassung mit derselben Signatur wie die Windows-Fassung"
+)]
 pub fn set(on: bool) -> Result<(), String> {
     REQUESTED.with(|requested| requested.borrow_mut().push(on));
     Ok(())

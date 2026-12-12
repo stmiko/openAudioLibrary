@@ -1,17 +1,16 @@
-# Baut die Release-EXE und legt sie unter -OutputPath ab. Die Version in
-# Cargo.toml bleibt unveraendert, laufende App-Instanzen bleiben offen.
-# Ohne -OutputPath entsteht dist\openAudioLibrary-v<Version>.exe.
+# Build the release EXE and drop it under -OutputPath. The version in Cargo.toml remains
+# unchanged, running app instances remain open. Without -OutputPath,
+# dist\openAudioLibrary-v<Version>.exe is created.
 param(
     [string]$OutputPath,
-    # Nur die App inkrementell uebersetzen (lokaler Build).
+    # Enable incremental compilation only for the app in local builds.
     [switch]$Incremental
 )
 
 $ErrorActionPreference = 'Stop'
 
-# Der Projektpfad landet in RUSTFLAGS. Cargo uebersetzt alle Pakete neu,
-# sobald sich RUSTFLAGS aendern, auch wenn nur der Laufwerksbuchstabe
-# anders geschrieben ist (VS Code liefert "c:", die Konsole "C:").
+# Cargo recompiles all packages when RUSTFLAGS changes. Normalize the project path because
+# even the drive letter case can differ between VS Code and the console.
 $projectRoot = $PSScriptRoot
 if ($projectRoot -match '^[a-z]:') {
     $projectRoot = $projectRoot.Substring(0, 1).ToUpperInvariant() + $projectRoot.Substring(1)
@@ -19,8 +18,8 @@ if ($projectRoot -match '^[a-z]:') {
 $manifestPath = Join-Path $projectRoot 'Cargo.toml'
 $targetDir = Join-Path $projectRoot 'target'
 if (-not $OutputPath) {
-    # Eine Build-Nummer aus build.ps1 (OPEN_AUDIO_LIBRARY_VERSION) geht vor,
-    # sonst gilt die Version aus Cargo.toml.
+    # A build number from build.ps1 (OPEN_AUDIO_LIBRARY_VERSION) is used, otherwise the
+    # version from Cargo.toml applies.
     $versionText = $env:OPEN_AUDIO_LIBRARY_VERSION
     if (-not $versionText) {
         $manifest = [System.IO.File]::ReadAllText($manifestPath)
@@ -44,12 +43,11 @@ try {
     if ($Incremental) {
         $env:CARGO_PROFILE_RELEASE_INCREMENTAL = 'true'
     }
-    # Die C-Laufzeit wird fest eingebunden, damit die EXE ohne
-    # Visual-C++-Redistributable laeuft. Rust legt Quellpfade in der EXE
-    # ab (Panic-Meldungen, Debuginfo); Projektordner, Cargo- und
-    # Rustup-Verzeichnis werden deshalb auf neutrale Namen umgeschrieben,
-    # damit kein Benutzername in der weitergegebenen Datei steht. Der
-    # Linker speichert von der PDB nur den Dateinamen.
+    # The C runtime is firmly integrated so that the EXE runs without Visual C++
+    # redistributable. Rust stores source paths in the EXE (panic messages, debuginfo);
+    # project folders, cargo and rustup directories are therefore rewritten to neutral names
+    # so that no user name is in the transferred file. The linker only saves the file name
+    # from the PDB.
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
     $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
     $env:RUSTFLAGS = @(
@@ -61,17 +59,16 @@ try {
         "--remap-path-prefix=$rustupHome=rustup",
         '-C link-arg=/PDBALTPATH:%_PDB%'
     ) -join ' '
-    # C-Bibliotheken wie libopus legen ihre Quellpfade ueber __FILE__ ab
-    # (Meldungen der Laufzeitpruefungen). /pathmap schreibt das
-    # Cargo-Verzeichnis dort ebenso um; MSVC verlangt dafuer
-    # /experimental:deterministic.
+    # C libraries such as libopus store their source paths via __FILE__ (messages of the
+    # runtime exams). /pathmap rewrites the cargo directory there as well; MSVC requires
+    # /experimental:deterministic for this.
     $env:CFLAGS = @(
         $previousCFlags,
         '/experimental:deterministic',
         "/pathmap:$cargoHome=cargo"
     ) -join ' '
-    # rustup waehlt die Toolchain aus rust-toolchain.toml nur nach dem
-    # aktuellen Ordner, nicht nach --manifest-path.
+    # rustup selects the toolchain from rust-toolchain.toml only by the current folder, not
+    # by --manifest-path.
     Push-Location -LiteralPath $projectRoot
     try {
         & cargo build --release --locked --manifest-path $manifestPath --target-dir $targetDir

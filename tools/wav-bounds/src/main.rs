@@ -1,14 +1,12 @@
-//! Grenzmessung fuer WAV-Dateien: Dateien per Drag & Drop ins Fenster ziehen,
-//! Pegelverlauf ansehen, Schwelle einstellen, Beginn und Ende ablesen.
+//! Drag WAV files into the window to inspect levels, adjust the threshold and read the
+//! signal start and end times.
 //!
-//! Die Dateien werden nur gelesen. Jede Datei wird einmal vollstaendig in
-//! 10-ms-Fenstern gemessen; Aenderungen an den Reglern lesen danach nur noch
-//! die zwei betroffenen Fenster nach.
+//! The files are only read. Each file is measured once completely in 10 ms windows; changes
+//! to the controls then read only the two affected windows.
 
 #![windows_subsystem = "windows"]
-// Pixelkoordinaten (f32) und Frame-Zahlen (u64) werden fuer die Darstellung
-// ineinander umgerechnet; Rundung und Genauigkeitsverlust betreffen dabei
-// hoechstens einen Bildpunkt.
+// Pixel coordinates (f32) and frame numbers (u64) are converted into one another for the
+// display; rounding and loss of accuracy affect at most one pixel.
 #![allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -57,7 +55,7 @@ enum View {
     End,
 }
 
-/// Zuletzt berechnete Grenzen; gilt fuer genau diese Datei und Einstellungen.
+/// Recently calculated limits; applies to exactly this file and settings.
 struct Located {
     path: PathBuf,
     settings: Settings,
@@ -140,7 +138,7 @@ impl App {
             let repaint = ctx.clone();
             std::thread::spawn(move || {
                 let result = load(&worker_path, &worker_progress);
-                // Ist das Fenster schon zu, gibt es keinen Empfaenger mehr.
+                // If the window is already closed, there is no receiver anymore.
                 let _ = sender.send(result);
                 repaint.request_repaint();
             });
@@ -180,7 +178,7 @@ impl App {
         }
     }
 
-    /// Rechnet die Grenzen neu, wenn sich Datei oder Einstellungen geaendert haben.
+    /// Recalculates the limits if the file or settings have changed.
     fn current_bounds(&mut self) -> Option<&Result<Option<Bounds>, String>> {
         let path = self.selected.clone()?;
         let Some(Entry::Ready(loaded)) = self.entries.get(&path) else {
@@ -213,7 +211,7 @@ impl App {
         }
     }
 
-    /// Eine Zeile der Dateiliste im Stil des Navigationsbereichs von Windows 11.
+    /// A line of the file list in the style of the navigation pane of Windows 11.
     fn file_row(&self, ui: &mut egui::Ui, path: &Path) -> egui::Response {
         let (rect, response) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_HEIGHT), Sense::click());
@@ -488,7 +486,7 @@ fn render_result(ui: &mut egui::Ui, loaded: &Loaded, bounds: Option<Bounds>) {
         });
 }
 
-/// Sichtbarer Bereich in Frames (Beginn einschliesslich, Ende ausschliesslich).
+/// Visible area in frames (beginning included, end exclusive).
 fn view_range(
     loaded: &Loaded,
     bounds: Option<Bounds>,

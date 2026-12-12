@@ -1,94 +1,101 @@
-//! Aufnahme des Webplayer-Prozessbaums in einem Arbeitsthread und Prüfung
-//! des Ergebnisses, bevor es weiterverarbeitet wird.
+//! Record the web player process tree on a worker thread and verify the result before
+//! further processing.
 //!
-//! Eine Aufnahme, die die Prüfung nicht besteht (Zielprozess beendet, keine
-//! Audiodaten, nur Stille, unlesbare Datei), wird entfernt und als Fehler
-//! gemeldet. Eine bestandene Aufnahme bleibt bis zur Veröffentlichung unter
-//! ihrem temporären Namen.
+//! A recording that fails the check (target process finished, no audio data, only silence,
+//! unreadable file) is removed and reported as an error. A passed recording remains under
+//! its temporary name until publication.
 
 use std::{
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::app_log;
 use crate::dropouts;
 use crate::process_capture::{Captured, EndReason, Gap, Level, Mmcss, SealedWav, Summary};
 use crate::process_capture::{Recording, CHANNELS, LATE_WAIT, SAMPLE_RATE};
+use crate::{tr, trf};
 use wry::{WebView, WebViewExtWindows};
 
-/// Prozess-ID des WebView2-Browserprozesses dieser Webansicht.
+/// Process ID of the `WebView2` browser process of this web view.
 ///
 /// # Errors
 ///
-/// WebView2 meldet einen Fehler oder die ID 0.
+/// `WebView2` reports an error or ID 0.
 pub fn browser_process_id(webview: &WebView) -> Result<u32, String> {
     let mut pid = 0;
-    // SAFETY: Die Webansicht hält die COM-Schnittstelle für die Dauer des
-    // Aufrufs; `pid` ist ein gültiger Ausgabewert auf dem Stack.
-    unsafe { webview.webview().BrowserProcessId(&mut pid) }
-        .map_err(|error| format!("WebView2-Prozess konnte nicht ermittelt werden: {error}"))?;
+    // SAFETY: The web view holds the COM interface for the duration of the call; `pid` is a
+    // valid output value on the stack.
+    unsafe { webview.webview().BrowserProcessId(&raw mut pid) }.map_err(|error| {
+        trf!(
+            "WebView2-Prozess konnte nicht ermittelt werden: {error}",
+            "WebView2 process could not be determined: {error}"
+        )
+    })?;
     if pid == 0 {
-        return Err("WebView2 lieferte keine gültige Prozess-ID".into());
+        return Err(tr!(
+            "WebView2 lieferte keine gültige Prozess-ID",
+            "WebView2 delivered no valid process ID"
+        )
+        .into());
     }
     Ok(pid)
 }
 
-/// Format und Ort einer Aufnahme.
+/// Format and location of a recording.
 #[derive(Debug, Clone)]
 pub struct RecordingInfo {
-    /// Datei der Aufnahme: vor der Veröffentlichung die temporäre Datei,
-    /// danach die veröffentlichte Ausgabe.
+    /// Recording file: the temporary file before publication, then the published output.
     pub path: PathBuf,
-    /// Abtastrate in Hz.
+    /// sampling rate in Hz.
     pub sample_rate: u32,
-    /// Anzahl der Kanäle.
+    /// Number of channels.
     pub channels: u16,
 }
 
-/// Ergebnis einer Aufnahme oder Ausgabe.
+/// Result of a recording or output.
 #[derive(Debug)]
 pub struct RecordingSummary {
-    /// Format und Ort.
+    /// Format and location.
     pub info: RecordingInfo,
-    /// Länge in Frames.
+    /// length in frames.
     pub frames: u64,
 }
 
-/// Geprüfte, noch nicht veröffentlichte Aufnahme.
+/// Tested, not yet published recording.
 #[derive(Debug)]
 pub struct CaptureResult {
-    /// Kennzahlen; `info.path` ist die temporäre Datei.
+    /// Key figures; `info.path` is the temporary file.
     pub summary: RecordingSummary,
-    /// Die versiegelte Datei; ohne Veröffentlichung wird sie entfernt.
+    /// The sealed file; it is removed without publication.
     pub wav: SealedWav,
-    /// Beschreibung ergänzter Lücken oder gemeldeter Störungen.
+    /// Description of supplemented gaps or reported disturbances.
     pub warning: Option<String>,
-    /// Ende (exklusiv, WAV-Frame) der letzten ergänzten Lücke, wenn die
-    /// Unterbrechung nur aus Lücken besteht. Bei Discontinuities ist die
-    /// Lage nicht bekannt und der Wert fehlt.
+    /// End (exclusive, WAV frame) of the last completed gap if the interruption consists
+    /// only of gaps. With discontinuities, the location is not known and the value is
+    /// missing.
     pub gaps_end: Option<u64>,
-    /// Zahl der ergänzten Lücken.
+    /// Number of completed gaps.
     pub gaps: u32,
-    /// Frames, die für die Lücken eingefügt wurden.
+    /// Frames inserted for the gaps.
     pub gap_frames: u64,
-    /// Alle ergänzten Lücken einzeln (WAV-Frames der Rohaufnahme). Fehlt,
-    /// wenn es mehr sind, als einzeln festgehalten werden, oder wenn
-    /// Discontinuities gemeldet wurden, deren Lage nicht bekannt ist.
+    /// All supplemented gaps individually (WAV frames of the raw recording). Missing if
+    /// there are more than are detained individually or if discontinuities have been
+    /// reported whose situation is not known.
     pub gap_list: Option<Vec<Gap>>,
-    /// Abrupte Stille im Inhalt (WAV-Frames der Rohaufnahme), die nicht schon
-    /// als Lücke einzeln festgehalten ist.
+    /// Abrupt silence in the content (WAV frames of the raw recording), which is not already
+    /// captured as a gap individually.
     pub silences: Vec<Gap>,
 }
 
-/// Abrupte Stille in der Aufnahme ohne die Stellen, an denen die
-/// Prozessaufnahme selbst eine Lücke gefüllt hat.
+/// Abrupt silence in the recording without the spots where the process recording itself has
+/// filled a gap.
 fn unreported_silences(path: &Path, summary: &Summary) -> std::io::Result<Vec<Gap>> {
     let mut silences = dropouts::find(path)?;
-    // Sind nicht alle Lücken einzeln bekannt, gilt der ganze Bereich
-    // zwischen der ersten und der letzten als gemeldet.
+    // If not all gaps are individually known, the whole range between the first and the last
+    // is considered to be reported.
     let unlisted = summary.timeline.gap_span.filter(|_| {
         summary.timeline.gap_list.iter().flatten().count() < summary.timeline.gaps as usize
     });
@@ -103,7 +110,7 @@ fn unreported_silences(path: &Path, summary: &Summary) -> std::io::Result<Vec<Ga
     Ok(silences)
 }
 
-/// Siehe [`CaptureResult::gap_list`].
+/// See [`CaptureResult::gap_list`].
 fn complete_gap_list(summary: &Summary) -> Option<Vec<Gap>> {
     let gaps: Vec<Gap> = summary
         .timeline
@@ -117,13 +124,17 @@ fn complete_gap_list(summary: &Summary) -> Option<Vec<Gap>> {
     .then_some(gaps)
 }
 
-/// Entfernt eine abgelehnte Aufnahme und ergänzt die Meldung um das Ergebnis.
-pub(crate) fn rejected(message: String, wav: SealedWav) -> String {
+/// Removes a rejected recording and adds the result to the message.
+pub(crate) fn rejected(message: &str, wav: SealedWav) -> String {
     let path = wav.temp_path().to_path_buf();
     match wav.discard() {
-        Ok(()) => format!("{message}; die Datei wurde entfernt"),
-        Err(error) => format!(
+        Ok(()) => trf!(
+            "{message}; die Datei wurde entfernt",
+            "{message}; the file was removed"
+        ),
+        Err(error) => trf!(
             "{message}; die Teildatei {} konnte nicht entfernt werden: {error}",
+            "{message}; the partial file {} could not be removed: {error}",
             path.display()
         ),
     }
@@ -133,33 +144,43 @@ fn milliseconds(ticks: u64) -> String {
     format!("{}.{:03}", ticks / 10_000, ticks % 10_000 / 10)
 }
 
-/// Bedingungen, unter denen die Aufnahme lief: Puffergröße und
-/// MMCSS-Anmeldung des Aufnahmethreads.
+/// Conditions under which the recording ran: buffer size and MMCSS registration of the
+/// recording thread.
 fn conditions(summary: &Summary) -> String {
     let buffer = summary.buffer_frames.map_or_else(
-        || "Puffergröße nicht bekannt".to_owned(),
+        || tr!("Puffergröße nicht bekannt", "buffer size unknown").to_owned(),
         |frames| {
-            format!(
+            trf!(
                 "Puffer {frames} Frames ({} ms)",
+                "buffer {frames} frames ({} ms)",
                 u64::from(frames) * 1000 / u64::from(SAMPLE_RATE)
             )
         },
     );
     let mmcss = match summary.mmcss {
-        Mmcss::NotTried => "MMCSS nicht versucht".to_owned(),
+        Mmcss::NotTried => tr!("MMCSS nicht versucht", "MMCSS not tried").to_owned(),
         Mmcss::Registered { task_index } => {
-            format!("MMCSS „Pro Audio“ angemeldet (Aufgabe {task_index})")
+            trf!(
+                "MMCSS „Pro Audio“ angemeldet (Aufgabe {task_index})",
+                "MMCSS “Pro Audio” registered (task {task_index})"
+            )
         }
         Mmcss::Failed { code } => {
-            format!("MMCSS „Pro Audio“ abgelehnt (HRESULT 0x{code:08X})")
+            trf!(
+                "MMCSS „Pro Audio“ abgelehnt (HRESULT 0x{code:08X})",
+                "MMCSS “Pro Audio” refused (HRESULT 0x{code:08X})"
+            )
         }
     };
-    format!("Aufnahmebedingungen: {buffer}, {mmcss}")
+    trf!(
+        "Aufnahmebedingungen: {buffer}, {mmcss}",
+        "Recording conditions: {buffer}, {mmcss}"
+    )
 }
 
-/// Wo die Zeit beim Abholen blieb und wie weit Paketzeitstempel angepasst
-/// wurden. Steht bei jeder Aufnahme im Protokoll, auch ohne Lücke, damit
-/// sich gute und gestörte Aufnahmen vergleichen lassen.
+/// Where the time was picked up and how far packet timestamps were adjusted. It is in the
+/// log for every recording, even without a gap, so that good and disturbed recordings can be
+/// compared.
 fn timing_line(summary: &Summary) -> String {
     let timing = &summary.timing;
     format!(
@@ -177,8 +198,8 @@ fn timing_line(summary: &Summary) -> String {
     )
 }
 
-/// Stelle und Länge der einzeln festgehaltenen Lücken sowie die Wartezeit
-/// vor den betroffenen Abholungen.
+/// Location and length of individually recorded gaps as well as the waiting time before the
+/// relevant pick-ups.
 fn gap_details(summary: &Summary) -> String {
     let rate = u64::from(SAMPLE_RATE);
     let gaps: Vec<String> = summary
@@ -187,8 +208,9 @@ fn gap_details(summary: &Summary) -> String {
         .iter()
         .flatten()
         .map(|gap| {
-            format!(
+            trf!(
                 "bei {}.{:03} s {} ms",
+                "at {}.{:03} s {} ms",
                 gap.start / rate,
                 gap.start % rate * 1000 / rate,
                 gap.frames * 1000 / rate
@@ -208,9 +230,17 @@ fn gap_details(summary: &Summary) -> String {
     let waits = if waits.is_empty() {
         String::new()
     } else {
-        format!("; Warten vor diesen Abholungen: {}", waits.join(", "))
+        trf!(
+            "; Warten vor diesen Abholungen: {}",
+            "; waiting before these reads: {}",
+            waits.join(", ")
+        )
     };
-    format!("; einzelne Lücken: {}{waits}", gaps.join(", "))
+    trf!(
+        "; einzelne Lücken: {}{waits}",
+        "; single gaps: {}{waits}",
+        gaps.join(", ")
+    )
 }
 
 fn interruption(summary: &Summary) -> Option<String> {
@@ -219,13 +249,16 @@ fn interruption(summary: &Summary) -> Option<String> {
     }
     let gap_span = match summary.timeline.gap_span {
         Some((start, end)) => {
-            format!(", Lücken zwischen WAV-Frame {start} und {end} (Ende exklusiv)")
+            trf!(
+                ", Lücken zwischen WAV-Frame {start} und {end} (Ende exklusiv)",
+                ", gaps between WAV frame {start} and {end} (end exclusive)"
+            )
         }
         None => String::new(),
     };
     let gap_packets = summary.timeline.first_gap.map_or_else(String::new, |gap| {
-        format!(
-            ", erste Lücke: Paket davor {} Frames, Silent {}, Spitzenwert {}; Paket danach {} Frames, Silent {}, Spitzenwert {}",
+        trf!(
+            ", erste Lücke: Paket davor {} Frames, Silent {}, Spitzenwert {}; Paket danach {} Frames, Silent {}, Spitzenwert {}", ", first gap: packet before {} frames, silent {}, peak {}; packet after {} frames, silent {}, peak {}",
             gap.before.frames,
             gap.before.silent,
             gap.before.peak,
@@ -238,30 +271,30 @@ fn interruption(summary: &Summary) -> Option<String> {
         let previous = summary
             .timing
             .gap_previous_write
-            .map_or_else(|| "nicht verfügbar".to_owned(), |value| {
+            .map_or_else(|| tr!("nicht verfügbar", "not available").to_owned(), |value| {
                 format!("{} ms", milliseconds(value))
             });
         let between = summary
             .timing
             .gap_between_reads
-            .map_or_else(|| "nicht verfügbar".to_owned(), |value| {
+            .map_or_else(|| tr!("nicht verfügbar", "not available").to_owned(), |value| {
                 format!("{} ms", milliseconds(value))
             });
         let stages = match (summary.timing.gap_wait, summary.timing.gap_packet_read) {
-            (Some(wait), Some(packets)) => format!(
-                ", Warten auf Ereignis maximal {} ms, anschließendes Paketlesen maximal {} ms",
+            (Some(wait), Some(packets)) => trf!(
+                ", Warten auf Ereignis maximal {} ms, anschließendes Paketlesen maximal {} ms", ", waiting for event at most {} ms, following packet read at most {} ms",
                 milliseconds(wait),
                 milliseconds(packets)
             ),
             _ => String::new(),
         };
-        format!(
-            ", bei Lücken längste Paketabholung {} ms, Zeit seit voriger Abholung maximal {between} und vorangehendes Schreiben in Verarbeitungsreihenfolge maximal {previous}{stages}",
+        trf!(
+            ", bei Lücken längste Paketabholung {} ms, Zeit seit voriger Abholung maximal {between} und vorangehendes Schreiben in Verarbeitungsreihenfolge maximal {previous}{stages}", ", at gaps longest packet read {} ms, time since previous read at most {between} and preceding write in processing order at most {previous}{stages}",
             milliseconds(read)
         )
     });
-    Some(format!(
-        "Die Prozessaufnahme enthält eine Unterbrechung ({} Frames, {} Lücken mit {} eingefügten Frames, {} Discontinuities{}{}{}; {} Paketzeitstempel angepasst, maximal {} Frames früher und {} Frames später; längste Paketabholung {} ms, längste Zeit zwischen Abholungen {} ms, längstes Schreiben {} ms{}; {})",
+    Some(trf!(
+        "Die Prozessaufnahme enthält eine Unterbrechung ({} Frames, {} Lücken mit {} eingefügten Frames, {} Discontinuities{}{}{}; {} Paketzeitstempel angepasst, maximal {} Frames früher und {} Frames später; längste Paketabholung {} ms, längste Zeit zwischen Abholungen {} ms, längstes Schreiben {} ms{}; {})", "The process recording contains an interruption ({} frames, {} gaps with {} inserted frames, {} discontinuities{}{}{}; {} packet timestamps adjusted, at most {} frames earlier and {} frames later; longest packet read {} ms, longest time between reads {} ms, longest write {} ms{}; {})",
         summary.frames,
         summary.timeline.gaps,
         summary.timeline.gap_frames,
@@ -280,8 +313,8 @@ fn interruption(summary: &Summary) -> Option<String> {
     ))
 }
 
-/// Liest die versiegelte Datei zurück: Format und Länge müssen zur
-/// Aufnahme passen. `Ok(true)`, wenn ein Abtastwert außerhalb von ±1 liegt.
+/// Read back the sealed file: format and length must match the recording. `Ok(true)` if a
+/// sample is outside ±1.
 fn verify_wav(path: &Path, frames: u64) -> Result<bool, hound::Error> {
     let mut wav = hound::WavReader::open(path)?;
     let spec = wav.spec();
@@ -315,25 +348,31 @@ fn verify_wav(path: &Path, frames: u64) -> Result<bool, hound::Error> {
     Ok(false)
 }
 
-/// Prüft eine abgeschlossene Aufnahme. Nur eine durch Stopp beendete,
-/// lesbare Aufnahme mit Signal besteht; jede andere wird entfernt.
+/// Checks a completed recording. Only one readable recording with signal ended by stopping
+/// exists; each other is removed.
 ///
 /// # Errors
 ///
-/// Meldung mit dem Grund der Ablehnung und dem Ergebnis des Entfernens.
+/// Report with the reason for the refusal and the result of the removal.
 pub fn checked_summary(captured: Captured) -> Result<CaptureResult, String> {
     let Captured { summary, wav } = captured;
     app_log::info(app_log::Area::Recording, conditions(&summary));
     app_log::info(app_log::Area::Recording, timing_line(&summary));
     if summary.reason != EndReason::Stopped {
         return Err(rejected(
-            "Der Webplayer-Prozess wurde beendet; die Aufnahme ist unvollständig".into(),
+            tr!(
+                "Der Webplayer-Prozess wurde beendet; die Aufnahme ist unvollständig",
+                "The web player process ended; the recording is incomplete"
+            ),
             wav,
         ));
     }
     if summary.frames == 0 {
         return Err(rejected(
-            "Die Prozessaufnahme enthält keine Audiodaten".into(),
+            tr!(
+                "Die Prozessaufnahme enthält keine Audiodaten",
+                "The process recording contains no audio data"
+            ),
             wav,
         ));
     }
@@ -341,13 +380,19 @@ pub fn checked_summary(captured: Captured) -> Result<CaptureResult, String> {
         Ok(true) => {}
         Ok(false) => {
             return Err(rejected(
-                "Die Prozessaufnahme enthält nur Stille oder Quantisierungsrauschen".into(),
+                tr!(
+                    "Die Prozessaufnahme enthält nur Stille oder Quantisierungsrauschen",
+                    "The process recording contains only silence or quantisation noise"
+                ),
                 wav,
             ))
         }
         Err(error) => {
             return Err(rejected(
-                format!("WAV-Datei konnte nicht bestätigt werden: {error}"),
+                &trf!(
+                    "WAV-Datei konnte nicht bestätigt werden: {error}",
+                    "WAV file could not be confirmed: {error}"
+                ),
                 wav,
             ))
         }
@@ -356,7 +401,10 @@ pub fn checked_summary(captured: Captured) -> Result<CaptureResult, String> {
         Ok(silences) => silences,
         Err(error) => {
             return Err(rejected(
-                format!("Inhalt der Aufnahme konnte nicht geprüft werden: {error}"),
+                &trf!(
+                    "Inhalt der Aufnahme konnte nicht geprüft werden: {error}",
+                    "Recording content could not be checked: {error}"
+                ),
                 wav,
             ))
         }
@@ -382,8 +430,8 @@ pub fn checked_summary(captured: Captured) -> Result<CaptureResult, String> {
     })
 }
 
-/// Wie [`checked_summary`]; ein Fehler der Aufnahme wird als Text gemeldet.
-/// Ihre Teildatei hat die Aufnahme dann schon entfernt.
+/// Like [`checked_summary`]; an error of recording is reported as text. Your partial file
+/// has already removed the recording.
 pub(crate) fn checked_recording(
     result: Result<Captured, crate::process_capture::Error>,
 ) -> Result<CaptureResult, String> {
@@ -393,38 +441,41 @@ pub(crate) fn checked_recording(
     }
 }
 
-/// Meldung des Aufnahmearbeiters an die Oberfläche.
+/// Reporting the recording worker to the surface.
 #[derive(Debug)]
 pub enum Event {
-    /// Die Aufnahme läuft; Zeitstempel des ersten Pakets (100 ns, QPC).
+    /// The recording is running; timestamp of the first packet (100 ns, QPC).
     Started(u64),
-    /// Während der Aufnahme wurde eine Lücke mit Stille gefüllt.
+    /// During the recording, a gap was filled with silence.
     Gap(Gap),
-    /// Pegel der zuletzt geschriebenen Blöcke von je 50 ms.
+    /// signal level of the last written blocks of 50 ms each.
     Levels(Vec<Level>),
-    /// Die Aufnahme ist beendet und geprüft.
+    /// The recording is finished and checked.
     Finished(Box<Result<CaptureResult, String>>),
 }
 
-/// Aufnahme des Webplayer-Prozessbaums in einem eigenen Thread.
+/// Recording of the web player process tree in its own thread.
 pub struct ProcessRecording {
     stop: Sender<()>,
     events: Receiver<Event>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
+/// As long as `Drop` waits at most for the worker.
+const DROP_WAIT: Duration = Duration::from_secs(3);
+
 impl ProcessRecording {
-    /// Nimmt den eigenen Prozessbaum ab `pid` nach `destination` auf. Die
-    /// Zugehörigkeit zum eigenen Prozessbaum belegt weder, dass das
-    /// WebView-Profil exklusiv ist, noch dass ein Titel vollständig ist.
+    /// Takes your own process tree from `pid` to `destination`. Belonging to your own
+    /// process tree does not prove that the `WebView` profile is exclusive, nor that a track
+    /// is complete.
     ///
     /// # Errors
     ///
-    /// Der Arbeitsthread lässt sich nicht starten. Alle späteren Fehler
-    /// kommen als [`Event::Finished`].
+    /// The working thread cannot be started. All later errors come as [`Event::Finished`].
     pub fn start(pid: u32, destination: PathBuf) -> std::io::Result<Self> {
         let (stop, stop_rx) = mpsc::channel();
         let (event_tx, events) = mpsc::channel();
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("webview-process-recording".into())
             .spawn(move || {
                 let recording = match Recording::start(pid, &destination) {
@@ -446,7 +497,7 @@ impl ProcessRecording {
                     .send(Event::Started(recording.start_time()))
                     .is_err()
                 {
-                    // Niemand wartet mehr; `Drop` verwirft die Aufnahme.
+                    // No one waits anymore; `Drop` discards the recording.
                     drop(recording);
                     return;
                 }
@@ -470,49 +521,79 @@ impl ProcessRecording {
                 }
                 let result = checked_recording(recording.stop());
                 if event_tx.send(Event::Finished(Box::new(result))).is_err() {
-                    // Mit dem Ergebnis fällt auch die Datei weg (`SealedWav`).
+                    // With the result, the file is also omitted (`SealedWav`).
                     app_log::info(
                         app_log::Area::Recording,
                         "Prozessaufnahme: Ergebnis nicht zugestellt, Aufnahme verworfen",
                     );
                 }
             })?;
-        Ok(Self { stop, events })
+        Ok(Self {
+            stop,
+            events,
+            worker: Some(worker),
+        })
     }
 
-    /// Fordert das Ende der Aufnahme an; das Ergebnis kommt als
-    /// [`Event::Finished`].
+    /// Requests the end of recording; the result comes as [`Event::Finished`].
     ///
     /// # Errors
     ///
-    /// Der Arbeiter ist schon beendet.
+    /// The worker is already finished.
     pub fn request_stop(&self) -> Result<(), String> {
-        self.stop
-            .send(())
-            .map_err(|_| "Prozessaufnahmearbeiter ist bereits beendet".into())
+        self.stop.send(()).map_err(|_| {
+            tr!(
+                "Prozessaufnahmearbeiter ist bereits beendet",
+                "Process recording worker has already ended"
+            )
+            .into()
+        })
     }
 
-    /// Nächste Meldung des Arbeiters, ohne zu warten.
+    /// Next message from the worker, without waiting.
     ///
     /// # Errors
     ///
-    /// Keine Meldung vorhanden oder der Arbeiter ist beendet.
+    /// There is no report or the worker is finished.
     pub fn try_event(&self) -> Result<Event, TryRecvError> {
         self.events.try_recv()
     }
 }
 
 impl Drop for ProcessRecording {
-    /// Beendet den Arbeiter; sein Ergebnis wird nicht mehr abgeholt, die
-    /// Datei deshalb verworfen.
+    /// Finish the worker; his result is no longer picked up, therefore the file is
+    /// discarded. A maximum of [`DROP_WAIT`] is waited for the partial file to be removed
+    /// when the app is terminated.
     fn drop(&mut self) {
-        // Ist der Arbeiter schon beendet, gibt es nichts mehr anzuhalten.
+        // If the worker is already finished, there is nothing more to stop.
         if self.stop.send(()).is_err() {
             app_log::debug(
                 app_log::Area::Recording,
                 "Prozessaufnahme beim Verwerfen bereits beendet",
             );
         }
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        let deadline = Instant::now() + DROP_WAIT;
+        while !worker.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !worker.is_finished() {
+            app_log::warn(
+                app_log::Area::Recording,
+                "Prozessaufnahme beim Verwerfen nicht rechtzeitig beendet; eine Teildatei (.part) kann verbleiben",
+            );
+            return;
+        }
+        if worker.join().is_err() {
+            app_log::warn(
+                app_log::Area::Recording,
+                "Prozessaufnahmearbeiter beim Verwerfen abgebrochen",
+            );
+        }
+        // A result that has not yet been picked up is omitted here with its file.
+        while self.events.try_recv().is_ok() {}
     }
 }
 
@@ -521,8 +602,8 @@ mod tests {
     use super::*;
     use crate::process_capture::{CaptureTiming, Error, Report};
 
-    /// Schreibt eine 48-kHz-Stereo-WAV unter einem temporären Namen und
-    /// übergibt sie als versiegelte Aufnahme für `destination`.
+    /// Writes a 48 kHz stereo WAV under a temporary name and passes it as a sealed recording
+    /// for `destination`.
     fn sealed(destination: &Path, samples: &[i16]) -> SealedWav {
         let mut name = destination.file_name().unwrap().to_os_string();
         name.push(".0-0.part");
@@ -774,7 +855,7 @@ mod tests {
         );
         assert_eq!(result.gap_list, Some(vec![known]));
 
-        // Mehr Lücken als einzeln festgehalten: Der Bereich ist gemeldet.
+        // More gaps than individually recorded: The area is reported.
         timeline.gaps = 9;
         timeline.gap_span = Some((10_000, 40_000));
         let result = checked_summary(Captured {
@@ -785,7 +866,7 @@ mod tests {
             wav: sealed(&dir.path().join("viele.wav"), &samples),
         })
         .unwrap();
-        assert!(result.silences.is_empty());
+        assert_eq!(result.silences, Vec::<Gap>::new());
         assert_eq!(result.gap_list, None);
     }
 

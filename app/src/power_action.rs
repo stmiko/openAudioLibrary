@@ -1,13 +1,13 @@
-//! Ruhezustand oder Herunterfahren, nachdem die Aufgabenliste abgearbeitet
-//! ist.
+//! Hibernate or shut down after processing the task list.
 //!
-//! Der Ruhezustand läuft über `SetSuspendState` mit `bHibernate = TRUE`, ob er
-//! zur Verfügung steht, sagt `IsPwrHibernateAllowed` (beide powrprof.dll).
-//! Heruntergefahren wird mit `shutdown.exe /s /t 0` aus dem Systemordner.
+//! The sleep mode runs over `SetSuspendState` with `bHibernate = TRUE`, whether it is
+//! available, says `IsPwrHibernateAllowed` (both powrprof.dll). It is shut down with
+//! `shutdown.exe /s /t 0` from the system folder.
 
+use crate::tr;
 use std::path::PathBuf;
 
-/// Was nach dem letzten Titel geschehen soll.
+/// What to do after the last track.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AfterRun {
     #[default]
@@ -17,19 +17,20 @@ pub enum AfterRun {
 }
 
 impl AfterRun {
+    /// Display name for the selection.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Nothing => "Nichts tun",
-            Self::Hibernate => "Ruhezustand",
-            Self::Shutdown => "Herunterfahren",
+            Self::Nothing => tr!("Nichts tun", "Do nothing"),
+            Self::Hibernate => tr!("Ruhezustand", "Hibernate"),
+            Self::Shutdown => tr!("Herunterfahren", "Shut down"),
         }
     }
 }
 
-/// `true`, wenn Windows den Ruhezustand erlaubt.
+/// `true` if Windows allows sleep.
 #[cfg(not(test))]
 pub fn hibernate_available() -> bool {
-    // SAFETY: Die Funktion hat keine Parameter und liest nur den Systemzustand.
+    // SAFETY: The function has no parameters and only reads the system state.
     unsafe { windows::Win32::System::Power::IsPwrHibernateAllowed() }.as_bool()
 }
 
@@ -48,19 +49,18 @@ fn shutdown_program() -> Result<PathBuf, String> {
     Ok(root.join("System32").join("shutdown.exe"))
 }
 
-/// Führt `action` aus. `Nothing` tut nichts.
+/// Executes `action`. `Nothing` does nothing.
 ///
 /// # Errors
 ///
-/// Windows lehnt den Ruhezustand ab oder `shutdown.exe` lässt sich nicht
-/// starten beziehungsweise meldet einen Fehler.
+/// Windows rejects sleep or `shutdown.exe` does not start or reports an error.
 #[cfg(not(test))]
 pub fn perform(action: AfterRun) -> Result<(), String> {
     match action {
         AfterRun::Nothing => Ok(()),
         AfterRun::Hibernate => {
-            // SAFETY: Die drei Werte sind einfache Wahrheitswerte; die Funktion
-            // greift auf keinen Speicher des Aufrufers zu.
+            // SAFETY: The three values are simple truth values; the function does not access
+            // any memory of the caller.
             unsafe {
                 use windows::Win32::Foundation::BOOLEAN;
                 windows::Win32::System::Power::SetSuspendState(
@@ -88,12 +88,16 @@ pub fn perform(action: AfterRun) -> Result<(), String> {
 
 #[cfg(test)]
 thread_local! {
-    /// Ausgeführte Aktionen; in Tests wird nichts wirklich ausgelöst.
+    /// Actions carried out; nothing is really triggered in tests.
     pub static PERFORMED: std::cell::RefCell<Vec<AfterRun>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Testfassung mit derselben Signatur wie die Windows-Fassung"
+)]
 pub fn perform(action: AfterRun) -> Result<(), String> {
     PERFORMED.with(|performed| performed.borrow_mut().push(action));
     Ok(())

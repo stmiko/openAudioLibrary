@@ -1,14 +1,12 @@
-//! Liest Kopf und Samples einer WAV-Datei.
+//! Read headers and samples of a WAV file.
 //!
-//! Aufbau nach "Multimedia Programming Interface and Data Specifications 1.0"
-//! (IBM/Microsoft, 1991), Abschnitte RIFF und WAVE: Datei = "RIFF", Laenge,
-//! "WAVE", danach Abschnitte (Kennung, 4 Byte Laenge little-endian, Inhalt,
-//! bei ungerader Laenge ein Fuellbyte). Das Erweiterungsformat
-//! `WAVE_FORMAT_EXTENSIBLE` (0xFFFE) folgt der Microsoft-Dokumentation zu
-//! `WAVEFORMATEXTENSIBLE`: `cbSize` = 22, danach `wValidBitsPerSample`,
-//! `dwChannelMask` und die `SubFormat`-GUID, deren erste zwei Byte das
-//! eigentliche Format tragen (`KSDATAFORMAT_SUBTYPE_PCM` = 1,
-//! `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` = 3).
+//! Structure according to "Multimedia Programming Interface and Data Specifications 1.0"
+//! (IBM/Microsoft, 1991), sections RIFF and WAVE: file = "RIFF", length, "WAVE", then
+//! sections (identification, 4 bytes length little-endian, content, if the odd length is one
+//! fill byte). The extension format `WAVE_FORMAT_EXTENSIBLE` (0xFFFE) follows the Microsoft
+//! documentation for `WAVEFORMATEXTENSIBLE`: `cbSize` = 22, then `wValidBitsPerSample`,
+//! `dwChannelMask` and the `SubFormat` GUID, whose first two bytes carry the actual format
+//! (`KSDATAFORMAT_SUBTYPE_PCM` = 1, `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` = 3).
 
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -16,12 +14,12 @@ const FORMAT_PCM: u16 = 1;
 const FORMAT_FLOAT: u16 = 3;
 const FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
-/// Speicherform eines einzelnen Samples.
+/// Memory form of a single sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SampleFormat {
-    /// Ganzzahl mit 8 (vorzeichenlos), 16, 24 oder 32 Bit.
+    /// Integer with 8 (unsigned), 16, 24 or 32 bits.
     Int(u16),
-    /// Gleitkomma mit 32 oder 64 Bit.
+    /// 32-bit or 64-bit floating point.
     Float(u16),
 }
 
@@ -33,27 +31,27 @@ impl SampleFormat {
     }
 }
 
-/// Formatangaben und Lage der Audiodaten.
+/// Format and position of the audio data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WavInfo {
-    /// Anzahl der Kanaele.
+    /// Number of channels.
     pub channels: u16,
-    /// Abtastrate in Hz.
+    /// sampling rate in Hz.
     pub rate: u32,
-    /// Speicherform der Samples.
+    /// Storage form of the samples.
     pub format: SampleFormat,
-    /// Bytes pro Frame (alle Kanaele eines Zeitpunkts).
+    /// Bytes per frame (all channels of a time).
     pub block_align: u16,
-    /// Position des ersten Datenbytes in der Datei.
+    /// Position of the first data byte in the file.
     pub data_offset: u64,
-    /// Laenge der Audiodaten in Byte, auf die Dateigroesse begrenzt.
+    /// Length of audio data in bytes, limited to file size.
     pub data_len: u64,
-    /// Laenge laut Kopf, falls sie ueber das Dateiende hinausreicht.
+    /// Length reported by the header if it exceeds the file size.
     pub declared_len: Option<u64>,
 }
 
 impl WavInfo {
-    /// Anzahl vollstaendiger Frames in den Audiodaten.
+    /// Number of complete frames in the audio data.
     #[must_use]
     pub fn frames(&self) -> u64 {
         self.data_len / u64::from(self.block_align)
@@ -83,7 +81,7 @@ fn parse_fmt(body: &[u8]) -> io::Result<(u16, u32, u16, SampleFormat)> {
     let bits = u16_at(body, 14).ok_or_else(short)?;
 
     let tag = if tag == FORMAT_EXTENSIBLE {
-        // SubFormat-GUID beginnt bei Byte 24 des fmt-Inhalts.
+        // SubFormat GUID starts at Byte 24 of the fmt content.
         u16_at(body, 24).ok_or_else(|| invalid("WAVE_FORMAT_EXTENSIBLE without SubFormat"))?
     } else {
         tag
@@ -108,12 +106,12 @@ fn parse_fmt(body: &[u8]) -> io::Result<(u16, u32, u16, SampleFormat)> {
     Ok((channels, rate, block_align, format))
 }
 
-/// Liest den Kopf bis zum Beginn des data-Abschnitts.
+/// Read the header until the start of the data section.
 ///
 /// # Errors
 ///
-/// Lesefehler, keine RIFF/WAVE-Datei, fehlender oder fehlerhafter
-/// fmt- bzw. data-Abschnitt und nicht unterstuetzte Formate.
+/// Read error, no RIFF/WAVE file, missing or incorrect fmt/data section and unsupported
+/// formats.
 pub fn read_header<R: Read + Seek>(reader: &mut R) -> io::Result<WavInfo> {
     let file_len = reader.seek(SeekFrom::End(0))?;
     reader.seek(SeekFrom::Start(0))?;
@@ -171,7 +169,7 @@ pub fn read_header<R: Read + Seek>(reader: &mut R) -> io::Result<WavInfo> {
     }
 }
 
-/// Wandelt ein Sample in den Bereich -1.0 bis 1.0.
+/// Converts a sample to the range -1.0 to 1.0.
 #[must_use]
 pub fn decode(format: SampleFormat, raw: &[u8]) -> Option<f64> {
     let value = match format {
@@ -179,8 +177,8 @@ pub fn decode(format: SampleFormat, raw: &[u8]) -> Option<f64> {
         SampleFormat::Int(16) => f64::from(i16::from_le_bytes(raw.try_into().ok()?)) / 32_768.0,
         SampleFormat::Int(24) => {
             let wide = [0, *raw.first()?, *raw.get(1)?, *raw.get(2)?];
-            // Die drei Byte landen in den oberen 24 Bit; das Verschieben
-            // nach rechts uebernimmt das Vorzeichen.
+            // The three bytes land in the upper 24 bits; the shift to the right takes over
+            // the sign.
             f64::from(i32::from_le_bytes(wide) >> 8) / 8_388_608.0
         }
         SampleFormat::Int(32) => {
@@ -193,7 +191,7 @@ pub fn decode(format: SampleFormat, raw: &[u8]) -> Option<f64> {
     Some(value)
 }
 
-/// Laenge eines Samples in Byte.
+/// The length of a sample in bytes.
 #[must_use]
 pub fn sample_bytes(format: SampleFormat) -> usize {
     format.bytes()
@@ -211,8 +209,8 @@ pub mod tests {
     use super::*;
     use std::io::Cursor;
 
-    /// Baut eine WAV-Datei im Speicher. `extra` wird als zusaetzlicher
-    /// Abschnitt vor "data" eingefuegt.
+    /// Builds a WAV file in memory. `extra` is inserted as an additional section before
+    /// "data".
     #[must_use]
     pub fn build(
         tag: u16,
@@ -281,7 +279,7 @@ pub mod tests {
             &[0; 8],
         );
         let info = read_header(&mut Cursor::new(file)).unwrap();
-        // 12 RIFF + 8+16 fmt + 8+3+1 LIST + 8 data-Kopf
+        // 12 RIFF + 8+16 fmt + 8+3+1 LIST + 8 data header
         assert_eq!(info.data_offset, 56);
         assert_eq!(info.format, SampleFormat::Float(32));
         assert_eq!(info.frames(), 2);
@@ -298,7 +296,7 @@ pub mod tests {
     #[test]
     fn data_length_beyond_file_end_is_limited() {
         let mut file = build(FORMAT_PCM, 1, 8_000, 16, None, &[0; 10]);
-        // Laengenfeld des data-Abschnitts auf 1000 setzen
+        // Set the length field of the data section to 1000
         file[40..44].copy_from_slice(&1000u32.to_le_bytes());
         let info = read_header(&mut Cursor::new(file)).unwrap();
         assert_eq!(info.data_len, 10);

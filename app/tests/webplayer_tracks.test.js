@@ -80,8 +80,8 @@ function setup(hostname = "music.amazon.de", isTop = true, reducedMotion = false
     advance: milliseconds => { now += milliseconds; } };
 }
 
-// Ansicht zum Stöbern: nichts spielt, Abspielknöpfe sind gesperrt, der Rest
-// der Seite bleibt bedienbar.
+// View to browse: nothing plays, play buttons are locked, the rest of the page remains
+// operable.
 {
   let paused = 0;
   class HTMLMediaElement { pause() { paused += 1; } play() { return Promise.resolve(); } }
@@ -129,7 +129,7 @@ function setup(hostname = "music.amazon.de", isTop = true, reducedMotion = false
   assert.equal(blocked("keydown", [node("INPUT")]), false);
 }
 
-// Ohne die Kennung bleibt die Wiedergabe unangetastet.
+// Without the identifier, the playback remains untouched.
 {
   class HTMLMediaElement { play() { return "läuft"; } }
   const { windowEvents } = setup("music.amazon.de", true, false, {}, { HTMLMediaElement });
@@ -176,6 +176,20 @@ for (const state of [false, true]) {
     type: "analysis_result", id: 37, tracks: [],
     structure: { header: [], skipped: [], path: "/", track_links: 0, row_menus: 0, id_elements: [], testids: [], years: [], rows: [], menu_paths: [], menu_context: null }
   });
+}
+
+// The own controls follow the app's language, also when it changes later.
+{
+  const { elements, window } = setup("music.amazon.de", true, false, {}, { __audioLibraryLanguage: "en" });
+  const add = elements.find(element => element.textContent === "+ Add");
+  assert.ok(add);
+  assert.equal(add["aria-label"], "Add track to the task list");
+  const analysis = elements.find(element => element["aria-label"] === "Analyse page and choose tracks");
+  assert.ok(analysis);
+  assert.equal(analysis.title, "Analyse page and choose tracks");
+  window.__audioLibrarySetLanguage("de");
+  assert.equal(analysis["aria-label"], "Seite analysieren und Titel auswählen");
+  assert.equal(analysis.title, "Seite analysieren und Titel auswählen");
 }
 
 {
@@ -286,7 +300,7 @@ for (const state of [false, true]) {
   const fire = type => documentEvents[type]({ type, target: element });
   fire("play");
   fire("playing");
-  // The web player reported 262.01 s at position 258.28 s after initially reporting 262.10 s.
+  // The web player reported 262.01 s at position 258.28 s after initial reporting 262.10 s.
   advance(258280);
   element.currentTime = 258.28;
   element.duration = 262.01;
@@ -379,7 +393,7 @@ for (const state of [false, true]) {
   assert.equal(messages.filter(message => message.type === "track_boundary").at(-1).track.id, "B2");
 }
 
-// Im Webplayer gemessene durationchange-Werte vom 04.12.2026.
+// Durationchange values measured in the web player from 04.12.2026.
 for (const [initial, corrected, changeAt] of [[262.1, 262.007, 258.223], [300.327, 300.213, 296.442]]) {
   const { messages, media, currentTracks, documentEvents, advance } = setup();
   currentTracks.push({
@@ -625,7 +639,7 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
     getAttribute: () => null, getClientRects: () => [1], children: [],
     getBoundingClientRect: () => ({ left: 20, top: 220, width: 120, height: 20 })
   });
-  // Länge wie in einer Titelzeile: ein Blattelement mit „m:ss“.
+  // Length as in a track line: a leaf element with “m:ss”.
   const lengthCell = { children: [], textContent: " 5:00 " };
   const coverLink = link("A1", "");
   const titleLink = link("A1", "Testtitel");
@@ -639,7 +653,7 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   window.__audioLibrarySetRecognition(true);
   documentEvents.pointerover({ composedPath: () => [region([coverLink, titleLink])] });
   assert.equal(addButton.style.display, "block");
-  // Kein Platz über dem Bereich: Der Knopf bleibt an dessen Oberkante.
+  // No space above the area: The button remains at its top edge.
   assert.equal(addButton.style.top, "20px");
   messages.length = 0;
   addButton.events.click({ preventDefault() {}, stopPropagation() {} });
@@ -658,10 +672,9 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   assert.equal(analysis.events.mouseenter, undefined);
 }
 
-// Playlist-Kachel: Knopf erscheint, Klick öffnet die Playlist über ihren
-// Link, die Auswahl folgt erst, wenn die Titel geladen und stabil sind.
-// Adressformen wie gemessen: in der Seite mit Bindestrichen, beim Teilen
-// ohne (/user-playlists/<ID>?ref=...).
+// Playlist tile: button appears, click opens the playlist via its link, the selection does
+// not follow until the tracks are loaded and stable. Address forms as measured: in the page
+// with hyphens, when sharing without (/user-playlists/<ID>?ref=...).
 {
   const { elements, messages, window, location, anchors, rowMenus, intervals, documentEvents, Element, HTMLAnchorElement } = setup();
   let opened = 0;
@@ -685,7 +698,7 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   const check = intervals.at(-1);
   window.__audioLibrarySetRecognition(true);
 
-  // Während der Sperre kein Playlist-Knopf, sonst wechselte die Seite.
+  // During the lock no playlist button, otherwise the page changed.
   window.__audioLibrarySetLocked(true);
   documentEvents.pointerover({ composedPath: () => [tile([playlistLink("340a73f0-6e69-4e35-9b46-a214242451ac"), playlistLink("340a73f0-6e69-4e35-9b46-a214242451ac")])] });
   assert.equal(addButton.style.display, "none");
@@ -701,18 +714,18 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   assert.equal(addButton.style.display, "none");
   assert.deepEqual(messages, []);
 
-  // Noch auf der alten Seite: keine Auswahl.
+  // Still on the old side: no choice.
   check();
   assert.deepEqual(messages.filter(message => message.type === "open_analysis"), []);
-  // Playlist geöffnet. Wie gemessen steht zuerst nur der Titel des
-  // Mini-Players auf der Seite; er allein öffnet keine Auswahl.
+  // Playlist open. As measured, first only the track of the mini-player is on the side; it
+  // alone does not open a selection.
   location.pathname = "/user-playlists/340a73f0-6e69-4e35-9b46-a214242451ac";
   anchors.push(trackLink("A1", "Eins"));
   check();
   check();
   assert.deepEqual(messages.filter(message => message.type === "open_analysis"), []);
-  // Die Zeilen laden nach: erst bei gleicher Zeilenzahl in zwei Prüfungen
-  // öffnet sich die Auswahl, und nur einmal.
+  // The lines reload: only with the same number of lines in two checks the selection opens,
+  // and only once.
   rowMenus.push(rowMenu("B0AAAAAAA1", "Weitere Optionen für Erste Zeile"));
   check();
   rowMenus.push(rowMenu("B0AAAAAAA2", "Weitere Optionen für Zweite Zeile"));
@@ -722,10 +735,10 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   check();
   assert.deepEqual(messages.filter(message => message.type === "open_analysis"), [{ type: "open_analysis" }]);
 
-  // Kacheln mit Links zu verschiedenen Playlists sind nicht eindeutig.
+  // Tiles with links to different playlists are inconclusive.
   documentEvents.pointerover({ composedPath: () => [tile([playlistLink("1dc6630de308400d9618bfd0a9f1930eengb"), playlistLink("a7d3703aa532416b9710d943049e028edede")])] });
   assert.equal(addButton.style.display, "none");
-  // Ein Titel hat Vorrang und stellt den Knopf zurück.
+  // A track has priority and resets the button.
   documentEvents.pointerover({ composedPath: () => [anchors[0]] });
   assert.equal(addButton.textContent, "+ Hinzufügen");
   messages.length = 0;
@@ -734,8 +747,8 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   assert.equal(opened, 1);
 }
 
-// Gemessener Aufbau einer Playlist-Kachel: Der Zeiger steht auf Elementen
-// innerhalb eines 197×197 großen Links mit der ID in Bindestrich-Schreibweise.
+// Measured structure of a playlist tile: The pointer stands on elements within a 197×197
+// large link with the ID in hyphen notation.
 {
   const { elements, window, documentEvents, Element, HTMLAnchorElement } = setup();
   const inner = Object.assign(new Element(), {
@@ -754,12 +767,12 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   documentEvents.pointerover({ composedPath: () => [inner, inner, inner, tile] });
   assert.equal(addButton.style.display, "block");
   assert.equal(addButton.textContent, "+ Playlist");
-  // Über dem Bereich, 4 px Überlappung bei 30 px Knopfhöhe.
+  // Above the area, 4 px overlap at 30 px button height.
   assert.equal(addButton.style.top, "34px");
 }
 
-// Medienereignisse fürs Protokoll: jedes Ereignis außer timeupdate, dieses
-// nur an neuen 10-s-Marken; ein Sprung setzt die Marke zurück.
+// Media events for log: any event except timeupdate, this one only at new 10-s marks; a jump
+// resets the mark.
 {
   const { messages, media, currentTracks, documentEvents, advance } = setup();
   currentTracks.push({
@@ -795,18 +808,18 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   });
   assert.equal(events[2].duration, 262.1);
   assert.ok(events.every(message => !JSON.stringify(message).includes("example.test")));
-  // Die Medienzeitmeldung für die laufende Titelbeobachtung bleibt bestehen.
+  // The media time report for the ongoing track observation remains in place.
   assert.ok(messages.some(message => message.type === "media_position"));
 }
 
-// Gemessener Aufbau einer Playlist-Zeile: Sie verlinkt nur das Album; die
-// Titel-ID steht als `id` am Knopf für das Zeilenmenü, der Titel in dessen
-// `aria-label`. Zeilen ohne diese Form werden nicht übernommen. Sobald
-// Zeilen da sind, bleibt der Titel des Mini-Players außen vor.
+// Measured structure of a playlist line: It only links to the album; the track ID stands as
+// `id` on the button for the line menu, the track in its `aria-label`. Lines without this
+// form are not adopted. As soon as lines are there, the track of the mini-player remains
+// outside.
 {
   const { messages, window, anchors, rowMenus, HTMLAnchorElement } = setup();
   const rowMenu = (id, label) => ({ id, getAttribute: name => (name === "aria-label" ? label : null) });
-  // Mini-Player mit einem Titel, der nicht zur Playlist gehört.
+  // Mini-player with a track that is not part of the playlist.
   anchors.push(Object.assign(new HTMLAnchorElement(), {
     href: "https://music.amazon.de/tracks/B0MINI0001", innerText: "Läuft gerade", textContent: "Läuft gerade",
     getAttribute: name => (name === "data-testid" ? "MiniPlayer_Title" : null), getClientRects: () => [1]
@@ -829,8 +842,7 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   ] }]);
 }
 
-// Medien-Metadaten: Titel, Künstler und Album werden bei jeder Änderung
-// gemeldet, leere Felder als null.
+// Media metadata: Track, artist and album are reported at each change, empty fields as zero.
 {
   const mediaSession = { metadata: null };
   const { messages, intervals } = setup("music.amazon.de", true, false, { navigator: { mediaSession } });
@@ -843,7 +855,7 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
     { type: "now_playing", title: "God Is a DJ", artist: "Faithless", album: null, artwork: null }
   ]);
   mediaSession.metadata.album = "Sunday 8PM";
-  // Fremde Bildquelle wird übergangen, die Größe des Cover-Servers auf 1000 gesetzt.
+  // Foreign image source is passed over, the size of the cover server is set to 1000.
   mediaSession.metadata.artwork = [
     { src: "https://example.com/x.jpg" },
     { src: "https://m.media-amazon.com/images/I/41jG5Sk5jfL._UR64,64_.jpg" }
@@ -853,13 +865,13 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
     type: "now_playing", title: "God Is a DJ", artist: "Faithless", album: "Sunday 8PM",
     artwork: "https://m.media-amazon.com/images/I/41jG5Sk5jfL._SL1000_.jpg"
   }]);
-  // So liefert der Webplayer die Adresse.
+  // This is how the web player provides the address.
   mediaSession.metadata.artwork = [{ src: "https://m.media-amazon.com/images/I/91us7magJcL._SS512_.jpg" }];
   intervals.forEach(callback => callback());
   assert.equal(nowPlaying().at(-1).artwork, "https://m.media-amazon.com/images/I/91us7magJcL._SL1000_.jpg");
 }
 
-// Das Bild aus den Medien-Metadaten wird geladen und zum Titeltext gemeldet.
+// The image from the media metadata is loaded and reported to the track text.
 (async () => {
   const fetch = async url => ({
     ok: true,
@@ -872,7 +884,7 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   assert.deepEqual(messages.filter(message => message.type === "now_playing_cover"),
     [{ type: "now_playing_cover", title: "Eins", bytes: [255, 216, 255, 217] }]);
 
-  // Gibt es das große Bild nicht, kommt das kleine.
+  // If the big picture does not exist, the small one comes.
   const asked = [];
   const onlySmall = async url => {
     asked.push(url);
@@ -891,10 +903,10 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   process.exitCode = 1;
 });
 
-// Gemessener Inhalt einer Playlist-Zeile: Künstler- und Album-Link, die Dauer
-// als eigenes Textstück und ein Coverbild von m.media-amazon.com. Das Cover
-// wird nach dem Ergebnis gelesen; fremde Bildquellen, andere Bildtypen und zu
-// große Bilder werden nicht gemeldet.
+// Measured content of a playlist line: artist and album link, the duration as a separate
+// piece of text and a cover image from m.media-amazon.com. The cover is read according to
+// the result; foreign image sources, other image types and images too large are not
+// reported.
 (async () => {
   const fetched = [];
   const responses = {
@@ -933,7 +945,7 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   };
   const rowMenu = (id, title, content) => {
     const container = row(content);
-    // Wie gemessen liegt der Knopf einige Ebenen unter der Zeile.
+    // As measured, the button lies a few levels below the line.
     const inner = { querySelectorAll: () => [], parentNode: {}, parentElement: container };
     return { id, getAttribute: name => (name === "aria-label" ? `Weitere Optionen für ${title}` : null),
       querySelectorAll: () => [], parentNode: inner, parentElement: inner };
@@ -973,8 +985,7 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   ]);
   assert.ok(fetched.every(([, credentials]) => credentials === "omit"));
   assert.deepEqual(messages.slice(1), [{ type: "cover", analysis: 9, track: "B0AAAAAAA1", bytes: [255, 216, 255, 217] }]);
-  // „+ Hinzufügen“ an einem Titel mit Zeile schickt Künstler und Album mit,
-  // wie die Seitenanalyse.
+  // “+ Add” on a track with line sends artist and album along, like the page analysis.
   const addButton = elements.find(element => element["aria-label"] === "Titel zur Aufgabenliste hinzufügen");
   window.__audioLibrarySetRecognition(true);
   const link = Object.assign(new HTMLAnchorElement(), {
@@ -988,7 +999,7 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   addButton.events.click({ preventDefault() {}, stopPropagation() {} });
   assert.deepEqual(messages[added].details,
     { id: "B0AAAAAAA1", artist: "Minuit Machine", album: "Infrarouge", year: null });
-  // Das Cover der Zeile folgt als eigene Meldung.
+  // The cover of the line follows as its own message.
   for (let i = 0; i < 10; i++) await Promise.resolve();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(messages.filter(message => message.type === "track_cover"),
@@ -998,9 +1009,9 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   process.exitCode = 1;
 });
 
-// Playlist für Unterordner: Die Seitenanalyse einer geöffneten Playlist
-// meldet ID, Name und die Titel-IDs ihrer Zeilen. Der Name kommt aus der
-// einzigen sichtbaren Überschrift, sonst aus der geöffneten Kachel.
+// Playlist for subfolders: The page analysis of an open playlist reports the ID, name and
+// track IDs of its lines. The name comes from the only visible heading, otherwise from the
+// opened tile.
 {
   const store = new Map();
   const sessionStorage = {
@@ -1012,17 +1023,17 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
     setup("music.amazon.de", true, false, { sessionStorage });
   const rowMenu = (id, label) => ({ id, getAttribute: name => (name === "aria-label" ? label : null) });
   const id = "340a73f0-6e69-4e35-9b46-a214242451ac";
-  // Außerhalb einer Playlist: keine Angabe.
+  // Outside of a playlist: no indication.
   rowMenus.push(rowMenu("B0AAAAAAA1", "Weitere Optionen für Eins"));
   messages.length = 0;
   window.__audioLibraryAnalyze(1);
   assert.equal(messages[0].playlist, undefined);
-  // Playlist ohne Überschrift und ohne Kachel: nur die ID.
+  // Playlist without heading and without tile: only the ID.
   location.pathname = `/user-playlists/${id}`;
   messages.length = 0;
   window.__audioLibraryAnalyze(2);
   assert.deepEqual(messages[0].playlist, { id, name: null, source: null, tracks: ["B0AAAAAAA1"] });
-  // Über die Kachel geöffnet: deren Text.
+  // Opened over the tile: their text.
   const addButton = elements.find(element => element["aria-label"] === "Titel zur Aufgabenliste hinzufügen");
   window.__audioLibrarySetRecognition(true);
   const tile = Object.assign(new HTMLAnchorElement(), {
@@ -1037,7 +1048,7 @@ for (const invalidation of ["source", "track", "paused", "past_end", "increase"]
   messages.length = 0;
   window.__audioLibraryAnalyze(3);
   assert.deepEqual(messages[0].playlist, { id, name: "Sommer Mix", source: "Kachel", tracks: ["B0AAAAAAA1"] });
-  // Eine sichtbare Überschrift hat Vorrang; zwei sind nicht eindeutig.
+  // A visible heading takes precedence; two are ambiguous.
   headings.push({ textContent: "  Meine  Liste ", getClientRects: () => [1] });
   headings.push({ textContent: "Verborgen", getClientRects: () => [] });
   messages.length = 0;
@@ -1054,8 +1065,8 @@ assert.equal(setup("example.com").elements.length, 0);
 assert.equal(setup("music.amazon.de", false).elements.length, 0);
 console.log("Webplayer-Analyse-Button: Tests bestanden.");
 
-// Sperre während einer Aufnahme: echte Klicks und Tasten werden abgefangen,
-// eigene Knöpfe und Klicks der App selbst nicht; das Band zeigt den Zustand.
+// Lock during a recording: real clicks and buttons are intercepted, not own buttons and
+// clicks of the app itself; the tape shows the state.
 {
   const { elements, window, windowEvents } = setup();
   const banner = elements.find(element => /gesperrt/.test(element.textContent || ""));
@@ -1083,8 +1094,8 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   assert.equal(fire("keydown"), true);
   assert.equal(fire("click", { trusted: false }), false);
   assert.equal(fire("click", { path: [addButton] }), false);
-  // Ein abgefangener Klick holt den Hinweis unter das angeklickte Element,
-  // innerhalb des Fensters; unten ohne Platz darüber.
+  // An intercepted click fetches the note under the clicked element, within the window; at
+  // the bottom with no space above it.
   assert.equal(banner.style.top, "0");
   banner.offsetWidth = 400;
   banner.offsetHeight = 30;
@@ -1110,8 +1121,8 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   window.__audioLibrarySetLocked(false);
 }
 
-// Findet die Analyse höchstens einen Titel, meldet sie den Seitenaufbau:
-// Elemente mit Titel-ID-förmiger `id`, gruppiert, und passende `data-testid`.
+// If the analysis finds at most one track, it reports the page structure: elements grouped
+// with Track ID-shaped `id`, and matching `data-testid`.
 {
   const { messages, window, location, pageElements } = setup();
   location.pathname = "/albums/B0ALBUM001";
@@ -1158,12 +1169,12 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   });
 }
 
-// Songlisten eines Albums, Aufbau wie gemessen: Ein Eintrag enthält die
-// Zeile direkt und den Menüknopf unter „ListItemStack“. Titel und Dauer kommen
-// aus der Zeile, die Titel-ID vom Knopf. Auf der Album-Seite gilt das Jahr aus
-// dem Seitenkopf, auf einer Titelseite das Datum im Infokasten der Songliste.
-// Einträge ohne genau eine Zeile bleiben weg. Der erste Text ist der Titel,
-// ein zweiter der Künstler der Zeile; eine Zeile ohne Text bleibt weg.
+// Song lists of an album, structure as measured: An entry contains the line directly and the
+// menu button under "ListItemStack". Track and duration come from the line, the track ID
+// from the button. On the album page, the year applies from the page header, on a track page
+// the date in the info box of the song list. Entries without exactly one line remain away.
+// The first text is the track, a second of the artists of the line; a line without text
+// remains.
 {
   const { messages, window, pageElements, releaseDate, selected } = setup();
   const testid = value => name => (name === "data-testid" ? value : null);
@@ -1214,8 +1225,8 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   assert.equal(messages[0].structure, undefined);
 }
 
-// Umgebung des ersten Album-Menüknopfs: erster Vorfahr mit einer Zeile, die
-// Zahl der Zeilen und Knöpfe darunter, ihre Reihenfolge und beide Wege.
+// Environment of the first album menu button: first ancestor with one line, the number of
+// lines and buttons underneath, their order and both ways.
 {
   const { messages, window, pageElements } = setup();
   const testid = value => name => (name === "data-testid" ? value : null);
@@ -1241,9 +1252,9 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   });
 }
 
-// Nach dem Ende einer Aufnahme hält die Seite neu startende Wiedergaben an,
-// bis der Benutzer selbst klickt oder eine Taste drückt. Ohne vorherige
-// Sperre (etwa beim Laden) wird nichts angehalten.
+// After the end of a recording, the page will stop restarting playbacks until the user
+// clicks or presses a button. Without a previous block (for example, when loading), nothing
+// is stopped.
 {
   const { window, windowEvents } = setup();
   const media = () => ({ tagName: "AUDIO", paused: false, pause() { this.paused = true; } });
@@ -1273,8 +1284,8 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   assert.equal(element.paused, false, "nach einem echten Klick spielt der Webplayer");
 }
 
-// Auf Album-Seiten meldet die Analyse den Seitenkopf mit: Überschriften,
-// Textstücke unter Kennungen des Kopfs und Bilder vom Cover-Server.
+// On album pages, the analysis reports the page header with: headings, text pieces under
+// header identifiers and pictures from the cover server.
 {
   const { messages, window, location, pageElements } = setup();
   location.pathname = "/albums/B0ALBUM001";
@@ -1300,9 +1311,9 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   ]);
 }
 
-// Album-Seite: Albumname und Künstler aus dem Seitenkopf landen in den
-// Angaben jeder Zeile, und das Album wird wie eine Playlist gemeldet.
-// Kommt eine Kennung des Kopfs doppelt vor, fehlt die Angabe.
+// Album Page: Album names and artists from the page header end up in the specifications of
+// each line, and the album is reported as a playlist. If a header identifier is duplicated,
+// the information is missing.
 {
   const { messages, window, location, pageElements } = setup();
   location.pathname = "/albums/B0ALBUM001";
@@ -1327,11 +1338,11 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   );
   entry("B0AAAAAAA1", ["1", "Insomnia (Monster Mix)", "08:42"]);
   entry("B0AAAAAAA2", ["2", "God Is a DJ", "03:29"]);
-  // Gemessen: Gastbeitrag mit zweitem Text; er ist der Künstler der Zeile.
+  // Measured: Guest contribution with second text; he is the artist of the line.
   entry("B0AAAAAAA4", ["9", "One Step Too Far (Radio Edit)", "Faithless [feat. Dido]", "03:26"]);
-  // Mehr als zwei Texte: der erste ist der Titel, ein Künstler fehlt.
+  // More than two texts: the first is the track, an artist is missing.
   entry("B0AAAAAAA5", ["10", "Titel", "A", "B", "03:00"]);
-  // Ohne Text bleibt die Zeile weg.
+  // Without text, the line is left out.
   entry("B0AAAAAAA6", ["11", "03:00"]);
   window.__audioLibraryAnalyze(11);
   const result = messages.at(-1);
@@ -1360,8 +1371,8 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   assert.equal(messages.at(-1).playlist, undefined);
 }
 
-// Album-Seite: Das Cover kommt aus dem Hintergrundbild mit derselben Bild-ID
-// in 256 × 256. Es wird einmal geladen und für jede Zeile gemeldet.
+// Album page: The cover comes from the background image with the same image ID in 256 × 256.
+// It is loaded once and reported for each line.
 (async () => {
   const fetched = [];
   const fetch = async url => {
@@ -1384,13 +1395,13 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
     outer.querySelectorAll = () => [row, ...own, stack, menu];
     pageElements.push(menu);
   };
-  // Gemessen: Die Kennung sitzt über dem Bild, nicht am Bild.
+  // Measured: The identifier sits above the image, not on the image.
   const wrapper = { children: [{}], getAttribute: testid("DetailPage_BackgroundImage"), parentElement: null };
   const background = {
     tagName: "IMG", children: [], getAttribute: () => null, parentElement: wrapper,
     currentSrc: "https://m.media-amazon.com/images/I/518h8edQLNL._UR1280,688_.jpg"
   };
-  // Ein anderes Bild vom selben Server unter anderer Kennung zählt nicht.
+  // Another image from the same server under a different identifier does not count.
   const tile = {
     tagName: "IMG", children: [], getAttribute: () => null,
     parentElement: { children: [{}], getAttribute: testid("Tile_ImageBackground"), parentElement: null },
@@ -1410,7 +1421,7 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   assert.deepEqual(fetched, ["https://m.media-amazon.com/images/I/518h8edQLNL._UR256,256_.jpg"]);
   assert.deepEqual(messages.filter(message => message.type === "cover").map(message => message.track),
     ["B0AAAAAAA1", "B0AAAAAAA2"]);
-  // Fremde Bildquelle: kein Cover.
+  // Foreign image source: no cover.
   background.currentSrc = "https://example.com/images/I/518h8edQLNL._UR1280,688_.jpg";
   fetched.length = 0;
   window.__audioLibraryAnalyze(22);
@@ -1421,10 +1432,9 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   process.exitCode = 1;
 });
 
-// Titelseite, gemessen mit „Ecuador“ von Sash!: Album aus
-// „PageHeaderMetadata_Album“, Künstler aus „PageHeaderMetadata_Primary“,
-// Cover aus dem Hintergrundbild. Das gilt für die Songliste nur, wenn der
-// Titel der Überschrift genau eine ihrer Zeilen ist.
+// On the track page for “Ecuador” by Sash!, the album comes from “PageHeaderMetadata_Album”,
+// the artist from “PageHeaderMetadata_Primary” and the cover from the background image.
+// Apply these to the song list only if exactly one row matches the heading.
 (async () => {
   const fetched = [];
   const fetch = async url => {
@@ -1458,7 +1468,7 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
     { tagName: "IMG", children: [], getAttribute: () => null, parentElement: wrapper,
       currentSrc: "https://m.media-amazon.com/images/I/515tsnddCiL._UR1280,640_.jpg" }
   );
-  // Gemessen: Die Zeile des laufenden Titels hat keine Nummer.
+  // Measured: The line of the running track has no number.
   entry("B01MF4EVA0", 0, ["Ecuador (Original Radio Edit)", "03:32"]);
   entry("B01M21YM4E", 1, ["2", "Ecuador (Original 12\" Mix)", "05:25"]);
   const analyses = () => messages.filter(message => message.type === "analysis_result");
@@ -1476,8 +1486,8 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   assert.deepEqual(fetched, ["https://m.media-amazon.com/images/I/515tsnddCiL._UR256,256_.jpg"]);
   assert.deepEqual(messages.filter(message => message.type === "cover").map(message => message.track),
     ["B01MF4EVA0", "B01M21YM4E"]);
-  // Steht der Titel der Überschrift nicht in der Liste, ist nicht belegt,
-  // dass die Liste zu diesem Album gehört: keine Angaben, keine Playlist.
+  // Without a matching row, the list cannot be linked to this album. Omit metadata and
+  // playlist.
   headline.textContent = "Ein anderer Titel";
   fetched.length = 0;
   window.__audioLibraryAnalyze(32);
@@ -1491,10 +1501,10 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   process.exitCode = 1;
 });
 
-// Titelseite mit Gastkünstlern, gemessen am 07-12-2026 auf „New Religion“:
-// Der Seitenkopf führt „Bebe Rexha“, „&“, „Faithless“ einzeln; Zeilen mit
-// Gast tragen hinter dem Titel „Bebe Rexha & …“. Solche Zeilen fehlten, und
-// mit „New Religion“ fehlte auch das Album der ganzen Liste.
+// Track page with guest artists, measured on 07-12-2026 on "New Religion": The page header
+// leads "Bebe Rexha", "&", "Faithless" individually; lines with guest bear behind the track
+// "Bebe Rexha & ...". Such lines were missing, and with “New Religion” also the album of the
+// whole list was missing.
 (async () => {
   const fetch = async () => ({ ok: false });
   const { messages, window, location, pageElements } = setup("music.amazon.de", true, false, { fetch });
@@ -1534,9 +1544,8 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
     ["B0GWPZKWCH", "New Religion"],
     ["B0GWPYNG5B", "Sad Girls"]
   ]);
-  // Der Kopf nennt keinen einzelnen Künstler; nur Zeilen mit eigenem
-  // Künstlertext bekommen einen. Das Album gilt, weil die Überschrift jetzt
-  // genau eine Zeile der Liste ist.
+  // The header does not name a single artist; only lines with their own artist text get one.
+  // The album applies because the heading is now exactly one line of the list.
   assert.deepEqual(result.details.map(details => [details.id, details.album, details.artist]), [
     ["B0AAAAAAA1", "DIRTY BLONDE [Explicit]", undefined],
     ["B0GWPZKWCH", "DIRTY BLONDE [Explicit]", "Bebe Rexha & Faithless"],
@@ -1548,7 +1557,7 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   process.exitCode = 1;
 });
 
-// Nachschlagen einer Titelseite, gemessen am 11-12-2026 auf „/tracks/…“.
+// Look up a track page, measured on 11-12-2026 on "/tracks/...".
 (async () => {
   const recording = (id, values) => [{ textContent: JSON.stringify({ "@type": "BreadcrumbList" }) }, { textContent: "kein JSON" }, {
     textContent: JSON.stringify({ "@type": "MusicRecording", url: `https://music.amazon.de/tracks/${id}`, ...values })
@@ -1572,7 +1581,7 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   const testid = value => name => (name === "data-testid" ? value : null);
   const header = (value, text) => ({ children: [], textContent: text, getAttribute: testid(value), parentElement: null });
 
-  // Oberfläche mit „music-detail-header“: Angaben sofort, Bild ohne Größe.
+  // Surface with "music-detail-header": information immediately, image without size.
   const image = { getAttribute: name => (name === "image-src" ? "https://m.media-amazon.com/images/I/61aeoFQXEYL.jpg" : null) };
   const first = await lookup("B0BTWRZPPH", recording("B0BTWRZPPH", {
     byArtist: { name: "Nightwish" }, inAlbum: { name: "&quot;Oceanborn&quot; &amp; mehr" }, datePublished: "1998-12-07T10:00Z"
@@ -1584,13 +1593,13 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   ]);
   assert.equal(first.elements.length, 0);
 
-  // Das große Bild fehlt: das kleine wird genommen.
+  // The big picture is missing: the small one is taken.
   const small = await lookup("B0BTWRZPPH", [], page => { page.selected["music-detail-header[image-src]"] = image; }, 40,
     url => url.includes("_SL1000_"));
   assert.equal(small.requested.at(-1), "https://m.media-amazon.com/images/I/61aeoFQXEYL._UR256,256_.jpg");
   assert.equal(small.messages[0].type, "track_cover");
 
-  // Andere Oberfläche: der Kopf nennt alle Künstler, das JSON-LD nur einen.
+  // Other surface: the header lists all artists, the JSON-LD only one.
   const guest = recording("B0GWPZKWCH", {
     byArtist: { name: "Bebe Rexha" }, inAlbum: { name: "DIRTY BLONDE [Explicit]" }, datePublished: "2026-03-06T00:00:00.000Z"
   });
@@ -1601,7 +1610,7 @@ console.log("Webplayer-Analyse-Button: Tests bestanden.");
   assert.deepEqual(late.messages, [{ type: "track_details", details: {
     id: "B0GWPZKWCH", artist: "Bebe Rexha & Faithless", album: "DIRTY BLONDE [Explicit]", year: "2026" } }]);
 
-  // Beschreibung eines anderen Titels: lieber keine Angabe als eine falsche.
+  // Description of another track: rather no indication than a false one.
   const other = await lookup("B0GWPZKWCH", recording("B0BTWRZPPH", { byArtist: { name: "Nightwish" } }), () => {}, 40);
   assert.deepEqual(other.messages, [{ type: "track_details", details: { id: "B0GWPZKWCH", artist: null, album: null, year: null } }]);
 })().catch(error => {

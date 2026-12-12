@@ -1,5 +1,5 @@
-//! Liest Aufnahmen der App (48 kHz, Stereo, 16 Bit) aus FLAC oder WAV Frame
-//! für Frame. Andere Formate werden abgelehnt, nicht umgerechnet.
+//! Read recordings of the app (48 kHz, stereo, 16 bit) from FLAC or WAV frame for frame.
+//! Other formats are rejected, not converted.
 
 #![forbid(unsafe_code)]
 
@@ -7,22 +7,22 @@ use std::io;
 use std::path::Path;
 
 use crate::process_capture::{CHANNELS, SAMPLE_RATE};
+use crate::tr;
 
-/// Linker und rechter Abtastwert.
+/// left and right samples.
 pub type Frame = [i16; 2];
 
-/// Fehler für Dateien, deren Inhalt nicht zur Erwartung passt.
+/// Error for files whose content does not fit the expectation.
 pub fn invalid(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.into())
 }
 
-/// Ruft `take` für jeden Frame auf, bis die Datei endet oder `take` mit
-/// `false` abbricht. Alles außer `.flac` wird als WAV gelesen, auch die
-/// temporären Dateien der Aufnahme.
+/// Calls `take` for each frame until the file ends or `take` cancels with `false`.
+/// Everything except `.flac` is read as WAV, even the temporary files of the recording.
 ///
 /// # Errors
 ///
-/// Lesefehler und Dateien in einem anderen Format.
+/// Reading errors and files in another format.
 pub fn visit(path: &Path, take: impl FnMut(Frame) -> bool) -> io::Result<()> {
     let flac = path
         .extension()
@@ -35,7 +35,9 @@ pub fn visit(path: &Path, take: impl FnMut(Frame) -> bool) -> io::Result<()> {
         each_frame(
             reader.samples().map(|sample| {
                 let value = sample.map_err(|error| invalid(error.to_string()))?;
-                i16::try_from(value).map_err(|_| invalid("Sample außerhalb von 16 Bit"))
+                i16::try_from(value).map_err(|_| {
+                    invalid(tr!("Sample außerhalb von 16 Bit", "sample outside 16 bit"))
+                })
             }),
             take,
         )
@@ -60,7 +62,10 @@ fn check_format(rate: u32, channels: u32, bits: u32) -> io::Result<()> {
     if rate == SAMPLE_RATE && channels == u32::from(CHANNELS) && bits == 16 {
         Ok(())
     } else {
-        Err(invalid("nicht im Format der Prozessaufnahme"))
+        Err(invalid(tr!(
+            "nicht im Format der Prozessaufnahme",
+            "not in the format of the process recording"
+        )))
     }
 }
 
@@ -69,9 +74,12 @@ fn each_frame(
     mut take: impl FnMut(Frame) -> bool,
 ) -> io::Result<()> {
     while let Some(left) = samples.next() {
-        let right = samples
-            .next()
-            .ok_or_else(|| invalid("unvollständiger letzter Frame"))?;
+        let right = samples.next().ok_or_else(|| {
+            invalid(tr!(
+                "unvollständiger letzter Frame",
+                "incomplete last frame"
+            ))
+        })?;
         if !take([left?, right?]) {
             break;
         }

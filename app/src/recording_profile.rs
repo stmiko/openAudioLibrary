@@ -7,12 +7,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// `WebView2` profile for recording. As long as the value lives, it keeps the lock file open
+/// without sharing, thus excluding other instances.
 pub struct RecordingProfile {
     path: PathBuf,
     _lock: File,
 }
 
 impl RecordingProfile {
+    /// Occupies the profile under `base` and creates the folders as needed.
+    ///
+    /// # Errors
+    ///
+    /// Another instance holds the lock file, or a folder cannot be created.
     pub fn acquire(base: &Path) -> io::Result<Self> {
         fs::create_dir_all(base)?;
         let lock = OpenOptions::new()
@@ -27,6 +34,7 @@ impl RecordingProfile {
         Ok(Self { path, _lock: lock })
     }
 
+    /// Profile folder `WebView2-Recording`.
     pub fn path(&self) -> &Path {
         &self.path
     }

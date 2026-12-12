@@ -1,23 +1,24 @@
-//! Pegelanzeige der laufenden oder zuletzt beendeten Aufnahme: Wellenform
-//! des Titels mit Abspielposition, Zeitraster und roten Linien an
-//! Fehlerstellen, daneben ein Stereo-Aussteuerungsmesser in dBFS. Grundlage
-//! sind die Pegel der Blöcke, die tatsächlich in die Datei geschrieben wurden.
+//! Waveform and stereo level meter (dBFS) for the current or most recent recording. The
+//! waveform shows playback position, a time grid and red markers for glitches. Levels come
+//! from blocks written to the file.
 
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::numeric;
 use crate::process_capture::{levels::BLOCK_FRAMES, Gap, Level, SAMPLE_RATE};
+use crate::{tr, trf};
 
-/// Untere Grenze der Skala des Aussteuerungsmessers.
+/// Lower limit of the scale of the level meter.
 const FLOOR_DB: f32 = -70.0;
-/// Rücklauf der Anzeige, wie bei digitalen Spitzenmessern üblich.
+/// return of the display, as is customary with digital tip knives.
 const RELEASE_DB_PER_SECOND: f32 = 20.0;
-/// So lange steht die Spitzenmarke.
+/// So long is the top mark.
 const HOLD_SECONDS: f32 = 1.5;
-/// Höchstens zwei Stunden Blöcke; danach wächst die Liste nicht weiter.
+/// A maximum of two-hour blocks; then the list does not grow further.
 const MAX_BLOCKS: usize = 2 * 60 * 60 * 20;
-/// Skalenwerte zwischen den beiden Balken des Messers.
+/// Scale values between the two bars of the knife.
 const SCALE: [f32; 5] = [-48.0, -24.0, -12.0, -6.0, 0.0];
 
 const PANEL: egui::Color32 = egui::Color32::from_rgb(20, 25, 32);
@@ -27,7 +28,7 @@ const WAVE_RMS: egui::Color32 = egui::Color32::from_rgb(118, 214, 158);
 const SCALE_TEXT: egui::Color32 = egui::Color32::from_rgb(120, 132, 146);
 const METER_RED: egui::Color32 = egui::Color32::from_rgb(232, 72, 66);
 const METER_TRACK: egui::Color32 = egui::Color32::from_rgb(11, 14, 18);
-/// Farben des Messers in dBFS; dazwischen gehen sie weich ineinander über.
+/// Colors of the knife in dBFS; between them they merge softly into each other.
 const METER_COLORS: [(f32, egui::Color32); 6] = [
     (FLOOR_DB, egui::Color32::from_rgb(26, 112, 84)),
     (-18.0, egui::Color32::from_rgb(70, 196, 130)),
@@ -36,20 +37,20 @@ const METER_COLORS: [(f32, egui::Color32); 6] = [
     (-3.0, egui::Color32::from_rgb(238, 122, 62)),
     (0.0, METER_RED),
 ];
-/// Linie an einer Fehlerstelle.
+/// Line at a fault point.
 pub const FAULT: egui::Color32 = egui::Color32::from_rgb(255, 48, 48);
 
-/// Pegel und Lücken einer Aufnahme, nach WAV-Frames.
+/// Signal levels and gaps of a recording, according to WAV frames.
 #[derive(Debug, Default)]
 pub struct Levels {
     blocks: Vec<Level>,
     gaps: Vec<Gap>,
-    /// Ankunft der jüngsten Blöcke; daran misst der Rücklauf des Messers.
+    /// Arrival of the youngest blocks; this is measured by the return of the knife.
     arrived: Option<Instant>,
 }
 
-/// Lage des Titels in der WAV: Frame und Titelposition des Titelstarts,
-/// dazu der Frame des Titelendes, sobald es bekannt ist.
+/// Location of the track in the WAV: frame and track position of the track start, plus the
+/// frame of the track end as soon as it is known.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Timebase {
     pub start_frame: u64,
@@ -58,26 +59,26 @@ pub struct Timebase {
 }
 
 impl Timebase {
-    /// Titelposition eines WAV-Frames; außerhalb des Titels `None`.
+    /// Track position of a WAV frame; outside the track `None`.
     fn seconds(&self, frame: u64) -> Option<f64> {
         let inside = frame >= self.start_frame && self.end_frame.is_none_or(|end| frame < end);
         inside.then(|| {
-            self.start_seconds + (frame - self.start_frame) as f64 / f64::from(SAMPLE_RATE)
+            self.start_seconds
+                + numeric::f64_from_u64(frame - self.start_frame) / f64::from(SAMPLE_RATE)
         })
     }
 }
 
-/// Anzeige eines Kanals im Aussteuerungsmesser, dBFS.
+/// Indication of a channel in the level meter, dBFS.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Reading {
     pub level: f32,
     pub hold: f32,
 }
 
-/// Pegel aller Blöcke, die in eine Spalte der Wellenform fallen: die
-/// höchste Spitze und der Effektivwert über alle Blöcke der Spalte. So
-/// bleiben leisere und lautere Stellen auch bei vielen Blöcken je Spalte
-/// unterscheidbar.
+/// Signal levels of all blocks that fall into a column of the waveform: the highest peak and
+/// the rms value over all blocks of the column. Thus, quieter and noisy places remain
+/// distinguishable even in the case of many blocks per column.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Column {
     pub peak: [f32; 2],
@@ -85,6 +86,7 @@ pub struct Column {
 }
 
 impl Levels {
+    /// Applies signal level blocks. From `MAX_BLOCKS` (two hours) nothing is added.
     pub fn add(&mut self, levels: Vec<Level>, now: Instant) {
         if levels.is_empty() {
             return;
@@ -94,21 +96,22 @@ impl Levels {
         self.arrived = Some(now);
     }
 
+    /// Notes a gap for the display.
     pub fn add_gap(&mut self, gap: Gap) {
         self.gaps.push(gap);
     }
 
-    /// Alle gemeldeten Lücken in Frames der Aufnahme.
+    /// All reported gaps in frames of recording.
     pub fn gaps(&self) -> &[Gap] {
         &self.gaps
     }
 
-    /// Alle Lücken sind gefüllt; die Linien entfallen.
+    /// All gaps are filled; the lines are omitted.
     pub fn clear_gaps(&mut self) {
         self.gaps.clear();
     }
 
-    /// Höchste Spitze des ganzen Titels je Kanal, für die stehende Anzeige.
+    /// Highest peak of the entire track per channel, for the standing display.
     fn title_peak(&self, base: Option<&Timebase>) -> [Reading; 2] {
         let mut peak = [0.0_f32; 2];
         if let Some(base) = base {
@@ -124,8 +127,8 @@ impl Levels {
         })
     }
 
-    /// Anzeige des Messers: sofortiger Anstieg, Rücklauf mit
-    /// [`RELEASE_DB_PER_SECOND`], Spitzenmarke für [`HOLD_SECONDS`].
+    /// Indication of the knife: immediate rise, return with [`RELEASE_DB_PER_SECOND`], top
+    /// mark for [`HOLD_SECONDS`].
     pub fn meter(&self, now: Instant) -> [Reading; 2] {
         let silent = Reading {
             level: FLOOR_DB,
@@ -134,13 +137,15 @@ impl Levels {
         let Some(arrived) = self.arrived else {
             return [silent; 2];
         };
-        let block = BLOCK_FRAMES as f32 / SAMPLE_RATE as f32;
+        let block = numeric::f32_from_u32(BLOCK_FRAMES) / numeric::f32_from_u32(SAMPLE_RATE);
         let since = now.saturating_duration_since(arrived).as_secs_f32();
-        // Nach dieser Zeit ist jeder Block auf den Boden der Skala gefallen.
-        let window = (-FLOOR_DB / RELEASE_DB_PER_SECOND / block).ceil() as usize + 1;
+        // After this time, each block has fallen to the bottom of the scale.
+        let window = numeric::saturating_usize(f64::from(
+            (-FLOOR_DB / RELEASE_DB_PER_SECOND / block).ceil(),
+        )) + 1;
         let mut readings = [silent; 2];
         for (back, level) in self.blocks.iter().rev().take(window).enumerate() {
-            let age = since + back as f32 * block;
+            let age = since + numeric::f32_from_usize(back) * block;
             for (reading, peak) in readings.iter_mut().zip(level.peak) {
                 let db = decibels(peak);
                 reading.level = reading.level.max(db - RELEASE_DB_PER_SECOND * age);
@@ -156,8 +161,8 @@ impl Levels {
         readings
     }
 
-    /// Wellenform des Titels in `width` Spalten über `duration` Sekunden.
-    /// Spalten ohne Block bleiben leer.
+    /// Waveform of the track in `width` columns over `duration` seconds. Columns without a
+    /// block remain empty.
     pub fn columns(&self, base: &Timebase, duration: f64, width: usize) -> Vec<Option<Column>> {
         let mut columns = vec![None; width];
         let mut counts = vec![0u32; width];
@@ -168,39 +173,51 @@ impl Levels {
             let Some(at) = base.seconds(level.start) else {
                 continue;
             };
-            let index = (at / duration * width as f64).floor();
-            if !(0.0..width as f64).contains(&index) {
+            let index = (at / duration * numeric::f64_from_usize(width)).floor();
+            if !(0.0..numeric::f64_from_usize(width)).contains(&index) {
                 continue;
             }
-            let column: &mut Column = columns[index as usize].get_or_insert_default();
-            counts[index as usize] += 1;
-            for channel in 0..2 {
-                column.peak[channel] = column.peak[channel].max(level.peak[channel]);
-                // Erst Summe der Quadrate, unten der Effektivwert daraus.
-                column.rms[channel] += level.rms[channel] * level.rms[channel];
+            let index = numeric::saturating_usize(index);
+            let (Some(column), Some(count)) = (columns.get_mut(index), counts.get_mut(index))
+            else {
+                continue;
+            };
+            let column: &mut Column = column.get_or_insert_default();
+            *count += 1;
+            for (peak, &level_peak) in column.peak.iter_mut().zip(&level.peak) {
+                *peak = peak.max(level_peak);
+            }
+            // First the sum of the squares, at the bottom the root-mean-square value.
+            for (rms, &level_rms) in column.rms.iter_mut().zip(&level.rms) {
+                *rms += level_rms * level_rms;
             }
         }
         for (column, count) in columns.iter_mut().zip(counts) {
             if let Some(column) = column {
-                column.rms = column.rms.map(|squares| (squares / count as f32).sqrt());
+                column.rms = column
+                    .rms
+                    .map(|squares| (squares / numeric::f32_from_u32(count)).sqrt());
             }
         }
         columns
     }
 
-    /// Lücken im Titel als Anfang und Ende in Sekunden.
+    /// Gaps in the track as beginning and end in seconds.
     pub fn gap_marks(&self, base: &Timebase) -> Vec<(f64, f64)> {
         self.gaps
             .iter()
             .filter_map(|gap| {
                 let from = base.seconds(gap.start)?;
-                Some((from, from + gap.frames as f64 / f64::from(SAMPLE_RATE)))
+                Some((
+                    from,
+                    from + numeric::f64_from_u64(gap.frames) / f64::from(SAMPLE_RATE),
+                ))
             })
             .collect()
     }
 }
 
-/// Pegel als dBFS, nach unten durch [`FLOOR_DB`] begrenzt.
+/// Signal level as dBFS, limited downwards by [`FLOOR_DB`].
 fn decibels(amplitude: f32) -> f32 {
     if amplitude <= 0.0 {
         FLOOR_DB
@@ -209,15 +226,15 @@ fn decibels(amplitude: f32) -> f32 {
     }
 }
 
-/// Lage eines Pegels auf der Skala, 0 bis 1. Abschnittsweise linear wie die
-/// Skala nach IEC 60268-18: oben fein, unten grob.
+/// position of a signal level on the scale, 0 to 1. Sectionally linear as the scale
+/// according to IEC 60268-18: fine at the top, coarse at the bottom.
 fn scale_position(db: f32) -> f32 {
     let percent = if db < -70.0 {
         0.0
     } else if db < -60.0 {
         (db + 70.0) * 0.25
     } else if db < -50.0 {
-        (db + 60.0) * 0.5 + 2.5
+        f32::midpoint(db, 60.0) + 2.5
     } else if db < -40.0 {
         (db + 50.0) * 0.75 + 7.5
     } else if db < -30.0 {
@@ -232,8 +249,8 @@ fn scale_position(db: f32) -> f32 {
     percent / 100.0
 }
 
-/// Farbe des Messers bei einem Pegel, auf der Skala zwischen den Stützwerten
-/// von [`METER_COLORS`] gemischt.
+/// Colour of the knife at a signal level, mixed on the scale between the support values of
+/// [`METER_COLORS`].
 fn meter_color(db: f32) -> egui::Color32 {
     let position = scale_position(db);
     for pair in METER_COLORS.windows(2) {
@@ -248,8 +265,7 @@ fn meter_color(db: f32) -> egui::Color32 {
     METER_RED
 }
 
-/// Abstand der Rasterlinien in Sekunden, damit sie mindestens `min_px`
-/// auseinanderliegen.
+/// Distance of the grid lines in seconds so that they are at least `min_px` apart.
 fn grid_step(duration: f64, width: f32, min_px: f32) -> f64 {
     const STEPS: [f64; 8] = [5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0];
     let per_second = f64::from(width) / duration.max(1.0);
@@ -260,24 +276,24 @@ fn grid_step(duration: f64, width: f32, min_px: f32) -> f64 {
 }
 
 fn clock(seconds: f64) -> String {
-    let total = seconds.max(0.0) as u64;
+    let total = numeric::saturating_u64(seconds);
     format!("{}:{:02}", total / 60, total % 60)
 }
 
-/// Was die Anzeige zeigt.
+/// What the advertisement shows.
 pub struct View {
-    /// Ohne bekannten Titelstart bleibt die Wellenform leer und zeigt `hint`.
+    /// Without a known track start, the waveform remains empty and shows `hint`.
     pub base: Option<Timebase>,
     pub hint: &'static str,
     pub position: f64,
     pub duration: f64,
-    /// Stelle im Titel, an der die Aufnahme abbrach, Sekunden.
+    /// Point in the track where the audio stopped, seconds.
     pub broken_at: Option<f64>,
-    /// Die Aufnahme läuft; die Anzeige wird laufend neu gezeichnet.
+    /// The recording is ongoing; the display is continuously redrawn.
     pub live: bool,
 }
 
-/// Text zu den roten Linien; höchstens fünf Stellen einzeln.
+/// Text on the red lines; maximum five digits individually.
 fn fault_text(levels: &Levels, view: &View) -> Option<String> {
     const LISTED: usize = 5;
     let marks = view
@@ -289,28 +305,32 @@ fn fault_text(levels: &Levels, view: &View) -> Option<String> {
         .iter()
         .take(LISTED)
         .map(|(from, to)| {
-            format!(
+            trf!(
                 "Lücke bei {} ({:.0} ms)",
+                "Gap at {} ({:.0} ms)",
                 clock(*from),
                 (to - from) * 1000.0
             )
         })
         .collect();
     if marks.len() > LISTED {
-        lines.push(format!("und {} weitere Lücken", marks.len() - LISTED));
+        lines.push(trf!(
+            "und {} weitere Lücken",
+            "and {} more gaps",
+            marks.len() - LISTED
+        ));
     }
     if let Some(at) = view.broken_at {
-        lines.push(format!("Abbruch bei {}", clock(at)));
+        lines.push(trf!("Abbruch bei {}", "Break at {}", clock(at)));
     }
-    (!lines.is_empty()).then(|| format!("Rote Linie: {}", lines.join(", ")))
+    (!lines.is_empty()).then(|| trf!("Rote Linie: {}", "Red line: {}", lines.join(", ")))
 }
 
-/// Höhe der großen Anzeige in der Aufnahmeansicht.
+/// Height of the large display in the recording view.
 pub const HEIGHT: f32 = 92.0;
 const METER_WIDTH: f32 = 216.0;
 
-/// Anzeige über die volle Breite: Wellenform mit Zeitbeschriftung, Messer
-/// mit Skala und Zahlen je Kanal.
+/// Full width display: waveform with time label, knife with scale and numbers per channel.
 pub fn show(ui: &mut egui::Ui, levels: &Levels, view: &View, now: Instant) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), HEIGHT),
@@ -336,12 +356,16 @@ pub fn show(ui: &mut egui::Ui, levels: &Levels, view: &View, now: Instant) -> eg
         paint_meter(&painter, meter, readings);
     }
     let span = if view.live {
-        format!("Spitze der letzten {HOLD_SECONDS} s")
+        trf!(
+            "Spitze der letzten {HOLD_SECONDS} s",
+            "peak of the last {HOLD_SECONDS} s"
+        )
     } else {
-        "Spitze des Titels".to_owned()
+        tr!("Spitze des Titels", "peak of the track").to_owned()
     };
-    let mut text = format!(
+    let mut text = trf!(
         "Pegel der Aufnahme (dBFS), {span}: L {} · R {}",
+        "Recording level (dBFS), {span}: L {} · R {}",
         readout(readings[0].hold),
         readout(readings[1].hold)
     );
@@ -370,7 +394,7 @@ fn panel(painter: &egui::Painter, rect: egui::Rect) {
     );
 }
 
-/// Wellenform mit Zeiten im Kopfstreifen.
+/// Waveform with times in the header.
 fn paint_wave(painter: &egui::Painter, rect: egui::Rect, levels: &Levels, view: &View) {
     panel(painter, rect);
     let inner = rect
@@ -379,8 +403,9 @@ fn paint_wave(painter: &egui::Painter, rect: egui::Rect, levels: &Levels, view: 
     let center = inner.center().y;
     let half = inner.height() / 2.0;
     let duration = view.duration;
-    let x_of =
-        |seconds: f64| inner.min.x + (seconds / duration).clamp(0.0, 1.0) as f32 * inner.width();
+    let x_of = |seconds: f64| {
+        inner.min.x + numeric::f32_from_f64((seconds / duration).clamp(0.0, 1.0)) * inner.width()
+    };
     let label = egui::FontId::proportional(9.5);
     if duration > 0.0 {
         let step = grid_step(duration, inner.width(), 56.0);
@@ -420,15 +445,15 @@ fn paint_wave(painter: &egui::Painter, rect: egui::Rect, levels: &Levels, view: 
         );
         return;
     };
-    // Oben der linke, unten der rechte Kanal; außen die Spitze, innen der
-    // Effektivwert.
-    let width = inner.width().floor().max(0.0) as usize;
+    // Above the left channel, below the right channel; outside the tip, inside the
+    // root-mean-square value.
+    let width = numeric::saturating_usize(f64::from(inner.width()));
     let mut mesh = egui::Mesh::default();
     for (index, column) in levels.columns(&base, duration, width).iter().enumerate() {
         let Some(column) = column else {
             continue;
         };
-        let x = inner.min.x + index as f32;
+        let x = inner.min.x + numeric::f32_from_usize(index);
         let bar = |top: f32, bottom: f32| {
             egui::Rect::from_min_max(egui::pos2(x, top), egui::pos2(x + 1.0, bottom))
         };
@@ -440,8 +465,8 @@ fn paint_wave(painter: &egui::Painter, rect: egui::Rect, levels: &Levels, view: 
         mesh.add_colored_rect(bar(center, down(column.rms[1])), WAVE_RMS);
     }
     painter.add(egui::Shape::mesh(mesh));
-    // Fehlerstellen: rote Linie über die volle Höhe mit Marke oben. Eine
-    // Lücke, die breiter als die Linie ist, bekommt zusätzlich ein Band.
+    // Points of defect: red line over the full height with mark above. A gap that is wider
+    // than the line gets an additional band.
     for (from, to) in levels.gap_marks(&base) {
         let (left, right) = (x_of(from), x_of(to));
         if right - left > FAULT_WIDTH {
@@ -471,10 +496,10 @@ fn paint_wave(painter: &egui::Painter, rect: egui::Rect, levels: &Levels, view: 
     }
 }
 
-/// Breite der roten Linie an einer Fehlerstelle.
+/// Width of the red line at a point of failure.
 const FAULT_WIDTH: f32 = 2.0;
 
-/// Rote Linie mit Dreiecksmarke; am Rand bleibt sie ganz sichtbar.
+/// Red line with triangle mark; on the edge it remains quite visible.
 fn paint_fault(painter: &egui::Painter, x: f32, rect: egui::Rect) {
     const MARKER: f32 = 4.0;
     let x = x.clamp(rect.min.x + FAULT_WIDTH, rect.max.x - FAULT_WIDTH);
@@ -494,14 +519,14 @@ fn paint_fault(painter: &egui::Painter, x: f32, rect: egui::Rect) {
     ));
 }
 
-/// Balken eines Kanals: dunkle Rinne, bis zum Pegel mit Farbverlauf gefüllt,
-/// dazu eine feine Linie an der gehaltenen Spitze.
+/// Bars of a channel: dark channel, filled up to the signal level with color gradient, plus
+/// a fine line at the held tip.
 fn paint_bar(painter: &egui::Painter, bar: egui::Rect, reading: Reading) {
     painter.rect_filled(bar, 2, METER_TRACK);
     let x_of = |db: f32| bar.min.x + scale_position(db) * bar.width();
     let end = x_of(reading.level);
     if end > bar.min.x {
-        // Nach unten etwas dunkler, damit der Balken nicht flach wirkt.
+        // A little darker downwards, so that the beam does not appear flat.
         let mut mesh = egui::Mesh::default();
         let inside = METER_COLORS.iter().map(|(db, _)| *db);
         for db in inside
@@ -549,11 +574,10 @@ fn readout_color(db: f32) -> egui::Color32 {
     }
 }
 
-/// Messer mit der Skala zwischen den Balken, sodass beide Kanäle an ihr
-/// ablesbar sind.
+/// Knife with the scale between the beams, so that both channels can be read on it.
 fn paint_meter(painter: &egui::Painter, rect: egui::Rect, readings: [Reading; 2]) {
     const BAR_HEIGHT: f32 = 12.0;
-    /// Abstand der Balkenmitten von der Mitte der Skala.
+    /// Distance of the bar centres from the centre of the scale.
     const OFFSET: f32 = 22.0;
     panel(painter, rect);
     let (left, right) = (rect.min.x + 24.0, rect.max.x - 52.0);
@@ -593,7 +617,7 @@ fn paint_meter(painter: &egui::Painter, rect: egui::Rect, readings: [Reading; 2]
         painter.text(
             egui::pos2(left + scale_position(db) * (right - left), middle),
             egui::Align2::CENTER_CENTER,
-            format!("{}", db as i32).replace('-', "−"),
+            format!("{}", numeric::saturating_i32(f64::from(db))).replace('-', "−"),
             small.clone(),
             SCALE_TEXT,
         );
@@ -608,6 +632,14 @@ fn paint_meter(painter: &egui::Painter, rect: egui::Rect, readings: [Reading; 2]
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::items_after_statements,
+    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+)]
 mod tests {
     use super::*;
 
@@ -625,7 +657,7 @@ mod tests {
     fn columns_hold_the_largest_levels_of_the_title_only() {
         let mut levels = Levels::default();
         let now = Instant::now();
-        // Block 0 liegt vor dem Titelstart (Frame 2·BLOCK).
+        // Block 0 is before the track start (frame 2·BLOCK).
         levels.add(
             (0..6)
                 .map(|block| level(block, block as f32 / 8.0))
@@ -637,17 +669,16 @@ mod tests {
             start_seconds: 0.0,
             end_frame: Some(5 * BLOCK),
         };
-        // 0,2 s Titel auf zwei Spalten zu je 0,1 s (zwei Blöcke).
+        // 0.2 s Track on two columns of 0.1 s each (two blocks).
         let columns = levels.columns(&base, 0.2, 2);
         assert_eq!(columns[0].unwrap().peak, [0.375, 0.1875]);
         assert_eq!(columns[1].unwrap().peak, [0.5, 0.25]);
         assert_eq!(columns[1].unwrap().rms, [0.25, 0.125]);
-        // Spalte 0 mit den Blöcken 2 und 3: Effektivwert über beide, nicht
-        // der größere.
+        // Column 0 with blocks 2 and 3: rms value over both, not the larger one.
         let rms = columns[0].unwrap().rms[0];
-        let expected = ((0.125f32.powi(2) + 0.1875f32.powi(2)) / 2.0).sqrt();
+        let expected = f32::midpoint(0.125f32.powi(2), 0.1875f32.powi(2)).sqrt();
         assert!((rms - expected).abs() < 1e-6, "{rms}");
-        // Später Titelstart im Webplayer: Position verschiebt sich.
+        // Late track start in the web player: position shifts.
         let shifted = Timebase {
             start_seconds: 0.1,
             ..base
@@ -683,7 +714,7 @@ mod tests {
         assert_eq!(levels.meter(start)[0].level, FLOOR_DB);
         levels.add(vec![level(0, 1.0), level(1, 0.1)], start);
         let now = levels.meter(start);
-        // Der laute Block ist 50 ms alt: 0 dB minus 1 dB Rücklauf.
+        // The noisy block is 50 ms old: 0 dB minus 1 dB return.
         assert!((now[0].level - -1.0).abs() < 1e-4, "{now:?}");
         assert!((now[0].hold - 0.0).abs() < 1e-4);
         let later = levels.meter(start + Duration::from_millis(1000));
@@ -732,14 +763,14 @@ mod tests {
             .collect();
         output.textures_delta.clear();
         assert_eq!(lines.len(), 2);
-        // Lücke bei einem Viertel, Abbruch in der Mitte der Wellenform.
+        // Gap at a quarter, abort in the middle of the waveform.
         let wave = width - METER_WIDTH.min(width * 0.4) - 8.0 - 2.0;
         assert!((lines[1] - lines[0] - wave / 4.0).abs() < 0.5, "{lines:?}");
         assert_eq!(
             fault_text(&levels, &view).as_deref(),
             Some("Rote Linie: Lücke bei 0:00 (10 ms), Abbruch bei 0:01")
         );
-        // Gefüllte Lücken und Aufnahmen ohne Abbruch zeigen keine Linie.
+        // Filled gaps and recordings without cancellation do not show a line.
         levels.clear_gaps();
         let clean = View {
             broken_at: None,

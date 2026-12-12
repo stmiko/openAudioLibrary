@@ -1,9 +1,10 @@
-//! Aufnahme der Audioausgabe **eines eigenen Prozessbaums** über den
-//! dokumentierten Windows-Prozess-Loopback.
+//! Capture audio from **the app's own process tree** using Windows process loopback.
 //!
-//! Das Ziel muss der aufrufende Prozess selbst oder einer seiner Nachfahren
-//! sein. Es gibt keinen Weg zum Systemmix: Dieses Modul öffnet keinen
-//! Audio-Endpunkt und verwendet nur `INCLUDE_TARGET_PROCESS_TREE`.
+//! The goal must be the calling process itself or one of its descendants. There is no way to
+//! the system mix: this module does not open an audio endpoint and uses only
+//! `INCLUDE_TARGET_PROCESS_TREE`.
+
+use crate::{tr, trf};
 
 pub mod levels;
 pub mod target;
@@ -29,94 +30,92 @@ use wav::WavFile;
 pub use levels::Level;
 pub use timeline::{Gap, Report, TimelineError};
 
-/// Lücken, die der Schreibthread während der Aufnahme meldet und die ein
-/// anderer Thread abholt.
+/// Gaps that the write thread reports during the recording and that another thread picks up.
 type GapFeed = Arc<std::sync::Mutex<Vec<Gap>>>;
 pub use wasapi::now as clock_now;
 pub use wav::{SealedWav, CHANNELS, SAMPLE_RATE};
 
-/// Warum eine Aufnahme endete.
+/// Why a recording ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndReason {
-    /// Auf Anforderung über [`Recording::stop`] oder `Drop`.
+    /// On request via [`Recording::stop`] or `Drop`.
     Stopped,
-    /// Der Zielprozess hat sich beendet.
+    /// The targeting process has ended.
     TargetExited,
 }
 
-/// Kennzahlen einer abgeschlossenen Aufnahme.
+/// Characteristics of a completed recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Summary {
-    /// Länge der Datei in Frames.
+    /// Length of file in frames.
     pub frames: u64,
-    /// Grund für das Ende.
+    /// Reason for the end.
     pub reason: EndReason,
-    /// Ergänzte Stille und gemeldete Störungen. Ungleich null heißt: Die Datei
-    /// ist zeitgetreu, enthält aber eingefügte Nullframes.
+    /// Complemented silence and reported disturbances. Unequally zero means: The file is
+    /// true to the times, but contains inserted zero frames.
     pub timeline: Report,
-    /// Laufzeiten der Abholung und des Schreibens.
+    /// Durations of collection and writing.
     pub timing: CaptureTiming,
-    /// Größe des Aufnahmepuffers, die Windows tatsächlich vergeben hat.
+    /// Size of recording buffer that Windows actually assigned.
     pub buffer_frames: Option<u32>,
-    /// Anmeldung des Aufnahmethreads beim Multimedia Class Scheduler.
+    /// Register the recording thread with the Multimedia Class Scheduler.
     pub mmcss: Mmcss,
 }
 
-/// Ergebnis der Anmeldung des Aufnahmethreads als „Pro Audio“ beim
-/// Multimedia Class Scheduler Service (MMCSS).
+/// Result of the registration of the recording thread as “Pro Audio” at the Multimedia Class
+/// Scheduler Service (MMCSS).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Mmcss {
-    /// Keine Anmeldung versucht, etwa bei Testquellen.
+    /// No registration attempts, for example, at test sources.
     #[default]
     NotTried,
-    /// Angemeldet; `task_index` ist die von Windows vergebene Aufgabennummer.
+    /// Logged in; `task_index` is the task number assigned by Windows.
     Registered { task_index: u32 },
-    /// Abgelehnt mit dem gemeldeten HRESULT.
+    /// Rejected with the reported HRESULT.
     Failed { code: i32 },
 }
 
-/// Abgeschlossene Aufnahme, die noch nicht unter ihrem Zielnamen liegt.
+/// Completed recording that is not yet under its target name.
 #[derive(Debug)]
 pub struct Captured {
-    /// Kennzahlen der Aufnahme.
+    /// Characteristics of recording.
     pub summary: Summary,
-    /// Die versiegelte Datei; ohne Veröffentlichung wird sie entfernt.
+    /// The sealed file; it is removed without publication.
     pub wav: SealedWav,
 }
 
-/// Laufzeiten in 100-ns-Einheiten, gemessen auf der Aufnahmeuhr.
+/// propagation times in 100 ns units, measured on the recording clock.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CaptureTiming {
-    /// Längste Paketabholung.
+    /// Longest parcel collection.
     pub longest_read: u64,
-    /// Längste Zeit zwischen zwei Abholungen.
+    /// Longest time between two pickups.
     pub longest_between_reads: u64,
-    /// Längstes Schreiben eines Pakethaufens.
+    /// Longest writing of a packet pile.
     pub longest_write: u64,
-    /// Längstes Warten auf das Ereignis, auch bei Abholungen ohne Pakete.
+    /// Longest event wait, including reads that return no packets.
     pub longest_wait: u64,
-    /// Längstes Paketlesen nach dem Warten, auch ohne Pakete.
+    /// Longest time spent reading packets after a wait, including empty reads.
     pub longest_packet_read: u64,
-    /// Wie oft das Warten länger als [`LATE_WAIT`] dauerte.
+    /// How many times the wait took longer than [`LATE_WAIT`].
     pub late_waits: u32,
-    /// Längste Abholung, nach der eine Lücke entstand.
+    /// Longest pickup, after which a gap arose.
     pub gap_read: Option<u64>,
-    /// Längste Zeit seit der vorigen Abholung bei einer Lücke.
+    /// Longest time since the previous pickup in case of a gap.
     pub gap_between_reads: Option<u64>,
-    /// Längstes vorangehendes Schreiben bei einer Lücke.
+    /// Longest preceding letter in case of a gap.
     pub gap_previous_write: Option<u64>,
-    /// Längstes Warten auf das Ereignis bei einer Lücke.
+    /// Longest waiting for the event in a gap.
     pub gap_wait: Option<u64>,
-    /// Längstes Paketlesen nach dem Warten bei einer Lücke.
+    /// Longest time spent reading packets after a wait associated with a gap.
     pub gap_packet_read: Option<u64>,
-    /// Warten auf das Ereignis vor den ersten Abholungen mit Lücke, in
-    /// Reihenfolge. Eine Abholung kann mehrere Lücken enthalten.
+    /// Waiting for the event before the first pickups with gap, in order. A pickup can
+    /// contain several gaps.
     pub gap_waits: [Option<u64>; timeline::LISTED_GAPS],
 }
 
-/// Ab dieser Wartezeit (70 ms in 100-ns-Einheiten) kam der Aufnahmethread zu
-/// spät wieder an die Reihe: Das Warten endet nach 50 ms, dazu kommt
-/// höchstens ein Takt des Windows-Zeitgebers (15,6 ms).
+/// From this waiting time (70 ms in 100 ns units) came the recording thread too late again:
+/// The wait ends after 50 ms, plus at most one clock of the Windows timer (15.6 ms).
 pub const LATE_WAIT: u64 = 700_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,96 +175,158 @@ impl CaptureTiming {
     }
 }
 
-/// Fehler der Prozessaufnahme. Bei jedem Fehler nach dem Anlegen der Datei
-/// ist die Teildatei schon entfernt, außer bei [`Error::Leftover`].
+/// Error of process initiation. For every error after the file is created, the partial file
+/// is already removed, except for [`Error::Leftover`].
 #[derive(Debug)]
 pub enum Error {
-    /// PID 0 oder kein laufender, zugänglicher Prozess.
+    /// PID 0 or no running, accessible process.
     InvalidTarget(u32),
-    /// Das Ziel gehört nicht zum eigenen Prozessbaum.
+    /// The goal does not belong to your own process tree.
     ForeignTarget(u32),
-    /// `ActivateAudioInterfaceAsync` oder sein Ergebnis meldet einen Fehler.
+    /// `ActivateAudioInterfaceAsync` or its result reports an error.
     Activation(windows::core::Error),
-    /// Die Aktivierung meldet sich nicht innerhalb von 10 s.
+    /// Activation does not occur within 10 seconds.
     ActivationTimeout,
-    /// Nach dem Start kam innerhalb der Wartezeit kein einziges Paket.
+    /// After the start, not a single packet came within the waiting period.
     NoFirstPacket,
-    /// Ein WASAPI-Schritt ist gescheitert.
+    /// A WASAPI step has failed.
     Capture(&'static str, windows::core::Error),
-    /// Dateifehler.
+    /// File error.
     Io(io::Error),
-    /// Die Zeitachse ist nicht widerspruchsfrei; die Datei wäre nicht zeitgetreu.
+    /// The timeline is not without contradiction; the file would not be true to time.
     Timeline(TimelineError),
-    /// Die Aufnahmeuhr lief rückwärts.
+    /// The recording clock ran backwards.
     ClockWentBackwards,
-    /// Der Rückstau vor dem Schreibthread ist voll.
+    /// The backlog before the write thread is full.
     WriterQueueFull {
-        /// Laufzeiten bis dahin, wenn bekannt.
+        /// Terms until then, if known.
         timing: Option<Box<CaptureTiming>>,
     },
-    /// Der Schreibthread hat schon geendet.
+    /// The writing thread has already ended.
     WriterUnavailable,
-    /// Der Schreibthread ist abgestürzt.
+    /// The write thread has crashed.
     WriterPanicked,
-    /// Der Aufnahmethread ist abgestürzt.
+    /// The recording thread has crashed.
     CapturePanicked,
-    /// Die Aufnahme wurde schon beendet.
+    /// The recording has already ended.
     AlreadyFinished,
-    /// Fehler beim Lesen und beim Schreiben zugleich.
+    /// Mistakes in reading and writing at the same time.
     CaptureAndWriter {
-        /// Fehler der Abholung.
+        /// Error of collection.
         capture: Box<Error>,
-        /// Fehler des Schreibthreads.
+        /// Error of the write thread.
         writer: Box<Error>,
     },
-    /// Die Aufnahme brach ab und ihre Teildatei ließ sich nicht entfernen.
+    /// The recording broke off and their partial file could not be removed.
     Leftover {
-        /// Grund des Abbruchs.
+        /// Reason for termination.
         cause: Box<Error>,
-        /// Verbliebene Teildatei.
+        /// Remaining partial file.
         partial: PathBuf,
-        /// Fehler beim Entfernen.
+        /// Error in removal.
         error: io::Error,
     },
+}
+
+/// Timing details appended to [`Error::WriterQueueFull`].
+fn queue_full_timing(timing: &CaptureTiming) -> String {
+    let milliseconds = |ticks: u64| format!("{}.{:03}", ticks / 10_000, ticks % 10_000 / 10);
+    trf!(
+        " (längste erfasste Paketabholung {} ms, längste Zeit zwischen Abholungen {} ms, \
+         längstes erfolgreiches Schreiben {} ms; einschließlich Verarbeitung bereits \
+         eingereihter Pakete)",
+        " (longest recorded packet read {} ms, longest time between reads {} ms, longest \
+         successful write {} ms; including processing of packets already queued)",
+        milliseconds(timing.longest_read),
+        milliseconds(timing.longest_between_reads),
+        milliseconds(timing.longest_write)
+    )
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::InvalidTarget(pid) => write!(f, "kein gültiger Zielprozess: {pid}"),
+            Error::InvalidTarget(pid) => write!(
+                f,
+                "{}",
+                trf!(
+                    "kein gültiger Zielprozess: {pid}",
+                    "not a valid target process: {pid}"
+                )
+            ),
             Error::ForeignTarget(pid) => {
-                write!(f, "Prozess {pid} gehört nicht zum eigenen Prozessbaum")
+                write!(
+                    f,
+                    "{}",
+                    trf!(
+                        "Prozess {pid} gehört nicht zum eigenen Prozessbaum",
+                        "process {pid} does not belong to the own process tree"
+                    )
+                )
             }
-            Error::Activation(e) => write!(f, "Aktivierung fehlgeschlagen: {e}"),
-            Error::ActivationTimeout => write!(f, "Aktivierung antwortet nicht"),
-            Error::NoFirstPacket => {
-                write!(f, "Audio-Engine liefert nach dem Start keine Pakete")
-            }
-            Error::Capture(step, e) => write!(f, "{step} fehlgeschlagen: {e}"),
-            Error::Io(e) => write!(f, "Dateifehler: {e}"),
-            Error::Timeline(e) => write!(f, "Zeitachse unsicher: {e}"),
-            Error::ClockWentBackwards => write!(f, "Aufnahmeuhr ist rückwärts gelaufen"),
+            Error::Activation(e) => write!(
+                f,
+                "{}",
+                trf!("Aktivierung fehlgeschlagen: {e}", "activation failed: {e}")
+            ),
+            Error::ActivationTimeout => f.write_str(tr!(
+                "Aktivierung antwortet nicht",
+                "activation does not respond"
+            )),
+            Error::NoFirstPacket => f.write_str(tr!(
+                "Audio-Engine liefert nach dem Start keine Pakete",
+                "audio engine delivers no packets after the start"
+            )),
+            Error::Capture(step, e) => write!(
+                f,
+                "{}",
+                trf!("{step} fehlgeschlagen: {e}", "{step} failed: {e}")
+            ),
+            Error::Io(e) => write!(f, "{}", trf!("Dateifehler: {e}", "file error: {e}")),
+            Error::Timeline(e) => write!(
+                f,
+                "{}",
+                trf!("Zeitachse unsicher: {e}", "timeline uncertain: {e}")
+            ),
+            Error::ClockWentBackwards => f.write_str(tr!(
+                "Aufnahmeuhr ist rückwärts gelaufen",
+                "recording clock ran backwards"
+            )),
             Error::WriterQueueFull { timing } => {
-                write!(f, "Schreibpuffer der Prozessaufnahme ist voll")?;
+                f.write_str(tr!(
+                    "Schreibpuffer der Prozessaufnahme ist voll",
+                    "write buffer of the process recording is full"
+                ))?;
                 if let Some(timing) = timing {
-                    let milliseconds =
-                        |ticks: u64| format!("{}.{:03}", ticks / 10_000, ticks % 10_000 / 10);
-                    write!(
-                        f,
-                        " (längste erfasste Paketabholung {} ms, längste Zeit zwischen Abholungen {} ms, längstes erfolgreiches Schreiben {} ms; einschließlich Verarbeitung bereits eingereihter Pakete)",
-                        milliseconds(timing.longest_read),
-                        milliseconds(timing.longest_between_reads),
-                        milliseconds(timing.longest_write)
-                    )?;
+                    f.write_str(&queue_full_timing(timing))?;
                 }
                 Ok(())
             }
-            Error::WriterUnavailable => write!(f, "Schreibthread der Prozessaufnahme ist beendet"),
-            Error::WriterPanicked => write!(f, "Schreibthread der Prozessaufnahme ist abgestürzt"),
-            Error::CapturePanicked => write!(f, "Aufnahmethread ist abgestürzt"),
-            Error::AlreadyFinished => write!(f, "Aufnahme ist bereits beendet"),
+            Error::WriterUnavailable => f.write_str(tr!(
+                "Schreibthread der Prozessaufnahme ist beendet",
+                "write thread of the process recording has ended"
+            )),
+            Error::WriterPanicked => f.write_str(tr!(
+                "Schreibthread der Prozessaufnahme ist abgestürzt",
+                "write thread of the process recording crashed"
+            )),
+            Error::CapturePanicked => f.write_str(tr!(
+                "Aufnahmethread ist abgestürzt",
+                "recording thread crashed"
+            )),
+            Error::AlreadyFinished => f.write_str(tr!(
+                "Aufnahme ist bereits beendet",
+                "recording has already ended"
+            )),
             Error::CaptureAndWriter { capture, writer } => {
-                write!(f, "{capture}; zusätzlich Schreibfehler: {writer}")
+                write!(
+                    f,
+                    "{}",
+                    trf!(
+                        "{capture}; zusätzlich Schreibfehler: {writer}",
+                        "{capture}; additionally write error: {writer}"
+                    )
+                )
             }
             Error::Leftover {
                 cause,
@@ -273,8 +334,12 @@ impl fmt::Display for Error {
                 error,
             } => write!(
                 f,
-                "{cause}; Teildatei {} konnte nicht entfernt werden: {error}",
-                partial.display()
+                "{}",
+                trf!(
+                    "{cause}; Teildatei {} konnte nicht entfernt werden: {error}",
+                    "{cause}; partial file {} could not be removed: {error}",
+                    partial.display()
+                )
             ),
         }
     }
@@ -288,26 +353,26 @@ impl From<io::Error> for Error {
     }
 }
 
-/// Was die Paketquelle nach einem Warteschritt meldet.
+/// What the packet source reports after a waiting step.
 enum Step {
-    /// Pakete (auch keine).
+    /// Zero or more packets.
     Data(Vec<Packet>),
     TargetExited(Vec<Packet>),
 }
 
 trait Source {
-    /// Zeitpunkt des Aufnahmestarts (100 ns, Basis der Paketzeitstempel).
+    /// Time of the recording start (100 ns, base of packet timestamps).
     fn start_time(&self) -> u64;
     fn now(&self) -> u64;
     fn next(&mut self) -> Result<Step, Error>;
     fn read_timing(&self) -> Option<ReadTiming> {
         None
     }
-    /// Tatsächliche Puffergröße in Frames, sofern bekannt.
+    /// Actual buffer size in frames, if known.
     fn buffer_frames(&self) -> Option<u32> {
         None
     }
-    /// Beim Stopp noch vorhandene Pakete.
+    /// Existing packets at the stop.
     fn drain(&mut self) -> Result<Vec<Packet>, Error>;
 }
 
@@ -328,8 +393,7 @@ fn apply(wav: &mut WavFile, write: Write) -> Result<(), Error> {
     Ok(())
 }
 
-/// Verwirft die Teildatei nach einem Abbruch; was sich nicht entfernen
-/// lässt, steht im Fehler.
+/// Rejects the partial file after a termination; what cannot be removed is in the error.
 fn discard_after(cause: Error, wav: WavFile) -> Error {
     let partial = wav.temp_path().to_path_buf();
     match wav.discard() {
@@ -425,10 +489,9 @@ fn with_queue_timing(cause: Error, timing: CaptureTiming) -> Error {
     }
 }
 
-/// Schreibt Pakete zeitgetreu, bis gestoppt wird, das Ziel endet oder ein
-/// Fehler auftritt. Eine unsichere Zeitachse ist ein Fehler. Bei Erfolg ist
-/// die Datei versiegelt, aber nicht veröffentlicht; bei einem Fehler ist sie
-/// entfernt.
+/// Writes packets faithfully until it stops, the destination ends or an error occurs. An
+/// uncertain timeline is a mistake. If successful, the file is sealed but not published; if
+/// an error occurs, it is removed.
 #[cfg(test)]
 fn pump(source: &mut dyn Source, stop: &AtomicBool, wav: WavFile) -> Result<Captured, Error> {
     pump_with(source, stop, wav, store)
@@ -444,7 +507,13 @@ fn pump_with(
     pump_reporting(source, stop, wav, &GapFeed::default(), write_batch)
 }
 
-/// Wie [`pump_with`]; jede ergänzte Lücke kommt zusätzlich sofort in `gaps`.
+/// Writes packets faithfully until it stops, the destination ends or an error occurs; any
+/// supplemented gap comes immediately in `gaps`. An uncertain timeline is a mistake. If
+/// successful, the file is sealed but not published; if an error occurs, it is removed.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Lese- und Schreibschleife des Aufnahmethreads in einem Stück, damit die Reihenfolge von Lesen, Zeitmessung und Übergabe sichtbar bleibt"
+)]
 fn pump_reporting(
     source: &mut dyn Source,
     stop: &AtomicBool,
@@ -468,14 +537,15 @@ fn pump_reporting(
                     write_batch(&mut timeline, &mut wav, batch.packets)?;
                     let new_gaps = timeline.take_new_gaps();
                     if !new_gaps.is_empty() {
-                        // Ein vergifteter Mutex heißt nur, dass ein Leser
-                        // abgestürzt ist; die Liste selbst bleibt gültig.
-                        let mut feed = gaps.lock().unwrap_or_else(|e| e.into_inner());
+                        // A poisoned mutex only means that a reader has crashed; the list
+                        // itself remains valid.
+                        let mut feed = gaps
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let room = timeline::NEW_GAPS_LIMIT.saturating_sub(feed.len());
                         feed.extend(new_gaps.into_iter().take(room));
                     }
-                    let ticks = (start.elapsed().as_nanos() / 100).min(u128::from(u64::MAX));
-                    let write = ticks as u64;
+                    let write = u64::try_from(start.elapsed().as_nanos() / 100).unwrap_or(u64::MAX);
                     timing.observe(
                         batch.read,
                         batch.between_reads,
@@ -505,7 +575,7 @@ fn pump_reporting(
                         .ok_or(Error::ClockWentBackwards)
                 })
                 .transpose()?;
-            let step = if stopping {
+            let next_step = if stopping {
                 Step::Data(source.drain()?)
             } else {
                 source.next()?
@@ -516,7 +586,7 @@ fn pump_reporting(
                 .checked_sub(read_started)
                 .ok_or(Error::ClockWentBackwards)?;
             previous_read_finished = Some(read_finished);
-            let (packets, reason, end) = match step {
+            let (packets, reason, end) = match next_step {
                 Step::Data(packets) if stopping => {
                     (packets, Some(EndReason::Stopped), read_started)
                 }
@@ -559,7 +629,7 @@ fn pump_reporting(
             .and_then(|result| result);
         match (capture, written) {
             (Ok(result), Ok(())) => Ok(result),
-            (Err(Error::WriterUnavailable), Err(writer)) | (Ok(_), Err(writer)) => Err(writer),
+            (Err(Error::WriterUnavailable) | Ok(_), Err(writer)) => Err(writer),
             (Err(capture), Err(writer)) => Err(Error::CaptureAndWriter {
                 capture: Box::new(capture),
                 writer: Box::new(writer),
@@ -602,7 +672,7 @@ fn pump_reporting(
     }
 }
 
-/// Laufende Aufnahme eines eigenen Prozessbaums in einem eigenen Thread.
+/// Ongoing recording of your own process tree in your own thread.
 pub struct Recording {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<Result<Captured, Error>>>,
@@ -612,15 +682,15 @@ pub struct Recording {
 }
 
 impl Recording {
-    /// Startet erst nach ausdrücklichem Aufruf; kehrt zurück, wenn die
-    /// Aufnahme läuft oder gescheitert ist. Ohne Erfolg entsteht keine Datei.
+    /// Starts only after explicit call; returns when the recording is running or has failed.
+    /// Without success, no file is created.
     ///
     /// # Errors
     ///
-    /// Fremdes oder ungültiges Ziel, vorhandenes Ziel, Aktivierungs- und
-    /// Dateifehler, Absturz des Aufnahmethreads.
+    /// Foreign or invalid target, existing target, activation and file error, crash of the
+    /// recording thread.
     pub fn start(pid: u32, destination: &Path) -> Result<Self, Error> {
-        // Das Handle hält die PID fest, solange aufgenommen wird.
+        // The handle holds the PID as long as it is picked up.
         let target = target::open_own(pid)?;
         if destination.symlink_metadata().is_ok() {
             return Err(Error::Io(io::Error::from(io::ErrorKind::AlreadyExists)));
@@ -640,9 +710,8 @@ impl Recording {
                     let _ = ready.send(Err(e));
                     Err(Error::ActivationTimeout)
                 };
-                // Bevorzugte Rechenzeit, damit das Abholen der Pakete nicht
-                // hinter anderer Arbeit zurückbleibt; die Anmeldung gilt bis
-                // zum Ende dieses Threads.
+                // Prioritize packet reads over other work. Registration lasts until this
+                // thread exits.
                 let (_priority, mmcss) = wasapi::ProAudio::register();
                 let _com = match wasapi::Com::start() {
                     Ok(com) => com,
@@ -684,35 +753,43 @@ impl Recording {
         }
     }
 
-    /// Wahr, sobald die Aufnahme von selbst geendet hat.
+    /// True, as soon as the recording has ended by itself.
     pub fn is_finished(&self) -> bool {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
-    /// Zeitstempel des ersten Pakets (100 ns, Basis `QueryPerformanceCounter`).
+    /// timestamp of the first packet (100 ns, base `QueryPerformanceCounter`).
     pub fn start_time(&self) -> u64 {
         self.started
     }
 
-    /// Lücken, die seit dem letzten Aufruf ergänzt wurden. Jede Lücke wird
-    /// einmal geliefert; die Kennzahlen am Ende zählen trotzdem alle.
+    /// Gaps that have been added since the last call. Each gap is delivered once; the key
+    /// figures at the end still count all.
     pub fn take_gaps(&self) -> Vec<Gap> {
-        std::mem::take(&mut *self.gaps.lock().unwrap_or_else(|e| e.into_inner()))
+        std::mem::take(
+            &mut *self
+                .gaps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
-    /// Pegelblöcke, die seit dem letzten Aufruf geschrieben wurden.
+    /// Signal level blocks written since the last call.
     pub fn take_levels(&self) -> Vec<Level> {
-        std::mem::take(&mut *self.levels.lock().unwrap_or_else(|e| e.into_inner()))
+        std::mem::take(
+            &mut *self
+                .levels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
-    /// Beendet die Aufnahme und liefert die versiegelte, nicht
-    /// veröffentlichte Datei.
+    /// Finishes the recording and delivers the sealed, unpublished file.
     ///
     /// # Errors
     ///
-    /// Jeder Aufnahme- oder Dateifehler und ein Absturz des
-    /// Aufnahmethreads; die Teildatei ist dann entfernt, außer bei
-    /// [`Error::Leftover`] oder einem Absturz.
+    /// Any recording or file error and a crash of the recording thread; the partial file is
+    /// then removed, except for [`Error::Leftover`] or a crash.
     pub fn stop(mut self) -> Result<Captured, Error> {
         self.stop.store(true, Ordering::Release);
         let Some(thread) = self.thread.take() else {
@@ -723,8 +800,7 @@ impl Recording {
 }
 
 impl Drop for Recording {
-    /// Eine nicht mit `stop` beendete Aufnahme wird verworfen; ihre Datei
-    /// wird nicht veröffentlicht.
+    /// A recording not completed with `stop` is discarded; its file is not published.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         let Some(thread) = self.thread.take() else {
@@ -745,6 +821,14 @@ impl Drop for Recording {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::items_after_statements,
+    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+)]
 mod tests {
     use super::timeline::Flags;
     use super::*;
@@ -807,7 +891,7 @@ mod tests {
         );
     }
 
-    /// Veröffentlicht eine gelungene Testaufnahme und liefert ihre Kennzahlen.
+    /// Publishes a successful test recording and provides their key figures.
     fn published(result: Result<Captured, Error>) -> Result<Summary, Error> {
         result.map(|captured| {
             captured.wav.publish().unwrap();
@@ -1148,7 +1232,7 @@ mod tests {
                 Ok(Step::TargetExited(vec![packet(480, 480, 2)]))
             }
             fn read_timing(&self) -> Option<ReadTiming> {
-                // Nur eine Abholung ohne Pakete wartet zu lange.
+                // Only one empty read waits too long.
                 (self.step == 5).then_some(ReadTiming {
                     wait: LATE_WAIT + 1,
                     packets: 7,
@@ -1244,7 +1328,7 @@ mod tests {
         frames * 10_000_000 / u64::from(wav::SAMPLE_RATE)
     }
 
-    /// Paket mit `frames` Frames des Werts `value` an Position `position`.
+    /// Packet with `frames` frames of value `value` at position `position`.
     fn packet(position: u64, frames: u32, value: i16) -> Packet {
         Packet {
             position,
@@ -1255,11 +1339,11 @@ mod tests {
         }
     }
 
-    /// Synthetische Paketquelle mit eigener Uhr.
+    /// Synthetic packet source with its own watch.
     struct Fake {
         steps: VecDeque<Result<Step, Error>>,
         tail: Vec<Packet>,
-        /// Uhrzeit beim Stopp bzw. Zielende in Frames.
+        /// The time at the stop, or Targeted in frames.
         end_frames: u64,
         stop_after: Option<Arc<AtomicBool>>,
         reads: Cell<u32>,
@@ -1328,7 +1412,7 @@ mod tests {
         std::fs::read_dir(dir).unwrap().count()
     }
 
-    /// Linker Kanal; prüft dabei den WAV-Kopf.
+    /// Link channel; checks the WAV header.
     fn left(path: &Path) -> Vec<i16> {
         let bytes = std::fs::read(path).unwrap();
         let length = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
@@ -1386,8 +1470,8 @@ mod tests {
         cleanup(&path);
     }
 
-    /// Ausbleibende Pakete mitten in der Aufnahme: Die Datei behält die
-    /// Zeitachse, die Lücke steht im Bericht.
+    /// Missing packets in the middle of the recording: The file keeps the timeline, the gap
+    /// is in the report.
     #[test]
     fn missing_packets_are_filled_at_the_right_place() {
         let source = Fake::new(
@@ -1479,7 +1563,7 @@ mod tests {
         cleanup(&path);
     }
 
-    /// Unsichere Zeitachse: sichtbarer Fehler, kein Ziel, keine Teildatei.
+    /// Insecure timeline: visible error, no destination, no partial file.
     #[test]
     fn unsafe_timeline_is_an_error_not_a_success() {
         let mut flagged = packet(480, 480, 1);
@@ -1606,7 +1690,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Echter Aktivierungsfehler von Windows durch ungültige Parameter.
+    /// Real activation error of Windows due to invalid parameters.
     #[test]
     fn activation_error_is_reported() {
         let result = std::thread::spawn(|| {
@@ -1619,9 +1703,13 @@ mod tests {
     }
 }
 
-/// Echte Lücken: Der Lesethread wird absichtlich angehalten, damit der
-/// Windows-Puffer (200 ms) überläuft. Ziel ist der eigene Testprozess.
+/// Real Gaps: The read thread stops intentionally to make the Windows buffer (200 ms)
+/// overflow. The goal is the own test process.
 #[cfg(test)]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Messwerte in Sekunden und Millisekunden für die Ausgabe"
+)]
 mod real_gaps {
     use super::*;
     use std::time::{Duration, Instant};
@@ -1637,8 +1725,8 @@ mod real_gaps {
     }
 
     impl Stalling {
-        // Der Stautest beginnt nach dem ersten Paket; die produktive
-        // Prüfung des unbestätigten Aufnahmebeginns bleibt unverändert.
+        // The backlog test starts after the first packet and leaves the production check for
+        // an unconfirmed recording start intact.
         fn start_with_first_packet(&mut self) {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
@@ -1836,8 +1924,8 @@ mod real_gaps {
             (seconds - capture_seconds).abs() < 0.1,
             "Zeitachse verkürzt oder verlängert"
         );
-        // Jeder Stau ergibt eine gemeldete Lücke; zusammen mindestens die
-        // Hälfte der Stauzeit (gemessen wurde etwas weniger als die Stauzeit).
+        // Each traffic jam gives a reported gap; together, at least half of the traffic jam
+        // time (measured was slightly less than the traffic jam time).
         assert!(summary.timeline.gaps >= 3, "{:?}", summary.timeline);
         assert!(summary.timing.gap_wait.is_some());
         assert!(summary.timing.gap_packet_read.is_some());
@@ -1853,7 +1941,7 @@ mod real_gaps {
         assert!(summary.timeline.gap_frames * 1000 / 48_000 >= stalled / 2);
     }
 
-    /// Verlorene Zeit je angeforderter Pufferdauer und Stau des Lesers.
+    /// Lost time per requested buffer time and traffic jam of the reader.
     #[test]
     #[ignore = "Messung: verschiedene Pufferdauern mit absichtlich gestautem Leser"]
     fn buffer_duration_against_stalled_reader() {

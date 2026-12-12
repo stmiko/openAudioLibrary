@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    fs::{File, OpenOptions},
     io::{self, BufWriter, Read, Seek, Write},
     ops::Range,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 use flacenc::{
@@ -11,14 +13,114 @@ use flacenc::{
     component::{BitRepr, Stream, StreamInfo},
     config::Encoder,
     error::Verify,
-    source::{Fill, FrameBuf},
+    source::{Context, Fill, FrameBuf},
 };
 use hound::{SampleFormat, WavReader};
 
 use crate::audio_tags::Tags;
-use tempfile::NamedTempFile;
 
 const BLOCK_FRAMES: usize = 4096;
+
+/// Counters for the names of the intermediate files of this process.
+static NEXT_TEMPORARY: AtomicU32 = AtomicU32::new(0);
+
+/// Cut file next to the target; it is removed when discarded as long as it is not published.
+///
+/// Measured on 11-12-2026: With the temporary file type from `tempfile`, the publication
+/// failed at a target with over 260 characters (“path not found”), and the file had the
+/// attribute `FILE_ATTRIBUTE_TEMPORARY` until then. This file creates `std` with normal
+/// attributes, it is renamed over `safe_fs`; both tolerate long paths.
+struct Temporary {
+    file: File,
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Temporary {
+    fn new_in(directory: &Path) -> io::Result<Self> {
+        loop {
+            let path = directory.join(format!(
+                ".flac-{}-{}.tmp",
+                std::process::id(),
+                NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed)
+            ));
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => {
+                    return Ok(Self {
+                        file,
+                        path,
+                        keep: false,
+                    })
+                }
+                // Remaining from an earlier run with the same process number.
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn as_file(&self) -> &File {
+        &self.file
+    }
+
+    fn as_file_mut(&mut self) -> &mut File {
+        &mut self.file
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn reopen(&self) -> io::Result<File> {
+        File::open(&self.path)
+    }
+
+    /// Gives the file the name `output` without replacing an existing target.
+    fn publish(mut self, output: &Path) -> Result<(), (io::Error, Self)> {
+        // The writing connection is closed; a reading connection replaces it. `std` opens
+        // with FILE_SHARE_DELETE, so the renaming is still possible.
+        let reader = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) => return Err((error, self)),
+        };
+        drop(std::mem::replace(&mut self.file, reader));
+        match crate::safe_fs::publish_no_replace(&self.path, output) {
+            Ok(()) => {
+                self.keep = true;
+                Ok(())
+            }
+            Err(error) => Err((error, self)),
+        }
+    }
+
+    /// Remove the file and report if it fails.
+    fn close(mut self) -> io::Result<()> {
+        self.keep = true;
+        std::fs::remove_file(&self.path)
+    }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        if let Err(error) = std::fs::remove_file(&self.path) {
+            crate::app_log::warn(
+                crate::app_log::Area::Output,
+                format!(
+                    "FLAC-Zwischendatei {} nicht entfernt: {error}",
+                    self.path.display()
+                ),
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 pub fn convert_wav(input: &Path, output: &Path) -> io::Result<()> {
@@ -33,8 +135,8 @@ pub fn convert_wav_range(input: &Path, output: &Path, frames: Range<u32>) -> io:
     convert_tagged(input, output, frames, &Tags::default())
 }
 
-/// Wie [`convert_wav_range`], ohne Bereich die ganze WAV; schreibt `tags` als
-/// Metadatenblöcke hinter `STREAMINFO`.
+/// Convert the WAV to FLAC and check each sample. `frames` is a non-empty frame area with
+/// exclusive end, `None` the whole file; `tags` go as metadata blocks behind `STREAMINFO`.
 pub fn convert_wav_tagged(
     input: &Path,
     output: &Path,
@@ -64,7 +166,7 @@ fn convert_tagged(input: &Path, output: &Path, frames: Range<u32>, tags: &Tags) 
     let directory = output
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "FLAC-Ziel ohne Verzeichnis"))?;
-    let mut temporary = NamedTempFile::new_in(directory)?;
+    let mut temporary = Temporary::new_in(directory)?;
     let result = (|| {
         let mut writer = BufWriter::new(temporary.as_file_mut());
         encode(source, &mut writer, frames.clone(), &extra)?;
@@ -75,25 +177,28 @@ fn convert_tagged(input: &Path, output: &Path, frames: Range<u32>, tags: &Tags) 
     if let Err(error) = result {
         return Err(cleanup(error, temporary));
     }
-    verify_and_publish(input, output, temporary, frames)
+    verify_and_publish(input, output, temporary, frames, tags)
 }
 
 fn verify_and_publish(
     input: &Path,
     output: &Path,
-    temporary: NamedTempFile,
+    temporary: Temporary,
     frames: Range<u32>,
+    tags: &Tags,
 ) -> io::Result<()> {
-    if let Err(error) = verify(input, &temporary, frames) {
+    let checked = verify(input, &temporary, frames)
+        .and_then(|()| crate::audio_tags::verify(&temporary.path, tags));
+    if let Err(error) = checked {
         return Err(cleanup(error, temporary));
     }
-    if let Err(error) = temporary.persist_noclobber(output) {
-        return Err(cleanup(error.error, error.file));
+    if let Err((error, temporary)) = temporary.publish(output) {
+        return Err(cleanup(error, temporary));
     }
     Ok(())
 }
 
-fn verify(input: &Path, temporary: &NamedTempFile, range: Range<u32>) -> io::Result<()> {
+fn verify(input: &Path, temporary: &Temporary, range: Range<u32>) -> io::Result<()> {
     let mut source = WavReader::open(input).map_err(wav_error)?;
     let spec = source.spec();
     if range.start >= range.end || range.end > source.duration() {
@@ -114,7 +219,6 @@ fn verify(input: &Path, temporary: &NamedTempFile, range: Range<u32>) -> io::Res
         || usize::from(info.max_block_size) != BLOCK_FRAMES
         || info.min_frame_size.is_some()
         || info.max_frame_size.is_some()
-        || info.md5sum != [0; 16]
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -125,6 +229,8 @@ fn verify(input: &Path, temporary: &NamedTempFile, range: Range<u32>) -> io::Res
     let sample_count = usize::try_from(frames * u64::from(spec.channels)).map_err(|_| {
         io::Error::new(io::ErrorKind::InvalidData, "FLAC-Prüfung: zu viele Samples")
     })?;
+    let expected_md5 = info.md5sum;
+    let mut md5 = Context::new(16, usize::from(spec.channels));
     let mut wav_samples = source.samples::<i16>().take(sample_count);
     let mut flac_samples = decoded.samples();
     let mut samples_read = 0_u64;
@@ -132,7 +238,9 @@ fn verify(input: &Path, temporary: &NamedTempFile, range: Range<u32>) -> io::Res
         match (wav_samples.next(), flac_samples.next()) {
             (None, None) => break,
             (Some(wav), Some(flac)) => {
-                if i32::from(wav.map_err(wav_error)?) != flac.map_err(verification_error)? {
+                let wav = i32::from(wav.map_err(wav_error)?);
+                md5.fill_interleaved(&[wav]).map_err(flac_error)?;
+                if wav != flac.map_err(verification_error)? {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "FLAC-Prüfung: Audiodaten stimmen nicht mit der WAV überein",
@@ -154,14 +262,25 @@ fn verify(input: &Path, temporary: &NamedTempFile, range: Range<u32>) -> io::Res
             "FLAC-Prüfung: gelesene Samplezahl stimmt nicht mit der Framezahl überein",
         ));
     }
+    // The checksum in STREAMINFO can also be checked with `flac -t`.
+    if md5.md5_digest() != expected_md5 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "FLAC-Prüfung: MD5-Prüfsumme stimmt nicht mit der WAV überein",
+        ));
+    }
     Ok(())
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Wird direkt an `map_err` übergeben"
+)]
 fn verification_error(error: claxon::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("FLAC-Prüfung: {error}"))
 }
 
-fn cleanup(error: io::Error, temporary: NamedTempFile) -> io::Error {
+fn cleanup(error: io::Error, temporary: Temporary) -> io::Error {
     let path = temporary.path().to_path_buf();
     match temporary.close() {
         Ok(()) => error,
@@ -175,9 +294,10 @@ fn cleanup(error: io::Error, temporary: NamedTempFile) -> io::Error {
     }
 }
 
-/// `extra`: fertige Metadatenblöcke hinter `STREAMINFO`, der letzte mit
-/// gesetztem Endkennzeichen; leer für keine.
-fn encode<R: Read + Seek, W: Write>(
+/// `extra`: completed metadata blocks behind `STREAMINFO`, the last one with set end
+/// identifier; empty for none. The MD5 checksum of the samples is only fixed at the end; the
+/// header is therefore rewritten afterwards.
+fn encode<R: Read + Seek, W: Write + Seek>(
     mut source: WavReader<R>,
     output: &mut W,
     frames: Range<u32>,
@@ -213,22 +333,12 @@ fn encode<R: Read + Seek, W: Write>(
     info.set_frame_sizes(0, 0).map_err(flac_error)?;
     info.set_total_samples(frame_count);
 
-    let mut bytes = ByteSink::new();
-    Stream::with_stream_info(info.clone())
-        .write(&mut bytes)
-        .map_err(flac_error)?;
-    let mut header = bytes.as_slice().to_vec();
-    if !extra.is_empty() {
-        // „fLaC“, dann der Kopf von STREAMINFO: Endkennzeichen löschen, weil
-        // weitere Blöcke folgen (RFC 9639, Abschnitt 8.1).
-        if header.get(..4) != Some(b"fLaC".as_slice()) || header.get(4) != Some(&0x80) {
-            return Err(flac_error("unerwarteter Stream-Kopf"));
-        }
-        header[4] = 0;
-        header.extend_from_slice(extra);
-    }
+    let start = output.stream_position()?;
+    let header = stream_header(&info, extra)?;
     output.write_all(&header)?;
 
+    let mut md5 = Context::new(16, channels);
+    let mut bytes = ByteSink::new();
     let mut pcm = Vec::with_capacity(BLOCK_FRAMES * channels);
     let mut frame = FrameBuf::with_size(channels, BLOCK_FRAMES).map_err(flac_error)?;
     let mut samples = source.samples::<i16>();
@@ -241,14 +351,43 @@ fn encode<R: Read + Seek, W: Write>(
                 .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
             pcm.push(i32::from(sample.map_err(wav_error)?));
         }
-        frame.fill_interleaved(&pcm).map_err(flac_error)?;
+        (&mut frame, &mut md5)
+            .fill_interleaved(&pcm)
+            .map_err(flac_error)?;
         let encoded =
             flacenc::encode_fixed_size_frame(&config, &frame, number, &info).map_err(flac_error)?;
         bytes.clear();
         encoded.write(&mut bytes).map_err(flac_error)?;
         output.write_all(bytes.as_slice())?;
     }
+    info.set_md5_digest(&md5.md5_digest());
+    let complete = stream_header(&info, extra)?;
+    if complete.len() != header.len() {
+        return Err(flac_error("Stream-Kopf hat die Länge geändert"));
+    }
+    let end = output.stream_position()?;
+    output.seek(io::SeekFrom::Start(start))?;
+    output.write_all(&complete)?;
+    output.seek(io::SeekFrom::Start(end))?;
     Ok(())
+}
+
+/// “fLaC”, `STREAMINFO` and `extra`.
+fn stream_header(info: &StreamInfo, extra: &[u8]) -> io::Result<Vec<u8>> {
+    let mut bytes = ByteSink::new();
+    Stream::with_stream_info(info.clone())
+        .write(&mut bytes)
+        .map_err(flac_error)?;
+    let mut header = bytes.as_slice().to_vec();
+    if !extra.is_empty() {
+        // Delete STREAMINFO end marks because further blocks follow (RFC 9639, Section 8.1).
+        match header.get_mut(..5) {
+            Some([b'f', b'L', b'a', b'C', flag @ 0x80]) => *flag = 0,
+            _ => return Err(flac_error("unerwarteter Stream-Kopf")),
+        }
+        header.extend_from_slice(extra);
+    }
+    Ok(header)
 }
 
 fn wav_error(error: hound::Error) -> io::Error {
@@ -263,6 +402,14 @@ fn flac_error(error: impl std::fmt::Debug) -> io::Error {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::items_after_statements,
+    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+)]
 mod tests {
     use super::*;
     use std::io::{Seek, SeekFrom};
@@ -357,10 +504,11 @@ mod tests {
                     .unwrap();
             }
             wav.finalize().unwrap();
-            let mut temporary = NamedTempFile::new_in(dir.path()).unwrap();
+            let mut temporary = Temporary::new_in(dir.path()).unwrap();
             let wav = WavReader::open(&other).unwrap();
             encode(wav, temporary.as_file_mut(), 0..4097, &[]).unwrap();
-            let error = verify_and_publish(&source, &output, temporary, 0..4097).unwrap_err();
+            let error = verify_and_publish(&source, &output, temporary, 0..4097, &Tags::default())
+                .unwrap_err();
             assert!(error.to_string().contains("Audiodaten"));
             assert!(!output.exists());
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
@@ -378,7 +526,7 @@ mod tests {
             wav.write_sample(1_i16).unwrap();
         }
         wav.finalize().unwrap();
-        let mut temporary = NamedTempFile::new_in(dir.path()).unwrap();
+        let mut temporary = Temporary::new_in(dir.path()).unwrap();
         encode(
             WavReader::open(&other).unwrap(),
             temporary.as_file_mut(),
@@ -386,13 +534,14 @@ mod tests {
             &[],
         )
         .unwrap();
-        let error = verify_and_publish(&source, &output, temporary, 0..4097).unwrap_err();
+        let error =
+            verify_and_publish(&source, &output, temporary, 0..4097, &Tags::default()).unwrap_err();
         assert!(error.to_string().contains("Format"));
         assert!(!output.exists());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 
-        for offset in [11, 14, 17, 26] {
-            let mut temporary = NamedTempFile::new_in(dir.path()).unwrap();
+        for (offset, part) in [(11, "Format"), (14, "Format"), (17, "Format"), (26, "MD5")] {
+            let mut temporary = Temporary::new_in(dir.path()).unwrap();
             encode(
                 WavReader::open(&source).unwrap(),
                 temporary.as_file_mut(),
@@ -405,18 +554,21 @@ mod tests {
                 .seek(SeekFrom::Start(offset))
                 .unwrap();
             temporary.as_file_mut().write_all(&[1]).unwrap();
-            let error = verify_and_publish(&source, &output, temporary, 0..4097).unwrap_err();
-            assert!(error.to_string().contains("Format"));
+            let error = verify_and_publish(&source, &output, temporary, 0..4097, &Tags::default())
+                .unwrap_err();
+            assert!(error.to_string().contains(part), "{offset}: {error}");
             assert!(!output.exists());
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
         }
 
-        let mut temporary = NamedTempFile::new_in(dir.path()).unwrap();
+        let mut temporary = Temporary::new_in(dir.path()).unwrap();
         let wav = WavReader::open(&source).unwrap();
         encode(wav, temporary.as_file_mut(), 0..4097, &[]).unwrap();
         let length = temporary.as_file().metadata().unwrap().len();
         temporary.as_file().set_len(length - 1).unwrap();
-        assert!(verify_and_publish(&source, &output, temporary, 0..4097).is_err());
+        assert!(
+            verify_and_publish(&source, &output, temporary, 0..4097, &Tags::default()).is_err()
+        );
         assert!(!output.exists());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
@@ -494,7 +646,7 @@ mod tests {
             }
             wav.finalize().unwrap();
         }
-        let mut temporary = NamedTempFile::new_in(dir.path()).unwrap();
+        let mut temporary = Temporary::new_in(dir.path()).unwrap();
         encode(
             WavReader::open(&other).unwrap(),
             temporary.as_file_mut(),
@@ -502,7 +654,8 @@ mod tests {
             &[],
         )
         .unwrap();
-        let error = verify_and_publish(&source, &output, temporary, 1..4).unwrap_err();
+        let error =
+            verify_and_publish(&source, &output, temporary, 1..4, &Tags::default()).unwrap_err();
         assert!(error.to_string().contains("Audiodaten"));
         assert!(!output.exists());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
@@ -538,6 +691,7 @@ mod tests {
             album: Some("Album".into()),
             year: Some("2005".into()),
             cover: Some(cover),
+            ..Tags::default()
         };
         convert_wav_tagged(&input, &output, Some(100..4100), &tags).unwrap();
         let mut reader = claxon::FlacReader::open(&output).unwrap();

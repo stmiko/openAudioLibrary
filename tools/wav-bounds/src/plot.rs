@@ -1,5 +1,4 @@
-//! Pegelverlauf mit Schwelle, gefundenen Grenzen und Werten unter dem
-//! Mauszeiger.
+//! Signal level curve with threshold, found limits and values under the mouse cursor.
 
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use wav_bounds::bounds::{self, Bounds, Scan};
@@ -15,7 +14,7 @@ const SILENCE: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 110);
 
 const LABEL_BACKGROUND: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 230);
 
-/// Zeichenflaeche des Pegelverlaufs fuer einen Frame-Bereich.
+/// Drawing area of the signal level curve for a frame range.
 struct Chart {
     painter: egui::Painter,
     plot: Rect,
@@ -40,7 +39,7 @@ impl Chart {
         self.from + (f64::from((x - self.plot.left()) / self.plot.width()) * self.span) as u64
     }
 
-    /// Text mit dunklem Hintergrund; `anchor` legt fest, welche Ecke bei `pos` liegt.
+    /// Text with a dark background; `anchor` specifies which corner is at `pos`.
     fn tag(&self, pos: Pos2, anchor: egui::Align2, text: String, color: Color32) {
         let galley = self
             .painter
@@ -98,7 +97,8 @@ impl Chart {
         }
     }
 
-    /// Je Bildspalte Spitze und Effektivwert der darin liegenden Fenster.
+    /// For each image column, the peak and the root-mean-square value of the windows located
+    /// therein.
     fn levels(&self, scan: &Scan) {
         let windows = &scan.windows;
         let columns = self.plot.width().max(1.0) as usize;
@@ -209,7 +209,7 @@ impl Chart {
     }
 }
 
-/// Zeichnet den Pegelverlauf fuer den Frame-Bereich `range`.
+/// Plots the signal level curve for the frame range `range`.
 pub fn render(
     ui: &mut egui::Ui,
     scan: &Scan,

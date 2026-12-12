@@ -1,5 +1,4 @@
-# Die Toolchain ist hier festgeschrieben. Ein
-# Wechsel geschieht bewusst und für sich, nicht nebenbei.
+# Keep toolchain updates in separate commits.
 [toolchain]
 channel = "1.99.1"
 components = ["rustfmt", "clippy"]

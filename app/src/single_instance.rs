@@ -1,33 +1,33 @@
-//! Es läuft immer nur eine Instanz der App. Zwei Instanzen würden dieselben
-//! Aufgaben, denselben Verlauf und dasselbe Browserprofil gleichzeitig
-//! schreiben.
+//! Only one instance of the app is running. Two instances would write the same tasks, the
+//! same history and the same browser profile at the same time.
 //!
-//! Die erste Instanz hält eine exklusive Sperre auf eine Datei im
-//! Datenordner (`File::try_lock`). Windows nimmt sie über `LockFileEx` und
-//! gibt sie mit dem Ende des Prozesses frei, auch nach einem Absturz.
+//! The first instance holds an exclusive lock on a file in the data folder
+//! (`File::try_lock`). Windows takes them over `LockFileEx` and releases them at the end of
+//! the process, even after a crash.
 
+use crate::trf;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 
-/// Sperre der laufenden Instanz; sie gilt, solange der Wert lebt.
+/// Lock of the current instance; it applies as long as the value lives.
 #[derive(Debug)]
 pub struct InstanceLock {
     _file: File,
 }
 
-/// Ergebnis des Versuchs, die laufende Instanz zu werden.
+/// Result of the attempt to become the current authority.
 #[derive(Debug)]
 pub enum Claim {
-    /// Einzige Instanz; die Sperre bis zum Ende behalten.
+    /// Only instance; keep the lock until the end.
     Acquired(InstanceLock),
-    /// Eine andere Instanz hält die Sperre.
+    /// Another instance holds the lock.
     Taken,
-    /// Die Sperrdatei ließ sich nicht öffnen oder sperren. Die App startet
-    /// trotzdem und nennt den Grund im Protokoll.
+    /// The lock file could not be opened or locked. The app starts anyway and mentions the
+    /// reason in the log.
     Unavailable(String),
 }
 
-/// Versucht, die Sperrdatei `path` zu sperren. Der Ordner muss existieren.
+/// Try to lock the lock file `path`. The folder must exist.
 #[must_use]
 pub fn claim(path: &Path) -> Claim {
     let file = match OpenOptions::new()
@@ -38,20 +38,24 @@ pub fn claim(path: &Path) -> Claim {
     {
         Ok(file) => file,
         Err(error) => {
-            return Claim::Unavailable(format!("Sperrdatei kann nicht geöffnet werden: {error}"))
+            return Claim::Unavailable(trf!(
+                "Sperrdatei kann nicht geöffnet werden: {error}",
+                "Lock file cannot be opened: {error}"
+            ))
         }
     };
     match file.try_lock() {
         Ok(()) => Claim::Acquired(InstanceLock { _file: file }),
         Err(TryLockError::WouldBlock) => Claim::Taken,
-        Err(TryLockError::Error(error)) => {
-            Claim::Unavailable(format!("Sperrdatei kann nicht gesperrt werden: {error}"))
-        }
+        Err(TryLockError::Error(error)) => Claim::Unavailable(trf!(
+            "Sperrdatei kann nicht gesperrt werden: {error}",
+            "Lock file cannot be locked: {error}"
+        )),
     }
 }
 
-/// Zeigt, dass die App schon läuft. Die Meldung erscheint vor dem
-/// Hauptfenster, daher als Windows-Meldungsfenster.
+/// Shows that the app is already running. The message appears in front of the main window,
+/// therefore as a Windows message window.
 #[cfg(target_os = "windows")]
 #[allow(
     unsafe_code,
@@ -61,12 +65,16 @@ pub fn show_already_running() {
     use windows::core::w;
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
 
-    // SAFETY: Beide Texte sind statische, nullterminierte UTF-16-Literale;
-    // ein Besitzerfenster gibt es noch nicht.
+    // SAFETY: Both texts are static, null-terminated UTF-16 literals; an owner window does
+    // not yet exist.
     unsafe {
         MessageBoxW(
             None,
-            w!("openAudioLibrary läuft bereits. Bitte das geöffnete Fenster verwenden."),
+            if crate::i18n::is_english() {
+                w!("openAudioLibrary is already running. Please use the open window.")
+            } else {
+                w!("openAudioLibrary läuft bereits. Bitte das geöffnete Fenster verwenden.")
+            },
             w!("openAudioLibrary"),
             MB_OK | MB_ICONINFORMATION,
         );

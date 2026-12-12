@@ -29,9 +29,9 @@ fi
 printf '\nBranch: %s\nRemote: %s\n\n' "$branch" "$remote"
 git status --short
 
-# app/build.cmd zaehlt die Build-Nummer nur in app/builds hoch. Vor dem Commit
-# kommt die Version der zuletzt gebauten EXE nach Cargo.toml und Cargo.lock,
-# damit Commit, Release-Tag und GitHub-Build dieselbe Version haben.
+# app/build.cmd counts up the build number only in app/builds. Before committing, the version
+# of the most recently built EXE comes to Cargo.toml and Cargo.lock, so that commit, release
+# tag and GitHub build have the same version.
 printf '\nSetze die Release-Version...\n'
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File app/set-release-version.ps1
 
@@ -53,8 +53,8 @@ fi
 printf '\nFuehre die Codepruefung aus (app/check.ps1 -Full)...\n'
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File app/check.ps1 -Full
 
-# Aenderungen, die erst waehrend der Tests entstanden sind (oder in einem anderen Programm, z. B. dem
-# Editor, geaendert wurden), sind nicht vorgemerkt und werden nicht mit hochgeladen.
+# Changes made during tests or in another program remain unstaged and are excluded from the
+# push.
 if [[ -n "$(git status --porcelain)" && -n "$(git status --porcelain | grep -v '^[MADRC] ')" ]]; then
     printf '\nWARNUNG: Es gibt Aenderungen, die nicht vorgemerkt sind und nicht committet werden:\n'
     git status --short | grep -v '^[MADRC] ' || true
@@ -63,8 +63,8 @@ fi
 if ! git diff --cached --quiet; then
     printf '\nVorgemerkte Inhalte bitte vorab pruefen.\n'
     printf 'Commit-Nachricht (Branch ist %s; leer = Abbruch): ' "$branch"
-    # Ohne Readline (-e): Es gibt keinen vorbelegten Text, und die Eingabe funktioniert auch in Terminals,
-    # in denen Readline die Eingabe nicht sauber uebernimmt.
+    # Without Readline (-e): There is no pre-loaded text, and the input also works in
+    # terminals where Readline does not cleanly handle the input.
     IFS= read -r message
     message="${message#$'\xef\xbb\xbf'}"
     if [[ -z "${message//[[:space:]]/}" ]]; then
@@ -81,7 +81,7 @@ git push --set-upstream origin "$branch"
 printf '\nUpload abgeschlossen. Stand danach:\n'
 git status -sb
 
-# Optional: der Tag v<Version> startet auf GitHub den Release-Workflow (Windows-EXE).
+# Optional: the tag v<Version> starts the release workflow (Windows-EXE) on GitHub.
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml | head -1)"
 if [[ -z "$version" ]]; then
     printf '\nHinweis: Version in app/Cargo.toml nicht gefunden; kein Release-Tag moeglich.\n'

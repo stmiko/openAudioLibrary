@@ -1,0 +1,30 @@
+{
+ "disambiguation": "",
+ "secondary-types": [],
+ "primary-type-id": "f529b476-6e62-324f-b0aa-1f3e33d313fc",
+ "primary-type": "Album",
+ "title": "Infrarouge",
+ "id": "758995c8-3d76-4c05-9633-e8da7e97d5fd",
+ "secondary-type-ids": [],
+ "genres": [
+  {
+   "count": 1,
+   "name": "coldwave",
+   "id": "6f411023-a59f-4546-b8a3-ae8127911cec",
+   "disambiguation": ""
+  },
+  {
+   "name": "dark wave",
+   "count": 1,
+   "id": "c4a72fcd-e291-43c8-a546-9ce1764ff31b",
+   "disambiguation": ""
+  },
+  {
+   "disambiguation": "",
+   "id": "89255676-1f14-4dd8-bbad-fca839d6aff4",
+   "name": "electronic",
+   "count": 1
+  }
+ ],
+ "first-release-date": "2019-05-13"
+}

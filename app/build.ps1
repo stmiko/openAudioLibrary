@@ -1,5 +1,5 @@
-# -OhnePruefung baut nur die Release-EXE, ohne check.ps1. Fuer schnelle
-# Probelaeufe; eine EXE zum Weitergeben wird immer mit Pruefung gebaut.
+# -OhnePruefung skips check.ps1 for quick local builds. Always run checks before distributing
+# the executable.
 param([switch]$OhnePruefung)
 
 $ErrorActionPreference = 'Stop'
@@ -65,16 +65,11 @@ try {
         [System.IO.FileAccess]::Write,
         [System.IO.FileShare]::None
     )
-    # Die Version in Cargo.toml ist der Stand des letzten Releases und bleibt
-    # beim Bauen unveraendert; git_deploy.sh traegt vor einem Release die
-    # zuletzt gebaute Version ein (set-release-version.ps1). Jeder Bau bekommt
-    # die naechste Patch-Nummer nach der hoechsten Build-Datei in builds\,
-    # hoechstens $maxPatch. Ist die Obergrenze erreicht, ersetzt der Bau deren
-    # Build-Datei. Die Nummer geht nur an den Release-Bau
-    # (OPEN_AUDIO_LIBRARY_VERSION).
-    # Gemessen am 07-12-2026: Eine geaenderte Version in Cargo.toml zwang
-    # Clippy (13 s statt 2,7 s), Tests (12,9 s statt 7,9 s) und Release-Bau
-    # (17,5 s statt 1,5 s) zur vollstaendigen Neuuebersetzung der App.
+    # Cargo.toml keeps the last release version until git_deploy.sh runs
+    # set-release-version.ps1. Each build increments the highest patch number in builds\ up
+    # to $maxPatch and replaces the last build at that limit. Only the release build receives
+    # OPEN_AUDIO_LIBRARY_VERSION. On 2026-12-07, editing Cargo.toml forced full rebuilds for
+    # Clippy (13 vs 2.7 s), tests (12.9 vs 7.9 s) and release (17.5 vs 1.5 s).
     . (Join-Path $PSScriptRoot 'build-version.ps1')
     $maxPatch = 199
     $current = Get-PackageVersion -ManifestPath $manifestPath
@@ -82,7 +77,7 @@ try {
     $prefix = $current.Prefix
     $highest = Get-HighestBuildPatch -OutputDir $outputDir -Prefix $prefix -MinPatch $patch
     $newPatch = $patch
-    # $HoldPackageVersion steht in build-version.ps1.
+    # $HoldPackageVersion is available in build-version.ps1.
     if ($HoldPackageVersion) {
         Write-Host "Version bleibt $prefix.$patch bis nach dem Release; der Bau ersetzt dessen Build-Datei."
     } else {
@@ -117,8 +112,8 @@ try {
     }
     Write-Host "Baue Version $newVersion (Cargo.toml: $prefix.$patch) ..."
 
-    # Lokal wird nur die App inkrementell uebersetzt; das verkuerzt einen
-    # Release-Bau nach kleinen Aenderungen von etwa 20 s auf wenige Sekunden.
+    # Incremental compilation of the app alone cuts local release builds after small changes
+    # from about 20 seconds to a few seconds.
     $previousVersion = $env:OPEN_AUDIO_LIBRARY_VERSION
     $env:OPEN_AUDIO_LIBRARY_VERSION = $newVersion
     try {

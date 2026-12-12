@@ -1,9 +1,20 @@
-//! Aktivierung und Lesen des Prozess-Loopbacks nach Microsofts
-//! `ApplicationLoopback`-Verfahren.
+//! Activation and reading of the process loopback according to Microsoft's
+//! `ApplicationLoopback` procedure.
 
 use windows::core::{implement, w, ComObject, IUnknown, Interface, HRESULT};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
-use windows::Win32::Media::Audio::*;
+use windows::Win32::Media::Audio::{
+    ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
+    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
+    IAudioCaptureClient, IAudioClient, _AUDCLNT_BUFFERFLAGS,
+    AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
+    AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+    AUDIOCLIENT_ACTIVATION_TYPE, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, WAVE_FORMAT_PCM,
+};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
@@ -15,20 +26,28 @@ use super::target::Target;
 use super::timeline::{Flags, Packet};
 use super::wav::{CHANNELS, SAMPLE_RATE};
 use super::{Error, Mmcss, ReadTiming, Source, Step};
+use crate::tr;
 
-/// Anmeldung des aufrufenden Threads als „Pro Audio“ beim Multimedia Class
-/// Scheduler Service. Solange sie besteht, teilt Windows dem Thread bevorzugt
-/// Rechenzeit zu; `Drop` meldet ihn auf demselben Thread wieder ab.
+/// Format identifier for PCM in `WAVEFORMATEX`. The binding carries the constant as `u32`,
+/// the field is `u16`.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "WAVE_FORMAT_PCM ist 1 (mmreg.h)"
+)]
+const PCM_FORMAT_TAG: u16 = WAVE_FORMAT_PCM as u16;
+
+/// Registration of the calling thread as “Pro Audio” to the Multimedia Class Scheduler
+/// Service. As long as it exists, Windows prefers to assign computing time to the thread;
+/// `Drop` logs it back out on the same thread.
 pub struct ProAudio(Option<HANDLE>);
 
 impl ProAudio {
-    /// Meldet den aufrufenden Thread an. Scheitert die Anmeldung, läuft die
-    /// Aufnahme mit normaler Priorität weiter; das Ergebnis steht im
-    /// zweiten Wert.
+    /// Sign up the calling thread. If the registration fails, the recording continues with
+    /// normal priority; the result is in the second value.
     pub fn register() -> (Self, Mmcss) {
         let mut task_index = 0u32;
-        // SAFETY: Konstanter Aufgabenname, Ausgabewert auf dem Stack.
-        match unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index) } {
+        // SAFETY: Constant task name, output value on the stack.
+        match unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &raw mut task_index) } {
             Ok(handle) => (Self(Some(handle)), Mmcss::Registered { task_index }),
             Err(error) => (
                 Self(None),
@@ -43,23 +62,23 @@ impl ProAudio {
 impl Drop for ProAudio {
     fn drop(&mut self) {
         if let Some(handle) = self.0.take() {
-            // SAFETY: Das Handle stammt aus `register` auf diesem Thread.
+            // SAFETY: The handle comes from `register` on this thread.
             let _ = unsafe { AvRevertMmThreadCharacteristics(handle) };
         }
     }
 }
 
-/// COM-Initialisierung (MTA) für die Dauer der Aufnahme auf diesem Thread.
+/// COM initialization (MTA) for the duration of recording on this thread.
 pub struct Com;
 
 impl Com {
-    /// Initialisiert COM auf dem aktuellen Thread.
+    /// Initializes COM on the current thread.
     ///
     /// # Errors
     ///
-    /// Fehler von `CoInitializeEx`, etwa wenn der Thread schon STA ist.
+    /// Error of `CoInitializeEx`, for example, if the thread is already STA.
     pub fn start() -> Result<Self, Error> {
-        // SAFETY: Paarweise mit `CoUninitialize` auf demselben Thread.
+        // SAFETY: Pairwise with `CoUninitialize` on the same thread.
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
             .ok()
             .map_err(Error::Activation)?;
@@ -69,7 +88,7 @@ impl Com {
 
 impl Drop for Com {
     fn drop(&mut self) {
-        // SAFETY: Gegenstück zu `start`.
+        // SAFETY: Counterpart of `start`.
         unsafe { CoUninitialize() }
     }
 }
@@ -78,14 +97,14 @@ struct Event(HANDLE);
 
 impl Event {
     fn new() -> windows::core::Result<Self> {
-        // SAFETY: Unbenanntes, selbstrücksetzendes Ereignis.
+        // SAFETY: Unnamed, self-resetting event.
         unsafe { CreateEventW(None, false, false, None) }.map(Event)
     }
 }
 
 impl Drop for Event {
     fn drop(&mut self) {
-        // SAFETY: Das Handle gehört diesem Wert.
+        // SAFETY: The handle belongs to this value.
         if let Err(e) = unsafe { CloseHandle(self.0) } {
             crate::app_log::info(
                 crate::app_log::Area::Recording,
@@ -102,7 +121,7 @@ struct Completion {
     variant: BlobVariant,
 }
 
-// SAFETY: Ereignis-Handles dürfen von jedem Thread gesetzt werden.
+// SAFETY: Event handles may be set by any thread.
 unsafe impl Send for Event {}
 unsafe impl Sync for Event {}
 
@@ -111,12 +130,12 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Completion_Impl {
         &self,
         _operation: Option<&IActivateAudioInterfaceAsyncOperation>,
     ) -> windows::core::Result<()> {
-        // SAFETY: Das Ereignis lebt durch den `Arc`.
+        // SAFETY: The event lives through the `Arc`.
         unsafe { SetEvent(self.done.0) }
     }
 }
 
-/// `PROPVARIANT` mit `VT_BLOB` im Speicherlayout von 64-Bit-Windows.
+/// `PROPVARIANT` with `VT_BLOB` in the memory layout of 64-bit Windows.
 #[repr(C)]
 struct BlobVariant {
     vt: u16,
@@ -143,7 +162,7 @@ impl Completion {
         let variant = BlobVariant {
             vt: VT_BLOB,
             reserved: [0; 3],
-            size: std::mem::size_of_val(&params) as u32,
+            size: crate::numeric::size_u32(&params),
             data: std::ptr::null(),
         };
         let mut completion = ComObject::new(Self {
@@ -159,15 +178,15 @@ impl Completion {
     }
 }
 
-/// Aktiviert den Prozess-Loopback. `activation_type` ist außer im Fehlertest
-/// immer `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`.
+/// Activates the process loopback. `activation_type` is always
+/// `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK` except in the error test.
 pub(crate) fn activate_raw(activation_type: i32, pid: u32) -> Result<IAudioClient, Error> {
     let completion = Completion::new(activation_type, pid)?;
     let done = completion.done.clone();
     let variant_ptr = std::ptr::from_ref(&completion.variant).cast();
     let handler: IActivateAudioInterfaceCompletionHandler = completion.to_interface();
-    // SAFETY: Der Callback besitzt beide Parameter und Windows hält den
-    // Callback bis zum Abschluss. Die Variante wird nicht von Windows freigegeben.
+    // SAFETY: The callback owns both parameters and Windows retains it until completion.
+    // Windows does not free the variant.
     unsafe {
         let operation = ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
@@ -180,11 +199,11 @@ pub(crate) fn activate_raw(activation_type: i32, pid: u32) -> Result<IAudioClien
             return Err(Error::ActivationTimeout);
         }
 
-        // Ergebnis der Aktivierung getrennt vom unmittelbaren HRESULT prüfen.
+        // Check the result of activation separately from the immediate HRESULT.
         let mut status = HRESULT(0);
         let mut interface: Option<IUnknown> = None;
         operation
-            .GetActivateResult(&mut status, &mut interface)
+            .GetActivateResult(&raw mut status, &raw mut interface)
             .map_err(Error::Activation)?;
         status.ok().map_err(Error::Activation)?;
         interface
@@ -194,51 +213,49 @@ pub(crate) fn activate_raw(activation_type: i32, pid: u32) -> Result<IAudioClien
     }
 }
 
-/// Paketquelle des Prozess-Loopbacks.
+/// Packet source of the process loopback.
 pub struct LoopbackSource {
     client: IAudioClient,
     capture: IAudioCaptureClient,
     ready: Event,
     target: Target,
     started: u64,
-    /// Beim Start schon gelesene Pakete, die `next` zuerst liefert.
+    /// Packets already read at launch, which `next` delivers first.
     pending: Vec<Packet>,
     read_timing: Option<ReadTiming>,
-    /// Von `GetBufferSize` gemeldete Puffergröße in Frames.
+    /// Buffer size reported by `GetBufferSize` in frames.
     buffer_frames: Option<u32>,
     #[cfg(test)]
     wait_timeout_ms: u32,
 }
 
-/// Höchste Wartezeit auf das erste Paket nach `Start`. Gemessen vergingen bis
-/// dahin 20 bis gut 50 ms, je nach Systemlast; die Grenze trennt nur eine
-/// hängende Audio-Engine von einer langsam anlaufenden.
+/// Maximum waiting time for the first packet after `Start`. Measured by then, 20 to a good
+/// 50 ms, depending on the system load; the boundary separates only a hanging audio engine
+/// from a slowly starting one.
 const FIRST_PACKET_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Bei `Initialize` angeforderte Pufferdauer: 200 ms in 100-ns-Einheiten.
-/// Windows vergibt unabhängig davon 480 Frames; gemessen mit
-/// `buffer_duration_against_stalled_reader` von 0 bis 2000 ms.
+/// Requested buffer time at `Initialize`: 200 ms in 100 ns units. Windows awards 480 frames
+/// independently; measured with `buffer_duration_against_stalled_reader` from 0 to 2000 ms.
 const BUFFER_DURATION: i64 = 2_000_000;
 
 impl LoopbackSource {
-    /// Aktiviert, initialisiert und startet den Prozess-Loopback für `target`
-    /// und wartet auf das erste Paket.
+    /// Activates, initializes and starts the process loopback for `target` and waits for the
+    /// first packet.
     ///
     /// # Errors
     ///
-    /// Aktivierungs- und WASAPI-Fehler sowie [`Error::NoFirstPacket`].
+    /// Activation and WASAPI errors and [`Error::NoFirstPacket`].
     pub fn open(target: Target) -> Result<Self, Error> {
         Self::open_with_buffer(target, BUFFER_DURATION)
     }
 
-    /// Wie [`Self::open`] mit eigener Pufferdauer in 100-ns-Einheiten.
+    /// Like [`Self::open`] with its own buffer duration in 100-ns units.
     pub(super) fn open_with_buffer(target: Target, buffer: i64) -> Result<Self, Error> {
         let client = activate_raw(AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK.0, target.pid)?;
         let align = CHANNELS * 2;
-        // Der virtuelle Prozess-Loopback hat kein Mixformat; der Aufrufer
-        // legt es fest.
+        // The virtual process loopback does not have a mix format; the caller sets it.
         let format = WAVEFORMATEX {
-            wFormatTag: WAVE_FORMAT_PCM as u16,
+            wFormatTag: PCM_FORMAT_TAG,
             nChannels: CHANNELS,
             nSamplesPerSec: SAMPLE_RATE,
             nAvgBytesPerSec: SAMPLE_RATE * u32::from(align),
@@ -248,7 +265,7 @@ impl LoopbackSource {
         };
         let ready = Event::new().map_err(|e| Error::Capture("CreateEvent", e))?;
         let step = |name| move |e| Error::Capture(name, e);
-        // SAFETY: Übliche WASAPI-Folge im Shared Mode.
+        // SAFETY: Usual WASAPI sequence in shared mode.
         unsafe {
             client
                 .Initialize(
@@ -258,12 +275,11 @@ impl LoopbackSource {
                         | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
                     buffer,
                     0,
-                    &format,
+                    &raw const format,
                     None,
                 )
                 .map_err(step("Initialize"))?;
-            // Nur zur Auskunft im Protokoll; ein Fehler hier verhindert die
-            // Aufnahme nicht.
+            // Only for information in the log; an error here does not prevent the recording.
             let buffer_frames = client.GetBufferSize().ok();
             let capture: IAudioCaptureClient = client.GetService().map_err(step("GetService"))?;
             client
@@ -287,11 +303,10 @@ impl LoopbackSource {
         }
     }
 
-    /// Legt den Aufnahmestart auf den Zeitstempel des ersten Pakets. Bis die
-    /// Audio-Engine nach `Start` Pakete liefert, vergeht je nach Systemlast
-    /// unterschiedlich viel Zeit; in dieser Anlaufzeit wird nichts
-    /// aufgenommen, sie ist also keine Lücke der Aufnahme. Frame 0 der Datei
-    /// entspricht damit dem ersten tatsächlich gelieferten Frame.
+    /// Sets the recording start to the timestamp of the first packet. Until the audio engine
+    /// delivers packets to `Start`, a lot of time varies depending on the system load;
+    /// nothing is recorded in this start-up time, so it is not a gap in the recording. Frame
+    /// 0 of the file thus corresponds to the first frame actually delivered.
     fn await_first_packet(&mut self) -> Result<(), Error> {
         let deadline = std::time::Instant::now() + FIRST_PACKET_WAIT;
         loop {
@@ -306,10 +321,13 @@ impl LoopbackSource {
                 return Err(Error::NoFirstPacket);
             }
             let millis = u32::try_from(left.as_millis()).unwrap_or(u32::MAX).max(1);
-            // SAFETY: Das Ereignis lebt in `self`.
+            // SAFETY: The event lives in `self`.
             let waited = unsafe { WaitForSingleObject(self.ready.0, millis) };
             if waited == WAIT_FAILED {
-                return Err(Error::Capture("Warten", windows::core::Error::from_win32()));
+                return Err(Error::Capture(
+                    tr!("Warten", "Wait"),
+                    windows::core::Error::from_win32(),
+                ));
             }
         }
     }
@@ -317,8 +335,8 @@ impl LoopbackSource {
     fn read(&mut self) -> Result<Vec<Packet>, Error> {
         let step = |name| move |e| Error::Capture(name, e);
         let mut packets = Vec::new();
-        // SAFETY: Jeder erhaltene Puffer wird in der gemeldeten Länge gelesen
-        // und sofort freigegeben.
+        // SAFETY: Each buffer received is read in the reported length and released
+        // immediately.
         unsafe {
             while self
                 .capture
@@ -331,14 +349,14 @@ impl LoopbackSource {
                 let (mut position, mut time) = (0u64, 0u64);
                 self.capture
                     .GetBuffer(
-                        &mut data,
-                        &mut frames,
-                        &mut flags,
-                        Some(&mut position),
-                        Some(&mut time),
+                        &raw mut data,
+                        &raw mut frames,
+                        &raw mut flags,
+                        Some(&raw mut position),
+                        Some(&raw mut time),
                     )
                     .map_err(step("GetBuffer"))?;
-                let has = |flag: _AUDCLNT_BUFFERFLAGS| flags & flag.0 as u32 != 0;
+                let has = |flag: _AUDCLNT_BUFFERFLAGS| flags & flag.0.cast_unsigned() != 0;
                 let flags = Flags {
                     silent: has(AUDCLNT_BUFFERFLAGS_SILENT),
                     discontinuity: has(AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY),
@@ -376,16 +394,21 @@ impl LoopbackSource {
     }
 }
 
-/// Aktuelle Zeit in 100-ns-Einheiten auf der Basis von `QueryPerformanceCounter`,
-/// wie die Zeitstempel von `GetBuffer`.
+/// Current time in 100-ns units based on `QueryPerformanceCounter`, like the timestamps of
+/// `GetBuffer`.
 pub fn now() -> u64 {
     let (mut counter, mut frequency) = (0i64, 0i64);
-    // SAFETY: Ausgabewerte auf dem Stack; beide Aufrufe scheitern ab Windows XP nicht.
+    // SAFETY: Both outputs are on the stack. Neither call can fail on Windows XP or later.
     unsafe {
-        let _ = QueryPerformanceCounter(&mut counter);
-        let _ = QueryPerformanceFrequency(&mut frequency);
+        let _ = QueryPerformanceCounter(&raw mut counter);
+        let _ = QueryPerformanceFrequency(&raw mut frequency);
     }
-    (counter as u128 * 10_000_000 / frequency.max(1) as u128) as u64
+    // According to Microsoft documentation, meters and frequency are never negative.
+    let (counter, frequency) = (
+        u128::from(counter.unsigned_abs()),
+        u128::from(frequency.max(1).unsigned_abs()),
+    );
+    u64::try_from(counter * 10_000_000 / frequency).unwrap_or(u64::MAX)
 }
 
 impl Source for LoopbackSource {
@@ -406,24 +429,25 @@ impl Source for LoopbackSource {
         if !self.pending.is_empty() {
             return Ok(Step::Data(std::mem::take(&mut self.pending)));
         }
-        // Die kurze Wartezeit sorgt dafür, dass ein Stopp auch ohne
-        // Audiopakete bemerkt wird.
+        // The short waiting time ensures that a stop is noticed even without audio packets.
         #[cfg(test)]
         let timeout = self.wait_timeout_ms;
         #[cfg(not(test))]
         let timeout = 50;
         let started = std::time::Instant::now();
-        // SAFETY: Beide Handles leben in `self` und bleiben bis nach dem
-        // Aufruf offen.
+        // SAFETY: Both handles live in `self` and remain open until after the call.
         let waited =
             unsafe { WaitForMultipleObjects(&[self.target.handle, self.ready.0], false, timeout) };
-        let wait = (started.elapsed().as_nanos() / 100).min(u128::from(u64::MAX)) as u64;
+        let wait = u64::try_from(started.elapsed().as_nanos() / 100).unwrap_or(u64::MAX);
         if waited == WAIT_FAILED {
-            return Err(Error::Capture("Warten", windows::core::Error::from_win32()));
+            return Err(Error::Capture(
+                tr!("Warten", "Wait"),
+                windows::core::Error::from_win32(),
+            ));
         }
         let started = std::time::Instant::now();
         let packets = self.read()?;
-        let packet_read = (started.elapsed().as_nanos() / 100).min(u128::from(u64::MAX)) as u64;
+        let packet_read = u64::try_from(started.elapsed().as_nanos() / 100).unwrap_or(u64::MAX);
         self.read_timing = Some(ReadTiming {
             wait,
             packets: packet_read,
@@ -449,7 +473,7 @@ impl Source for LoopbackSource {
 
 impl Drop for LoopbackSource {
     fn drop(&mut self) {
-        // SAFETY: Der Client wurde gestartet.
+        // SAFETY: The client has been started.
         if let Err(e) = unsafe { self.client.Stop() } {
             crate::app_log::info(
                 crate::app_log::Area::Recording,
@@ -460,6 +484,14 @@ impl Drop for LoopbackSource {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::items_after_statements,
+    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+)]
 mod tests {
     use super::*;
 
@@ -494,18 +526,22 @@ mod tests {
         let late_callback = handler.clone();
         drop(completion);
         drop(handler);
-        // SAFETY: Die gehaltene Callback-Referenz besitzt beide Felder.
+        // SAFETY: The retained callback owns both fields.
         let variant = unsafe { &*variant_ptr };
-        // SAFETY: Der Zeiger wurde auf das unveränderte Parameterfeld gesetzt.
+        // SAFETY: The pointer still refers to the original parameter field.
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "Der Zeiger stammt aus einer Referenz auf AUDIOCLIENT_ACTIVATION_PARAMS"
+        )]
         let params = unsafe { &*variant.data.cast::<AUDIOCLIENT_ACTIVATION_PARAMS>() };
         assert_eq!(
             params.ActivationType,
             AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
         );
         let event = done.upgrade().unwrap();
-        // SAFETY: Der eigene Callback ignoriert den optionalen Operationszeiger.
+        // SAFETY: Our callback ignores the optional operation pointer.
         unsafe { late_callback.ActivateCompleted(None) }.unwrap();
-        // SAFETY: Das Ereignis lebt über die gehaltene Referenz.
+        // SAFETY: The retained reference keeps the event alive.
         assert_eq!(unsafe { WaitForSingleObject(event.0, 0) }, WAIT_OBJECT_0);
         drop(event);
         drop(late_callback);

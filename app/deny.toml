@@ -1,18 +1,17 @@
-# Konfiguration für `cargo deny check` (aufgerufen von check.ps1).
+# Configuration for `cargo deny check` (accessed by check.ps1).
 
 [graph]
-# Die App wird nur für Windows gebaut; Abhängigkeiten anderer Plattformen
-# (z. B. Wayland/D-Bus über winit) werden hier nicht bewertet. `cargo audit`
-# prüft dagegen weiterhin alle Einträge in Cargo.lock.
+# The app is built only for Windows; dependencies of other platforms (e.g. Wayland/D-Bus via
+# winit) are not rated here. `cargo audit`, on the other hand, still checks all entries in
+# Cargo.lock.
 targets = ["x86_64-pc-windows-msvc"]
 
 [advisories]
-# Sicherheitsmeldungen, ungepflegte und zurückgezogene Pakete führen zum
-# Abbruch (Voreinstellung).
+# Fail on security advisories, unmaintained packages and yanked versions by default.
 
 [licenses]
-# Alle Lizenzen, die im Abhängigkeitsbaum vorkommen, sind freigegeben
-# (abgestimmt am 2026-12-04). Neue Lizenzen müssen ausdrücklich ergänzt werden.
+# All licenses that occur in the dependency tree are released (voted on 2026-12-04). New
+# licences must be explicitly supplemented.
 allow = [
     "0BSD",
     "Apache-2.0",

@@ -1,3 +1,4 @@
+use crate::tr;
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
@@ -23,6 +24,8 @@ use windows::{
 
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
+/// Format in which recordings are stored. MP3 is selectable, but not yet implemented for
+/// recordings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputFormat {
     Wav,
@@ -31,6 +34,7 @@ pub enum OutputFormat {
 }
 
 impl OutputFormat {
+    /// Display name; at the same time the stored value.
     pub fn label(self) -> &'static str {
         match self {
             Self::Wav => "WAV",
@@ -40,6 +44,7 @@ impl OutputFormat {
     }
 }
 
+/// Saved output format; no saved choice FLAC.
 pub fn load_format() -> io::Result<OutputFormat> {
     load_format_from(&app_data_dir()?.join("output-format.txt"))
 }
@@ -52,15 +57,19 @@ fn load_format_from(path: &Path) -> io::Result<OutputFormat> {
             "MP3" => Ok(OutputFormat::Mp3),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Gespeichertes Ausgabeformat ist ungültig",
+                tr!(
+                    "Gespeichertes Ausgabeformat ist ungültig",
+                    "Saved output format is invalid"
+                ),
             )),
         },
-        // Ohne gespeicherte Wahl gilt FLAC; so vom Benutzer festgelegt.
+        // Without saved choice, FLAC applies; so set by the user.
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(OutputFormat::Flac),
         Err(error) => Err(error),
     }
 }
 
+/// Saves the output format.
 pub fn save_format(format: OutputFormat) -> io::Result<()> {
     atomic_write(
         &app_data_dir()?.join("output-format.txt"),
@@ -68,17 +77,21 @@ pub fn save_format(format: OutputFormat) -> io::Result<()> {
     )
 }
 
-/// Datenordner der App. In Testbuilds ein eigener temporärer Ordner je
-/// Testthread, damit Tests nie die echten Daten lesen oder überschreiben und
-/// sich parallel nicht gegenseitig stören.
+/// Data folder of the app. In test builds, a separate temporary folder per test thread so
+/// that tests never read or overwrite the real data and do not interfere with each other in
+/// parallel.
 #[cfg(test)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Testfassung mit derselben Signatur wie die Windows-Fassung"
+)]
 pub fn app_data_dir() -> io::Result<PathBuf> {
     let thread = format!("{:?}", std::thread::current().id());
     let thread: String = thread.chars().filter(char::is_ascii_digit).collect();
     Ok(std::env::temp_dir().join(format!("AudioLibrary-test-{}-{thread}", std::process::id())))
 }
 
-/// Datenordner der App unter `%LOCALAPPDATA%`.
+/// Data folder of the app under `%LOCALAPPDATA%`.
 #[cfg(not(test))]
 pub fn app_data_dir() -> io::Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
@@ -97,6 +110,11 @@ fn settings_path() -> io::Result<PathBuf> {
     Ok(app_data_dir()?.join("output-folder.txt"))
 }
 
+/// Stored output folder; `None` if none is selected.
+///
+/// # Errors
+///
+/// The setting is not readable or does not contain an absolute path.
 pub fn load() -> io::Result<Option<PathBuf>> {
     load_from(&settings_path()?)
 }
@@ -105,7 +123,7 @@ fn load_from(path: &Path) -> io::Result<Option<PathBuf>> {
     load_folder_from(path, "Ausgabeordner")
 }
 
-/// Gespeicherter Ordner aus `path`; `what` benennt ihn in Fehlermeldungen.
+/// Stored folder from `path`; `what` names it in error messages.
 fn load_folder_from(path: &Path, what: &str) -> io::Result<Option<PathBuf>> {
     match fs::read_to_string(path) {
         Ok(value) => {
@@ -123,6 +141,7 @@ fn load_folder_from(path: &Path, what: &str) -> io::Result<Option<PathBuf>> {
     }
 }
 
+/// Saves the output folder.
 pub fn save(folder: &Path) -> io::Result<()> {
     save_to(&settings_path()?, folder)
 }
@@ -131,29 +150,29 @@ fn log_settings_path() -> io::Result<PathBuf> {
     Ok(app_data_dir()?.join("log-folder.txt"))
 }
 
-/// Selbst gewählter Log-Ordner; `None`, wenn die Vorgabe gilt.
+/// Self-chosen log folder; `None` if the default applies.
 ///
 /// # Errors
 ///
-/// Die Einstellung ist nicht lesbar oder enthält keinen absoluten Pfad.
+/// The setting is not readable or does not contain an absolute path.
 pub fn load_log_folder() -> io::Result<Option<PathBuf>> {
     load_folder_from(&log_settings_path()?, "Log-Ordner")
 }
 
-/// Speichert einen eigenen Log-Ordner.
+/// Saves its own log folder.
 ///
 /// # Errors
 ///
-/// Kein vorhandenes absolutes Verzeichnis oder Schreibfehler.
+/// No absolute directory or clerical errors.
 pub fn save_log_folder(folder: &Path) -> io::Result<()> {
     save_folder_to(&log_settings_path()?, folder, "Log-Ordner")
 }
 
-/// Entfernt den eigenen Log-Ordner; danach gilt wieder die Vorgabe.
+/// Remove your own log folder; then the specification applies again.
 ///
 /// # Errors
 ///
-/// Die Einstellung lässt sich nicht löschen.
+/// The setting cannot be deleted.
 pub fn reset_log_folder() -> io::Result<()> {
     reset_log_folder_at(&log_settings_path()?)
 }
@@ -165,17 +184,15 @@ fn reset_log_folder_at(settings: &Path) -> io::Result<()> {
     }
 }
 
-/// Ordner für die Protokolldateien: der eigene, sonst `<output>\log`, ohne
-/// Ausgabeordner keiner.
+/// Folder for the log files: your own, otherwise `<output>\log`, without output folder none.
 pub fn log_dir(custom: Option<&Path>, output: Option<&Path>) -> Option<PathBuf> {
     custom
         .map(Path::to_path_buf)
         .or_else(|| output.map(|folder| folder.join("log")))
 }
 
-/// `text` als Datei- oder Ordnername: höchstens 100 Zeichen, unter Windows
-/// verbotene Zeichen als `_`, reservierte Gerätenamen mit `_` davor. `None`,
-/// wenn nichts Brauchbares übrig bleibt.
+/// `text` as file or folder name: maximum 100 characters, Windows prohibited characters as
+/// `_`, reserved device names with `_` before. `None`, if nothing useful is left.
 fn safe_name(text: &str) -> Option<String> {
     let name: String = text
         .chars()
@@ -200,9 +217,8 @@ fn safe_name(text: &str) -> Option<String> {
     })
 }
 
-/// Unter Windows reservierte Gerätenamen nach der Microsoft-Dokumentation
-/// „Naming Files, Paths, and Namespaces“, einschließlich `COM0`, `LPT0` und
-/// der hochgestellten Ziffern ¹, ² und ³. Leerzeichen am Ende zählen nicht.
+/// Windows device names reserved under Microsoft's “Naming Files, Paths, and Namespaces”,
+/// including `COM0`, `LPT0` and superscript digits ¹, ² and ³. Ignore trailing spaces.
 fn is_reserved(base: &str) -> bool {
     let upper = base.trim_end().to_uppercase();
     matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
@@ -217,6 +233,12 @@ fn is_reserved(base: &str) -> bool {
         })
 }
 
+/// Choose an unused WAV path such as `<Title>.wav` or `<Title> (2).wav`. For FLAC, the
+/// `.flac` path must also be available.
+///
+/// # Errors
+///
+/// `InvalidInput` if the track does not produce a valid filename.
 pub fn recording_path(folder: &Path, title: &str, format: OutputFormat) -> io::Result<PathBuf> {
     let name = safe_name(title).ok_or_else(|| {
         io::Error::new(
@@ -243,14 +265,13 @@ pub fn recording_path(folder: &Path, title: &str, format: OutputFormat) -> io::R
     ))
 }
 
-/// Unterordner im Ausgabeordner. Beide zusammen ergeben
-/// `<Tag>\<Playlist>`.
+/// Enabling both options creates `<day>\<playlist>` under the output folder.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Subfolders {
-    /// Ein Ordner je Aufnahmetag, z. B. `06-12-2026`.
+    /// One folder per recording day, e.g. `06-12-2026`.
     pub by_day: bool,
-    /// Ein Ordner je Playlist, in der der Titel vorgemerkt wurde; Titel ohne
-    /// Playlist landen ohne diesen Unterordner.
+    /// Group tracks by the playlist they were queued from. Tracks without a playlist
+    /// skip this subfolder.
     pub by_playlist: bool,
 }
 
@@ -258,6 +279,11 @@ const SUBFOLDERS_FILE: &str = "output-subfolders.txt";
 const BY_DAY: &str = "tag";
 const BY_PLAYLIST: &str = "playlist";
 
+/// Stored subfolders; no file.
+///
+/// # Errors
+///
+/// Unknown line in the file.
 pub fn load_subfolders() -> io::Result<Subfolders> {
     load_subfolders_from(&app_data_dir()?.join(SUBFOLDERS_FILE))
 }
@@ -284,6 +310,7 @@ fn load_subfolders_from(path: &Path) -> io::Result<Subfolders> {
     Ok(subfolders)
 }
 
+/// Save the subfolders.
 pub fn save_subfolders(subfolders: Subfolders) -> io::Result<()> {
     save_subfolders_to(&app_data_dir()?.join(SUBFOLDERS_FILE), subfolders)
 }
@@ -299,10 +326,9 @@ fn save_subfolders_to(path: &Path, subfolders: Subfolders) -> io::Result<()> {
     atomic_write(path, lines.join("\n").as_bytes())
 }
 
-/// Ordner, in den eine Aufnahme geschrieben wird; legt fehlende Unterordner
-/// an. `day` ist das lokale Datum (`TT-MM-JJJJ`), `playlist` der Name der
-/// Playlist des Titels. Ein Name ohne brauchbare Zeichen ergibt keinen
-/// Unterordner.
+/// Return the recording folder and create any missing subfolders. `day` is the local
+/// date (`DD-MM-YYYY`). Skip the playlist subfolder if `playlist` contains no usable
+/// characters.
 pub fn recording_folder(
     folder: &Path,
     subfolders: Subfolders,
@@ -323,7 +349,7 @@ pub fn recording_folder(
     Ok(target)
 }
 
-/// Datum und Uhrzeit in der Ortszeit; `weekday` zählt ab Sonntag = 0.
+/// Date and time in local time; `weekday` counts from Sunday = 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalTime {
     pub year: u16,
@@ -335,29 +361,30 @@ pub struct LocalTime {
     pub second: u16,
 }
 
-/// Rechnet Sekunden seit 1970 (UTC) in die Ortszeit um, mit der
-/// Zeitzonen- und Sommerzeitregel von Windows für dieses Datum.
+/// Calculates seconds since 1970 (UTC) into local time, using Windows’ time zone and
+/// daylight saving time rule for that date.
 pub fn local_time(unix_seconds: u64) -> io::Result<LocalTime> {
     use windows::Win32::{
         Foundation::{FILETIME, SYSTEMTIME},
         System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
     };
-    // FILETIME zählt 100-ns-Schritte seit 1601-01-01 (UTC).
+    // FILETIME counts 100-ns steps since 1601-01-01 (UTC).
     const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
     let ticks = unix_seconds
         .checked_mul(10_000_000)
         .and_then(|ticks| ticks.checked_add(UNIX_EPOCH_AS_FILETIME))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Zeitpunkt zu groß"))?;
     let file_time = FILETIME {
-        dwLowDateTime: ticks as u32,
-        dwHighDateTime: (ticks >> 32) as u32,
+        dwLowDateTime: u32::try_from(ticks & 0xFFFF_FFFF).unwrap_or_default(),
+        dwHighDateTime: u32::try_from(ticks >> 32).unwrap_or_default(),
     };
     let mut utc = SYSTEMTIME::default();
     let mut local = SYSTEMTIME::default();
-    // SAFETY: Beide Aufrufe schreiben nur in die übergebenen Strukturen.
+    // SAFETY: Both calls write only in the transferred structures.
     unsafe {
-        FileTimeToSystemTime(&file_time, &mut utc).map_err(io::Error::other)?;
-        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).map_err(io::Error::other)?;
+        FileTimeToSystemTime(&raw const file_time, &raw mut utc).map_err(io::Error::other)?;
+        SystemTimeToTzSpecificLocalTime(None, &raw const utc, &raw mut local)
+            .map_err(io::Error::other)?;
     }
     Ok(LocalTime {
         year: local.wYear,
@@ -370,7 +397,7 @@ pub fn local_time(unix_seconds: u64) -> io::Result<LocalTime> {
     })
 }
 
-/// Heutiges Datum in der Ortszeit in deutscher Schreibweise `TT-MM-JJJJ`.
+/// Current local date in `DD-MM-YYYY` format.
 pub fn local_day() -> io::Result<String> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -387,7 +414,7 @@ fn save_to(settings: &Path, folder: &Path) -> io::Result<()> {
     save_folder_to(settings, folder, "Ausgabeordner")
 }
 
-/// Speichert `folder` in `settings`; `what` benennt ihn in Fehlermeldungen.
+/// Saves `folder` to `settings`; `what` identifies it in error messages.
 fn save_folder_to(settings: &Path, folder: &Path, what: &str) -> io::Result<()> {
     if !folder.is_absolute() || !folder.is_dir() {
         return Err(io::Error::new(
@@ -404,6 +431,9 @@ fn save_folder_to(settings: &Path, folder: &Path, what: &str) -> io::Result<()> 
     atomic_write(settings, value.as_bytes())
 }
 
+/// Replaces `settings` completely or not at all: The content goes first to a cache file in
+/// the same folder and is renamed only after `sync_all`. The folder is created when
+/// necessary.
 pub fn atomic_write(settings: &Path, value: &[u8]) -> io::Result<()> {
     let parent = settings.parent().ok_or_else(|| {
         io::Error::new(
@@ -441,29 +471,28 @@ pub fn atomic_write(settings: &Path, value: &[u8]) -> io::Result<()> {
 struct ComGuard;
 impl Drop for ComGuard {
     fn drop(&mut self) {
-        // SAFETY: Gegenstück zum erfolgreichen `CoInitializeEx` in `choose`
-        // auf demselben Thread; der Wächter entsteht erst nach diesem Aufruf.
+        // SAFETY: Balances the successful `CoInitializeEx` in `choose` on the same thread;
+        // the guard is created only after this call.
         unsafe { CoUninitialize() }
     }
 }
 
-/// Zeigt den Windows-Ordnerdialog. `Ok(None)`, wenn der Benutzer abbricht.
+/// Shows the Windows folder dialog. `Ok(None)` if the user cancels.
 ///
 /// # Errors
 ///
-/// COM- und Dialogfehler, außer dem Abbruch durch den Benutzer.
+/// COM and dialog errors, except for cancellation by the user.
 pub fn choose() -> windows::core::Result<Option<PathBuf>> {
-    // SAFETY: COM wird auf diesem Thread initialisiert und über `ComGuard`
-    // wieder freigegeben; alle Schnittstellen leben nur in diesem Block. Der
-    // von `GetDisplayName` gelieferte Speicher wird genau einmal mit
-    // `CoTaskMemFree` freigegeben, nachdem der Text kopiert ist.
+    // SAFETY: COM is initialized on this thread and released again via `ComGuard`; all
+    // interfaces live only in this block. The memory supplied by `GetDisplayName` is
+    // released with `CoTaskMemFree` exactly once after the text is copied.
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let _com = ComGuard;
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
         dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
         if let Err(error) = dialog.Show(GetActiveWindow()) {
-            if error.code() == HRESULT(0x800704c7_u32 as i32) {
+            if error.code() == HRESULT(0x8007_04c7_u32.cast_signed()) {
                 return Ok(None);
             }
             return Err(error);
@@ -632,7 +661,7 @@ mod tests {
         let folder = recording_folder(root, both, "06-12-2026", Some("Party: Mix?")).unwrap();
         assert_eq!(folder, root.join("06-12-2026").join("Party_ Mix_"));
         assert!(folder.is_dir());
-        // Ohne Playlist nur der Tagesordner.
+        // Without playlist only the day folder.
         assert_eq!(
             recording_folder(root, both, "06-12-2026", None).unwrap(),
             root.join("06-12-2026")
@@ -645,7 +674,7 @@ mod tests {
             recording_folder(root, playlist_only, "06-12-2026", Some("Sommer")).unwrap(),
             root.join("Sommer")
         );
-        // Unbrauchbarer Name: kein Unterordner.
+        // Unusable name: no subfolder.
         assert_eq!(
             recording_folder(root, playlist_only, "06-12-2026", Some(" .. ")).unwrap(),
             root.to_path_buf()

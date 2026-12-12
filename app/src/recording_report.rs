@@ -1,10 +1,9 @@
-//! Textprotokoll je Webplayer-Aufnahme.
+//! Text log per web player recording.
 //!
-//! Hält fest, was der Webplayer zu Titelanfang und -ende gemeldet hat und wo
-//! diese Meldungen in der Aufnahme liegen (Frames ab Aufnahmebeginn, also vor
-//! einem Zuschnitt). Damit lässt sich eine Aufnahme nachträglich prüfen, etwa
-//! wie viel Stille vor dem Titel lag oder ob eine ergänzte Lücke in den
-//! Titelanfang fällt.
+//! Holds what the web player has reported at the start and end of the track and where these
+//! messages are in the recording (frames from the start of the recording, i.e. before a
+//! cut). This allows a recording to be checked afterwards, such as how much silence was in
+//! front of the track or whether a supplemented gap falls in the track beginning.
 
 #![forbid(unsafe_code)]
 
@@ -13,19 +12,19 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Abtastrate der Prozessaufnahme in Hz.
+/// sampling rate of the process input in Hz.
 pub const SAMPLE_RATE: u32 = 48_000;
 
-/// Gemeldete Titelgrenze: Medienposition in Sekunden und WAV-Frame, an dem
-/// die Meldung in der App eintraf.
+/// Reported track limit: Media position in seconds and WAV frame at which the message
+/// arrived in the app.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Mark {
     pub position: f64,
     pub received_frame: Option<u64>,
 }
 
-/// Rückrechnung „Empfangszeit minus Medienposition“ über alle
-/// Positionsmeldungen eines Titels, in WAV-Frames.
+/// Back calculation “reception time minus media position” over all position messages of a
+/// track, in WAV frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediaOriginFrames {
     pub earliest: u64,
@@ -33,34 +32,36 @@ pub struct MediaOriginFrames {
     pub samples: u64,
 }
 
-/// Inhalt eines Protokolls. Fehlende Werte erscheinen als „nicht gemeldet“.
+/// Content of a log. Missing values appear as ‘not reported’.
 #[derive(Debug, Default)]
 pub struct Report {
-    /// Zeitpunkt des Schreibens, bereits formatiert (UTC).
+    /// Time of writing, already formatted (UTC).
     pub written_utc: String,
     pub track_id: Option<String>,
     pub title: Option<String>,
     pub output: Option<PathBuf>,
-    /// Ergebnis in einem Satz, z. B. „Gespeichert“ oder der Fehler.
+    /// Result in one sentence, e.g. “Stored” or the error.
     pub outcome: String,
-    /// Warnungen der Aufnahme, darunter ergänzte Lücken mit ihrer Lage.
+    /// Recording warnings, including gaps with their location.
     pub warning: Option<String>,
     pub frames: Option<u64>,
-    /// Titellänge laut Webplayer in Sekunden.
+    /// Track length according to web player in seconds.
     pub duration: Option<f64>,
     pub start: Option<Mark>,
     pub end: Option<Mark>,
     pub media_origin: Option<MediaOriginFrames>,
     pub interruption: Option<String>,
-    /// Erster Frame mit einem Abtastwert außerhalb von ±1
-    /// (`wav_trim::first_signal_frame`).
+    /// First frame with a sample value outside ±1 (`wav_trim::first_signal_frame`).
     pub first_signal_frame: Option<u64>,
-    /// Am Anfang entfernte Frames; `None`, wenn nicht zugeschnitten wurde.
+    /// Initially removed frames; `None` if not cut.
     pub trimmed_frames: Option<u64>,
 }
 
 fn seconds(frames: u64) -> String {
-    format!("{:.3} s", frames as f64 / f64::from(SAMPLE_RATE))
+    format!(
+        "{:.3} s",
+        crate::numeric::f64_from_u64(frames) / f64::from(SAMPLE_RATE)
+    )
 }
 
 fn frame_text(frame: Option<u64>) -> String {
@@ -84,13 +85,13 @@ fn mark_text(mark: Option<Mark>) -> String {
 }
 
 impl Report {
-    /// Protokoll als Text, eine Angabe je Zeile.
+    /// Minutes as text, one indication per line.
     #[must_use]
     pub fn text(&self) -> String {
         let missing = "nicht gemeldet";
         let mut text = String::from("Aufnahmeprotokoll openAudioLibrary\n");
         let mut line = |label: &str, value: String| {
-            // In einen String zu schreiben, schlägt nicht fehl.
+            // Writing in a string does not fail.
             let _ = writeln!(text, "{label}: {value}");
         };
         line("Geschrieben", self.written_utc.clone());
@@ -163,11 +164,10 @@ impl Report {
     }
 }
 
-/// Titel-ID und Titel aus den Protokollen in `folder`, deren Zeile „Datei“
-/// genau `output` nennt. Ältere Verlaufseinträge haben keine Titel-ID; das
-/// Protokoll derselben Aufnahme hat sie. Nennen mehrere Protokolle für diese
-/// Datei verschiedene IDs, ist die Zuordnung nicht eindeutig und es gibt
-/// kein Ergebnis.
+/// Track ID and track from the logs in `folder`, whose line “file” exactly mentions
+/// `output`. Older history entries do not have a track ID; they have the log of the same
+/// recording. If several logs for this file name different IDs, the assignment is not unique
+/// and there is no result.
 #[must_use]
 pub fn track_for_output(folder: &Path, output: &Path) -> Option<(String, Option<String>)> {
     let wanted = output.display().to_string();
@@ -201,13 +201,12 @@ pub fn track_for_output(folder: &Path, output: &Path) -> Option<(String, Option<
     found
 }
 
-/// Schreibt das Protokoll als `<name>.txt` in `folder`, ohne eine vorhandene
-/// Datei zu überschreiben; bei Namensgleichheit wird „ (2)“, „ (3)“ …
-/// angehängt.
+/// Writes the log as `<name>.txt` in `folder` without overwriting an existing file; if it
+/// has the same name, “(2)”, “(3)” ... will be attached.
 ///
 /// # Errors
 ///
-/// Der Ordner lässt sich nicht anlegen oder die Datei nicht schreiben.
+/// The folder cannot be created or the file cannot be written.
 pub fn save(folder: &Path, name: &str, report: &Report) -> io::Result<PathBuf> {
     fs::create_dir_all(folder)?;
     let clean: String = name
@@ -235,7 +234,7 @@ pub fn save(folder: &Path, name: &str, report: &Report) -> io::Result<PathBuf> {
                 io::Write::write_all(&mut handle, text.as_bytes())?;
                 return Ok(path);
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
     }

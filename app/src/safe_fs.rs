@@ -1,13 +1,20 @@
-//! Umbenennen fertiger Dateien unter Windows.
+//! Renaming finished files on Windows.
 //!
-//! Beide Funktionen benutzen `MoveFileExW` mit `MOVEFILE_WRITE_THROUGH`; laut
-//! Microsoft-Dokumentation kehrt der Aufruf damit erst zurück, wenn die
-//! Umbenennung auf dem Datenträger steht. Ohne `MOVEFILE_REPLACE_EXISTING`
-//! schlägt er fehl, wenn das Ziel schon existiert. Anders als harte Links
-//! funktioniert das Umbenennen innerhalb eines Laufwerks auf jedem
-//! Dateisystem.
+//! Both functions use `MoveFileExW` with `MOVEFILE_WRITE_THROUGH`; according to Microsoft
+//! documentation, the call only returns when the renaming is on the disk. Without
+//! `MOVEFILE_REPLACE_EXISTING`, it fails if the target already exists. Unlike hard links,
+//! renaming works within a drive on any file system.
+//!
+//! Measured on 11-12-2026 with `LongPathsEnabled` = 0: For a target with 331 characters,
+//! `std::fs::write` creates the file, but `MoveFileExW` with the normal path fails with
+//! "Path not found". Therefore, both paths go as `\\?\` path to Windows.
 
-use std::{io, os::windows::ffi::OsStrExt, path::Path};
+use std::{
+    ffi::OsString,
+    io,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::{Component, Path, Prefix},
+};
 
 use windows::{
     core::PCWSTR,
@@ -16,33 +23,70 @@ use windows::{
     },
 };
 
-/// Gibt `from` den Namen `to`. Ein vorhandenes `to` bleibt unverändert und
-/// der Aufruf scheitert.
+/// `from` gives the name `to`. An existing `to` remains unchanged and the call fails.
 ///
 /// # Errors
 ///
-/// Jeder Fehler von `MoveFileExW`, insbesondere ein schon vorhandenes Ziel.
+/// Any error of `MoveFileExW`, especially an already existing target.
 pub fn publish_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     rename(from, to, MOVEFILE_WRITE_THROUGH)
 }
 
-/// Ersetzt `to` durch `from`. Nur für Dateien der App selbst (Einstellungen,
-/// Zustände), nie für Ausgaben.
+/// Replaces `to` with `from`. Only for files of the app itself (settings, states) and for
+/// saving in the tag editor after checking it (`coding_guideline.md` §15), otherwise never
+/// for expenses.
 ///
 /// # Errors
 ///
-/// Jeder Fehler von `MoveFileExW`.
+/// Any error of `MoveFileExW`.
 pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
     rename(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
 }
 
+/// Absolute path with `\\?\` prefix; therefore, the limit of 260 characters does not apply.
+/// `std::path::absolute` resolves `.` and `..` as required by such a path.
+pub fn verbatim(path: &Path) -> io::Result<OsString> {
+    let path = std::path::absolute(path)?;
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return Ok(path.into_os_string());
+    };
+    let mut text = OsString::new();
+    match prefix.kind() {
+        Prefix::Disk(_) => {
+            text.push(r"\\?\");
+            text.push(path.as_os_str());
+        }
+        Prefix::UNC(..) => {
+            text.push(r"\\?\UNC");
+            // `\\server\share\…` without the first of the two backslashes.
+            let wide: Vec<u16> = path.as_os_str().encode_wide().skip(1).collect();
+            text.push(OsString::from_wide(&wide));
+        }
+        // Already an `\\?\` or device path.
+        _ => text.push(path.as_os_str()),
+    }
+    Ok(text)
+}
+
 fn rename(from: &Path, to: &Path, flags: MOVE_FILE_FLAGS) -> io::Result<()> {
-    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
-    let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: Beide Zeiger zeigen auf nullterminierte UTF-16-Pfade, die bis
-    // zum Ende des Aufrufs leben; die Funktion behält keinen der Zeiger.
+    let from: Vec<u16> = verbatim(from)?.encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = verbatim(to)?.encode_wide().chain(Some(0)).collect();
+    // SAFETY: Both pointers point to null-terminated UTF-16 paths that live until the end of
+    // the call; the function does not retain any of the pointers.
     unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), flags) }
-        .map_err(io::Error::other)
+        .map_err(|error| os_error(&error))
+}
+
+/// Returns an error from `MoveFileExW` its type of error, such as `AlreadyExists` if the
+/// target is present. The Windows binding reports it as HRESULT; Win32 errors are in it with
+/// the identifier 0x8007 in the upper 16 bit.
+fn os_error(error: &windows::core::Error) -> io::Error {
+    let code = error.code().0.cast_unsigned();
+    if code & 0xFFFF_0000 == 0x8007_0000 {
+        io::Error::from_raw_os_error((code & 0xFFFF).cast_signed())
+    } else {
+        io::Error::other(error.clone())
+    }
 }
 
 #[cfg(test)]
@@ -55,7 +99,10 @@ mod tests {
         let (from, to) = (dir.path().join("neu.part"), dir.path().join("ziel.wav"));
         std::fs::write(&from, b"neu").unwrap();
         std::fs::write(&to, b"alt").unwrap();
-        assert!(publish_no_replace(&from, &to).is_err());
+        assert_eq!(
+            publish_no_replace(&from, &to).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
         assert_eq!(std::fs::read(&to).unwrap(), b"alt");
         assert_eq!(std::fs::read(&from).unwrap(), b"neu");
         std::fs::remove_file(&to).unwrap();
@@ -76,5 +123,35 @@ mod tests {
         replace(&from, &to).unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), b"neu");
         assert!(!from.exists());
+    }
+
+    #[test]
+    fn publishing_works_beyond_260_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("a".repeat(100)).join("b".repeat(100));
+        std::fs::create_dir_all(&deep).unwrap();
+        let to = deep.join(format!("{}.wav", "t".repeat(80)));
+        let from = deep.join(format!("{}.wav.0-0.part", "t".repeat(80)));
+        assert!(to.as_os_str().len() > 260);
+        std::fs::write(&from, b"neu").unwrap();
+        publish_no_replace(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"neu");
+        assert!(!from.exists());
+    }
+
+    #[test]
+    fn verbatim_paths_keep_disk_and_share() {
+        assert_eq!(
+            verbatim(Path::new(r"C:\a\..\b\c.wav")).unwrap(),
+            r"\\?\C:\b\c.wav"
+        );
+        assert_eq!(
+            verbatim(Path::new(r"\\server\share\c.wav")).unwrap(),
+            r"\\?\UNC\server\share\c.wav"
+        );
+        assert_eq!(
+            verbatim(Path::new(r"\\?\C:\c.wav")).unwrap(),
+            r"\\?\C:\c.wav"
+        );
     }
 }

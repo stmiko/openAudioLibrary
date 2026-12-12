@@ -1,6 +1,6 @@
-//! openAudioLibrary: Windows-App mit eingebettetem Webplayer, die nur den
-//! eigenen WebView2-Prozessbaum aufnimmt und als WAV oder FLAC speichert.
-//! Dazu kommen Verlauf, Aufgabenliste und eine Konvertierungsseite.
+//! openAudioLibrary records audio from its embedded web player's `WebView2` process tree on
+//! Windows and saves it as WAV or FLAC. The app also provides a history, a task list and a
+//! conversion page.
 
 #![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
@@ -23,6 +23,8 @@ mod dropouts;
 #[cfg(target_os = "windows")]
 mod exclusive_webview;
 #[cfg(target_os = "windows")]
+mod file_dialog;
+#[cfg(target_os = "windows")]
 mod flac;
 #[cfg(target_os = "windows")]
 mod gap_log;
@@ -33,10 +35,15 @@ mod history_covers;
 #[cfg(target_os = "windows")]
 mod history_store;
 #[cfg(target_os = "windows")]
+mod https;
+mod i18n;
+#[cfg(target_os = "windows")]
 mod keep_awake;
 #[cfg(target_os = "windows")]
 mod level_view;
 mod log_file;
+#[cfg(target_os = "windows")]
+mod numeric;
 #[cfg(target_os = "windows")]
 mod output_folder;
 #[cfg(target_os = "windows")]
@@ -46,8 +53,9 @@ mod pcm_file;
 #[cfg(target_os = "windows")]
 mod play_file;
 #[cfg(target_os = "windows")]
-mod power_action;
+mod playback;
 #[cfg(target_os = "windows")]
+mod power_action;
 mod process_capture;
 #[cfg(target_os = "windows")]
 pub mod process_loopback;
@@ -60,6 +68,8 @@ mod safe_fs;
 #[cfg(target_os = "windows")]
 mod single_instance;
 #[cfg(target_os = "windows")]
+mod tag_editor;
+#[cfg(target_os = "windows")]
 mod take;
 #[cfg(target_os = "windows")]
 mod task_store;
@@ -67,10 +77,11 @@ mod tracks;
 #[cfg(target_os = "windows")]
 mod wav_trim;
 
-/// Version der App. `build.ps1` gibt dem Release-Bau die Build-Nummer in
-/// `OPEN_AUDIO_LIBRARY_VERSION` mit; sonst gilt die Version aus `Cargo.toml`.
-/// So bleibt `Cargo.toml` beim Bauen unverändert, und Clippy und Tests
-/// müssen die App nach einem Bau nicht neu übersetzen.
+/// Version of the app. `build.ps1` gives the release build the build number in
+/// `OPEN_AUDIO_LIBRARY_VERSION`; otherwise the version from `Cargo.toml` applies. Thus,
+/// `Cargo.toml` remains unchanged when built, and Clippy and Tests do not have to
+/// retranslate the app after a build.
+#[must_use]
 pub fn app_version() -> &'static str {
     option_env!("OPEN_AUDIO_LIBRARY_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
@@ -81,51 +92,62 @@ const SURFACE: egui::Color32 = egui::Color32::from_rgb(35, 42, 52);
 const MUTED: egui::Color32 = egui::Color32::from_rgb(159, 172, 185);
 const TASK_PROGRESS: egui::Color32 = egui::Color32::from_rgb(34, 112, 78);
 const TASK_DONE: egui::Color32 = egui::Color32::from_rgb(110, 210, 150);
-/// Ruhezeit in Sekunden, nach der ein durch Blättern ausgeschaltetes
-/// Mitlaufen im Protokoll wieder angeht.
+/// rest time in seconds after which a running in the record, which has been switched off by
+/// browsing, starts again.
 const LOG_FOLLOW_RESUME_SECS: f64 = 10.0;
 const ALERT_RED: egui::Color32 = egui::Color32::from_rgb(196, 43, 28);
 const RECOGNITION_ON: egui::Color32 = TASK_PROGRESS;
 const RECOGNITION_OFF: egui::Color32 = ALERT_RED;
-/// Abbruchgrund, wenn der Benutzer die automatische Aufnahme beendet.
+/// Reason for cancellation when the user stops automatic recording.
 const USER_ABORT: &str = "Vom Benutzer abgebrochen";
-/// Zustand einer pausierten Aufgabe in der Liste.
+/// State of a paused task in the list.
 const PAUSED: &str = "Pausiert";
-/// Grund aus `slot_not_ready`, wenn schon ein Titel aufgenommen wird.
+/// Reason from `slot_not_ready`, if already a track is recorded.
 #[cfg(target_os = "windows")]
-const SLOT_BUSY: &str = "Eine automatische Aufnahme läuft bereits.";
-/// Grund, wenn Windows kein Standard-Ausgabegerät meldet.
+fn slot_busy() -> &'static str {
+    tr!(
+        "Eine automatische Aufnahme läuft bereits.",
+        "An automatic recording is already running."
+    )
+}
+/// Reason if Windows does not report a default output device.
 #[cfg(target_os = "windows")]
-const NO_AUDIO_OUTPUT: &str = "Kein Audio-Ausgabegerät vorhanden – Aufnahme nicht möglich.";
-/// Zustand einer Aufgabe, deren Datei Lücken in der Musik hat.
+fn no_audio_output() -> &'static str {
+    tr!(
+        "Kein Audio-Ausgabegerät vorhanden – Aufnahme nicht möglich.",
+        "No audio output device – recording is not possible."
+    )
+}
+/// State of a task whose file has gaps in the music.
 #[cfg(target_os = "windows")]
-const GAP_LABEL: &str = "Lücke – prüfen";
+fn gap_label() -> &'static str {
+    tr!("Lücke – prüfen", "Gap – check")
+}
 
-/// Orange für Hinweise auf Lücken, in Aufgabenzeile und Protokoll.
+/// Orange for references to gaps, in task row and log.
 const GAP_COLOR: egui::Color32 = egui::Color32::from_rgb(245, 181, 109);
 
-/// Knöpfe einer Aufgabenzeile: Symbol aus der Windows-Symbolschrift, Name
-/// im Tooltip, dezent getönt.
+/// Buttons of a task row: icon from the Windows icon font, name in the tooltip, subtly
+/// tinted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TaskAction {
-    /// Ruhiges Blau, damit „Aufnehmen“ nicht mit dem Rot von „Entfernen“
-    /// verwechselt wird.
+    /// Quiet blue, so that “receiving” is not confused with the red of “removing”.
     Record,
-    /// Zustand „vorgemerkt“: Der Titel wird aufgenommen; ein Klick pausiert.
+    /// State “remarked”: The track is recorded; one click pauses.
     Queued,
-    /// Zustand „pausiert“: Der Titel wird übersprungen; ein Klick setzt fort.
+    /// State “paused”: The track is skipped; one click continues.
     Paused,
     Reset,
-    /// Laufenden Titel verwerfen und noch einmal von vorne aufnehmen.
+    /// discard the current track and record again from the front.
     Restart,
     Remove,
-    /// Aufgenommene Datei abspielen (Verlauf).
+    /// Play the recorded file (history).
     Play,
 }
 
 impl TaskAction {
-    /// Textfarbe und Hintergrund. Die Hintergründe sind dunkle Töne nahe an
-    /// `SURFACE`, damit die Knöpfe nur leicht getönt wirken.
+    /// Text color and background. The backgrounds are dark tones close to `SURFACE`, so that
+    /// the buttons appear only slightly tinted.
     fn colors(self) -> (egui::Color32, egui::Color32) {
         match self {
             TaskAction::Record | TaskAction::Restart => (
@@ -147,20 +169,20 @@ impl TaskAction {
         }
     }
 
-    /// Name im Tooltip und Beschriftung, wenn die Symbolschrift fehlt.
+    /// Name in the tooltip and caption if the symbol font is missing.
     fn label(self) -> &'static str {
         match self {
-            TaskAction::Record => "Aufnehmen",
-            TaskAction::Queued => "Vorgemerkt",
-            TaskAction::Paused => "Pausiert",
-            TaskAction::Play => "Abspielen",
-            TaskAction::Reset => "Zurücksetzen",
-            TaskAction::Restart => "Von vorne aufnehmen",
-            TaskAction::Remove => "Entfernen",
+            TaskAction::Record => tr!("Aufnehmen", "Record"),
+            TaskAction::Queued => tr!("Vorgemerkt", "Queued"),
+            TaskAction::Paused => tr!("Pausiert", "Paused"),
+            TaskAction::Play => tr!("Abspielen", "Play"),
+            TaskAction::Reset => tr!("Zurücksetzen", "Reset"),
+            TaskAction::Restart => tr!("Von vorne aufnehmen", "Record from the start"),
+            TaskAction::Remove => tr!("Entfernen", "Remove"),
         }
     }
 
-    /// Zeichen in „Segoe Fluent Icons“ bzw. „Segoe MDL2 Assets“.
+    /// Signs in “Segoe Fluent Icons” or “Segoe MDL2 Assets”.
     fn symbol(self) -> &'static str {
         match self {
             TaskAction::Record => "\u{E7C8}",
@@ -172,7 +194,7 @@ impl TaskAction {
         }
     }
 
-    /// Knopf mit Symbol; ohne Symbolschrift mit dem Namen als Text.
+    /// Button with symbol; without symbol font with the name as text.
     fn button(self, ui: &egui::Ui) -> egui::Button<'static> {
         let (color, fill) = self.colors();
         let icons = ui.data(|data| data.get_temp::<bool>(egui::Id::unique(CAPTION_ICONS)));
@@ -191,13 +213,13 @@ impl TaskAction {
             .min_size(egui::vec2(34.0, 0.0))
     }
 
-    /// Tooltip: Name und Erklärung.
+    /// Tooltip: name and explanation.
     fn hint(self, detail: &str) -> String {
         format!("{}\n{detail}", self.label())
     }
 }
 
-/// Textfarbe einer Protokollzeile nach ihrer Stufe.
+/// Text color of a log line according to its level.
 fn log_color(level: app_log::Level) -> egui::Color32 {
     match level {
         app_log::Level::Info => egui::Color32::from_gray(225),
@@ -206,8 +228,7 @@ fn log_color(level: app_log::Level) -> egui::Color32 {
     }
 }
 
-/// Zwei verbundene Achtelnoten; die mitgelieferten Schriften haben kein
-/// solches Zeichen.
+/// Two connected eighth notes; the supplied scriptures have no such sign.
 fn paint_note(painter: &egui::Painter, center: egui::Pos2, size: f32, color: egui::Color32) {
     let at = |x: f32, y: f32| center + egui::vec2(x, y) * size;
     let stem = egui::Stroke::new(size * 0.07, color);
@@ -227,31 +248,30 @@ fn paint_note(painter: &egui::Painter, center: egui::Pos2, size: f32, color: egu
     ));
 }
 
-/// Kantenlänge der Cover im Verlauf.
+/// Edge length of the covers in the history.
 #[cfg(target_os = "windows")]
 const HISTORY_COVER: f32 = 76.0;
 
-/// Kantenlänge der Cover in der Aufnahmeliste, passend zur Zeilenhöhe.
+/// Edge length of the covers in the recording list, matching the line height.
 #[cfg(target_os = "windows")]
 const TASK_COVER: f32 = 36.0;
 
-/// Cover mit runden Ecken, sonst ein leeres Feld mit Note.
+/// Cover with round corners, otherwise an empty field with a note.
 #[cfg(target_os = "windows")]
 fn paint_cover(ui: &egui::Ui, rect: egui::Rect, cover: Option<&egui::TextureHandle>) {
     const RADIUS: u8 = 6;
-    match cover {
-        Some(texture) => egui::Image::from_texture(texture)
+    if let Some(texture) = cover {
+        egui::Image::from_texture(texture)
             .corner_radius(RADIUS)
-            .paint_at(ui, rect),
-        None => {
-            ui.painter().rect_filled(rect, RADIUS, BACKGROUND);
-            paint_note(
-                ui.painter(),
-                rect.center(),
-                rect.height() * 0.37,
-                MUTED.gamma_multiply(0.5),
-            );
-        }
+            .paint_at(ui, rect);
+    } else {
+        ui.painter().rect_filled(rect, RADIUS, BACKGROUND);
+        paint_note(
+            ui.painter(),
+            rect.center(),
+            rect.height() * 0.37,
+            MUTED.gamma_multiply(0.5),
+        );
     }
     ui.painter().rect_stroke(
         rect,
@@ -261,38 +281,37 @@ fn paint_cover(ui: &egui::Ui, rect: egui::Rect, cover: Option<&egui::TextureHand
     );
 }
 
-/// Coverbild des Titels, den die Pegelanzeige zeigt.
+/// Cover image of the track displayed by the signal level indicator.
 #[cfg(target_os = "windows")]
 #[derive(Default)]
 struct TakeCover {
-    /// Titel-ID, zu der `texture` gehört; ohne ID der Titeltext.
+    /// Track ID to which `texture` belongs; without ID the track text.
     key: String,
     texture: Option<egui::TextureHandle>,
-    /// Nächste Suche, solange kein Bild vorliegt; der Webplayer meldet es
-    /// erst nach dem Titelstart.
+    /// Next search, as long as there is no picture; the web player only reports it after the
+    /// track start.
     next_check: Option<std::time::Instant>,
 }
 
-/// Inhalt der Aufnahme-Karte über der Aufgabentabelle.
+/// Contents of the recording card above the task table.
 #[cfg(target_os = "windows")]
 struct RecordingCard<'a> {
     title: &'a str,
     cover: Option<&'a egui::TextureHandle>,
-    /// Künstler, Album und Jahr; ohne diese Angaben Album oder Playlist der
-    /// Aufgabe.
+    /// Artist, album and year; without these details album or playlist of task.
     about: Option<&'a str>,
-    /// Position und Dauer, nach dem Ende nur die Dauer.
+    /// Position and duration, after the end only the duration.
     time: Option<String>,
     status: String,
     status_color: egui::Color32,
-    /// Erklärung zum Zustand, etwa zu Lücken oder einem Abbruch.
+    /// Statement on the condition, such as gaps or an abort.
     hint: Option<String>,
     levels: &'a level_view::Levels,
     view: level_view::View,
 }
 
-/// Künstler, Album und Jahr eines Titels für die Anzeige, etwa
-/// „Faithless · Forever Faithless (2005)“; `None` ohne jede Angabe.
+/// Artist, album and year of a track for the ad, such as "Faithless · Forever Faithless
+/// (2005)"; `None` without any indication.
 #[cfg(target_os = "windows")]
 fn track_about(tags: Option<&task_store::TrackTags>) -> Option<String> {
     let tags = tags?;
@@ -303,8 +322,8 @@ fn track_about(tags: Option<&task_store::TrackTags>) -> Option<String> {
     )
 }
 
-/// Wie [`track_about`], aus einzelnen Angaben; Aufgaben und Verlauf zeigen
-/// sie gleich.
+/// Like [`track_about`], from individual specifications; tasks and history show them the
+/// same.
 #[cfg(target_os = "windows")]
 fn about_text(artist: Option<&str>, album: Option<&str>, year: Option<&str>) -> Option<String> {
     fn filled(value: Option<&str>) -> Option<&str> {
@@ -323,46 +342,52 @@ fn about_text(artist: Option<&str>, album: Option<&str>, year: Option<&str>) -> 
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-/// So lange gilt die Prüfung, ob eine Datei des Verlaufs noch vorhanden ist.
+/// As long as it is valid to check whether a file of the history still exists.
 #[cfg(target_os = "windows")]
 const HISTORY_FILE_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Breite der Spalte „Dauer“ in der Aufgabentabelle.
+/// Width of the “Duration” column in the task table.
 const DURATION_COLUMN: f32 = 52.0;
-/// Roter Punkt vor dem Titel, der gerade aufgenommen wird.
+/// Red dot before the track that is currently being recorded.
 const RECORDING_DOT: egui::Color32 = egui::Color32::from_rgb(236, 92, 84);
 
-/// Lücken in der Musik, die die laufende Aufnahme bisher gemeldet hat.
+/// Gaps in the music that the ongoing recording has reported so far.
 #[cfg(target_os = "windows")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct LiveGaps {
     count: u32,
     frames: u64,
-    /// Stelle der letzten Lücke im Titel, Sekunden.
+    /// Place the last gap in the track, seconds.
     last_at: f64,
 }
 
-/// Hinweis zur laufenden Aufnahme mit Lücke. `repeat` heißt, dass die
-/// Aufnahme schon die automatische Wiederholung ist.
+/// Note on ongoing recording with gap. `repeat` means that the recording is already the
+/// automatic repetition.
 #[cfg(target_os = "windows")]
 fn live_gap_text(live: &LiveGaps, repeat: bool) -> String {
-    format!(
+    trf!(
         "Lücke in der laufenden Aufnahme erkannt: {} {}, zusammen {} ms, zuletzt bei etwa {} im Titel. {}",
+        "Gap detected in the running recording: {} {}, {} ms in total, last at about {} in the track. {}",
         live.count,
-        if live.count == 1 { "Lücke" } else { "Lücken" },
+        if live.count == 1 { tr!("Lücke", "gap") } else { tr!("Lücken", "gaps") },
         live.frames * 1000 / u64::from(process_capture::SAMPLE_RATE),
         clock(live.last_at),
         if repeat {
-            "Das ist bereits die Wiederholung. Die App füllt die Stelle aus der ersten Aufnahme, wenn beide dort übereinstimmen; sonst bleibt der Titel zur Prüfung in den Aufgaben."
+            tr!(
+                "Das ist bereits die Wiederholung. Die App füllt die Stelle aus der ersten Aufnahme, wenn beide dort übereinstimmen; sonst bleibt der Titel zur Prüfung in den Aufgaben.",
+                "This is already the repetition. The app fills the spot from the first recording if both match there; otherwise the track stays in the tasks for checking."
+            )
         } else {
-            "Nach dem Titel prüft die App die Datei und nimmt ihn bei einer Lücke in der Musik einmal neu auf."
+            tr!(
+                "Nach dem Titel prüft die App die Datei und nimmt ihn bei einer Lücke in der Musik einmal neu auf.",
+                "After the track the app checks the file and records it once more if the music has a gap."
+            )
         }
     )
 }
 
-/// Hinweis für die Aufgabenzeile zu den Lücken einer Aufnahme. `gaps_end`
-/// ist das Ende der letzten Lücke als WAV-Frame, `trim` der abgeschnittene
-/// Vorlauf; daraus ergibt sich die Stelle im Titel.
+/// Note for the task row to the gaps of a recording. `gaps_end` is the end of the last gap
+/// as a WAV frame, `trim` the cut-off lead; this results in the location in the track.
 #[cfg(target_os = "windows")]
 fn gap_note(
     gaps: u32,
@@ -373,45 +398,55 @@ fn gap_note(
 ) -> String {
     let rate = u64::from(sample_rate.max(1));
     let first = if gaps == 0 {
-        "Die Aufnahme meldet eine Störung (Discontinuity)".to_owned()
+        tr!(
+            "Die Aufnahme meldet eine Störung (Discontinuity)",
+            "The recording reports a disturbance (discontinuity)"
+        )
+        .to_owned()
     } else {
-        format!(
+        trf!(
             "Die Rohaufnahme hat {gaps} {} mit zusammen {} ms Stille",
-            if gaps == 1 { "Lücke" } else { "Lücken" },
+            "The raw recording has {gaps} {} with {} ms of silence in total",
+            if gaps == 1 {
+                tr!("Lücke", "gap")
+            } else {
+                tr!("Lücken", "gaps")
+            },
             gap_frames * 1000 / rate
         )
     };
     let place = match gaps_end {
         Some(end) => {
             let seconds = end.saturating_sub(trim.unwrap_or(0)) / rate;
-            format!(
+            trf!(
                 "; die letzte endet bei {}:{:02} {}",
+                "; the last one ends at {}:{:02} {}",
                 seconds / 60,
                 seconds % 60,
                 if trim.is_some() {
-                    "im Titel"
+                    tr!("im Titel", "in the track")
                 } else {
-                    "der Aufnahme"
+                    tr!("der Aufnahme", "of the recording")
                 }
             )
         }
-        None => "; die Stelle ist nicht bekannt".to_owned(),
+        None => tr!("; die Stelle ist nicht bekannt", "; the spot is not known").to_owned(),
     };
-    format!(
-        "{first}{place}. Deshalb bleibt der Titel zur Prüfung in den Aufgaben und kommt nicht in den Verlauf. Anhören; „Zurücksetzen“ und neu aufnehmen ergibt eine neue Datei."
+    trf!(
+        "{first}{place}. Deshalb bleibt der Titel zur Prüfung in den Aufgaben und kommt nicht in den Verlauf. Anhören; „Zurücksetzen“ und neu aufnehmen ergibt eine neue Datei.",
+        "{first}{place}. The track therefore stays in the tasks for checking and does not go to the history. Listen to it; “Reset” and recording again gives a new file."
     )
 }
 
-/// Längste Zeit, die das Ausgabegerät nach einer Aufnahme stumm bleibt, bis
-/// der Webplayer „Paused“ meldet. Gemessen am 07-12-2026: Vom Befehl bis zum
-/// Zustand „Paused“ vergingen 0,92 s.
+/// Longest time the output device remains silent after a recording until the web player
+/// reports “Paused”. Measured on 07-12-2026: 0.92 s elapsed from the command to the state
+/// “Paused”.
 #[cfg(target_os = "windows")]
 const UNMUTE_HOLD: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Ob die Stummschaltung nach einer Aufnahme jetzt enden darf: sobald der
-/// Webplayer „Paused“ meldet, spätestens nach `UNMUTE_HOLD`. Andere Zustände
-/// reichen nicht, denn nach einem Titelende startet der Webplayer den
-/// nächsten Titel von selbst (gemessen 67 ms nach dem Ende).
+/// Restore sound when the player reports “Paused” or `UNMUTE_HOLD` expires. Other states are
+/// inconclusive because the player can start the next track automatically (observed after 67
+/// ms).
 #[cfg(target_os = "windows")]
 fn may_unmute(
     state: Option<tracks::PlaybackState>,
@@ -431,73 +466,76 @@ fn may_unmute(
     }
 }
 
-/// Grund aus `slot_not_ready`, solange der Webplayer nicht pausiert ist.
+/// Reason from `slot_not_ready`, as long as the web player is not paused.
 #[cfg(target_os = "windows")]
-const PLAYBACK_NOT_PAUSED: &str = "Wiedergabe zuerst pausieren und auf den Webplayer warten.";
-/// So lange wartet ein Start, nachdem die App den Webplayer angehalten hat.
-/// Gemessen am 07-12-2026: Vom Befehl bis zum Zustand „Paused“ vergingen
-/// 0,92 s (12:33:06.188 bis 12:33:07.112).
+fn playback_not_paused() -> &'static str {
+    tr!(
+        "Wiedergabe zuerst pausieren und auf den Webplayer warten.",
+        "Pause the playback first and wait for the web player."
+    )
+}
+/// This is how long a launch waits after the app has stopped the web player. Measured on
+/// 07-12-2026: From command to condition “Paused” 0.92 s (12:33:06.188 to 12:33:07.112)
+/// elapsed.
 #[cfg(target_os = "windows")]
 const PAUSE_BEFORE_START: std::time::Duration = std::time::Duration::from_secs(5);
-/// Start der automatischen Aufnahme, der wartet, bis der von der App
-/// angehaltene Webplayer pausiert meldet.
+/// Start automatic recording, which waits until the web player stopped by the app reports
+/// paused.
 #[cfg(target_os = "windows")]
 struct PendingStart {
-    /// Titel, mit dem die Aufnahme beginnen soll.
+    /// Track with which the recording should begin.
     preferred: Option<String>,
     until: std::time::Instant,
 }
 #[cfg(test)]
 thread_local! {
-    /// Zahl der Aufrufe von `pause_webplayer` in Tests.
+    /// Number of calls of `pause_webplayer` in tests.
     static PAUSE_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
-/// Abstand der Prüfung auf ein Ausgabegerät, solange nichts aufgenommen wird.
+/// Distance of the test on an output device as long as nothing is recorded.
 #[cfg(target_os = "windows")]
 const AUDIO_OUTPUT_CHECK: std::time::Duration = std::time::Duration::from_secs(3);
-/// Horizontale Lage einer geparkten Webansicht im Fenster, in physischen
-/// Pixeln: weit rechts außerhalb jedes Client-Bereichs. Gemessen mit diesem
-/// Wert (Messung zum verborgenen Start nach Navigation in
-/// `investigation.cany/investigation/handoff-archiv-bis-07-12-2026.md`).
+/// Horizontal location of a parked web view in the window, in physical pixels: far to the
+/// right of any client area. The measurement for the hidden start after a navigation ran
+/// with this value.
 #[cfg(target_os = "windows")]
 const PARKED_X: i32 = 30_000;
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(80, 211, 176);
-/// Rahmen der Karten und Felder auf der Einstellungsseite.
+/// The borders of the cards and fields on the settings page.
 const CARD_STROKE: egui::Color32 = egui::Color32::from_rgb(46, 55, 66);
-/// Überschriften auf der Einstellungsseite.
+/// Headings on the settings page.
 const HEADING: egui::Color32 = egui::Color32::from_rgb(232, 237, 242);
-/// Breite der Beschriftungsspalte auf der Einstellungsseite.
+/// Width of the labeling column on the setting side.
 const SETTINGS_LABEL_WIDTH: f32 = 140.0;
-/// Größte Breite des Inhalts der Einstellungsseite.
+/// Maximum width of the content of the settings page.
 const SETTINGS_WIDTH: f32 = 820.0;
 const CAPTION_ICONS: &str = "windows_caption_icons";
 
-/// Sekunden als `m:ss`, gerundet auf ganze Sekunden.
+/// Seconds as `m:ss`, rounded to full seconds.
 #[cfg(target_os = "windows")]
 fn clock_text(seconds: f64) -> String {
-    let total = seconds.max(0.0).round() as u64;
+    let total = numeric::saturating_u64(seconds.round());
     format!("{}:{:02}", total / 60, total % 60)
 }
 
-/// Lage der Webansicht in physischen Pixeln. Gezeigt füllt sie `rect`;
-/// geparkt behält sie die Größe, damit die Seite unverändert aufgebaut ist,
-/// und liegt bei [`PARKED_X`].
+/// Location of web view in physical pixels. Shown it fills `rect`; parked it keeps the size
+/// so that the page is unchanged, and is at [`PARKED_X`].
 #[cfg(target_os = "windows")]
 fn webview_bounds(rect: egui::Rect, pixels_per_point: f32, parked: bool) -> wry::Rect {
     let x = if parked {
         PARKED_X
     } else {
-        (rect.min.x * pixels_per_point).round() as i32
+        numeric::saturating_i32(f64::from((rect.min.x * pixels_per_point).round()))
     };
     wry::Rect {
         position: wry::dpi::PhysicalPosition::new(
             x,
-            (rect.min.y * pixels_per_point).round() as i32,
+            numeric::saturating_i32(f64::from((rect.min.y * pixels_per_point).round())),
         )
         .into(),
         size: wry::dpi::PhysicalSize::new(
-            (rect.width() * pixels_per_point).round() as u32,
-            (rect.height() * pixels_per_point).round() as u32,
+            numeric::saturating_u32(f64::from((rect.width() * pixels_per_point).round())),
+            numeric::saturating_u32(f64::from((rect.height() * pixels_per_point).round())),
         )
         .into(),
     }
@@ -513,36 +551,40 @@ fn set_window_title_bar(context: &eframe::CreationContext<'_>) -> Result<(), Str
 
     let handle = context.window_handle().map_err(|error| error.to_string())?;
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return Err("Kein Windows-Fensterhandle verfügbar".into());
+        return Err(tr!(
+            "Kein Windows-Fensterhandle verfügbar",
+            "No Windows window handle available"
+        )
+        .into());
     };
     let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
     let dark_mode = 1_i32;
     let caption_color = 0x0021_2530_u32;
     let text_color = 0x00ee_f2f5_u32;
-    // SAFETY: Der Erstellungskontext hält das Fenster am Leben; DWM kopiert
-    // die Werte, die Zeiger müssen nur während des Aufrufs gültig sein.
+    // SAFETY: The creation context keeps the window alive; DWM copies the values, the
+    // pointers only need to be valid during the call.
     unsafe {
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&dark_mode as *const i32).cast(),
-            std::mem::size_of_val(&dark_mode) as u32,
+            (&raw const dark_mode).cast(),
+            numeric::size_u32(&dark_mode),
         )
-        .map_err(|error| format!("Dunkler Fenstermodus: {error}"))?;
+        .map_err(|error| trf!("Dunkler Fenstermodus: {error}", "Dark window mode: {error}"))?;
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_CAPTION_COLOR,
-            (&caption_color as *const u32).cast(),
-            std::mem::size_of_val(&caption_color) as u32,
+            (&raw const caption_color).cast(),
+            numeric::size_u32(&caption_color),
         )
-        .map_err(|error| format!("Titelleistenfarbe: {error}"))?;
+        .map_err(|error| trf!("Titelleistenfarbe: {error}", "Title bar colour: {error}"))?;
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_TEXT_COLOR,
-            (&text_color as *const u32).cast(),
-            std::mem::size_of_val(&text_color) as u32,
+            (&raw const text_color).cast(),
+            numeric::size_u32(&text_color),
         )
-        .map_err(|error| format!("Titelleistentext: {error}"))?;
+        .map_err(|error| trf!("Titelleistentext: {error}", "Title bar text: {error}"))?;
     }
     Ok(())
 }
@@ -553,47 +595,48 @@ enum Page {
     Tasks,
     History,
     Convert,
+    TagEditor,
     Settings,
 }
 
-/// Kurze Rückmeldung in der Kopfzeile, z. B. nach dem Hinzufügen.
+/// Short feedback in the header, e.g. after the addition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NoticeKind {
     Success,
-    /// Nichts geändert, aber kein Fehler (Titel schon vorgemerkt).
+    /// Nothing changed, but no error (track already noted).
     Unchanged,
     Failure,
 }
 
-/// So lange bleibt eine Rückmeldung in der Kopfzeile stehen.
+/// As long as a feedback remains in the header.
 const NOTICE_SECONDS: u64 = 5;
 
-/// Ergebnis des Ausgabe-Arbeiters (FLAC-Umwandlung oder Zuschnitt der WAV).
+/// Output worker result for FLAC encoding or WAV trimming.
 #[cfg(target_os = "windows")]
 #[derive(Debug)]
 struct OutputDone {
     summary: process_loopback::RecordingSummary,
-    /// Am Anfang entfernte Frames.
+    /// In the beginning, frames were removed.
     trimmed: Option<u64>,
-    /// Grund, warum ein vorgesehener Zuschnitt unterblieb.
+    /// Reason for skipping a planned trim.
     note: Option<String>,
-    /// Ergebnis des Füllens von Lücken, wenn es vorgesehen war.
+    /// Result of filling gaps if intended.
     repair: Option<gap_repair::Outcome>,
 }
 
-/// Erster Versuch eines Titels, der wegen einer Lücke wiederholt wird.
+/// First attempt of a track that is repeated because of a gap.
 #[cfg(target_os = "windows")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FirstTake {
-    /// Veröffentlichte Datei; sie bleibt unverändert.
+    /// Published file; it remains unchanged.
     path: PathBuf,
-    /// Lücken in Frames dieser Datei, wenn alle einzeln bekannt sind.
+    /// Gaps in frames of this file if all are individually known.
     gaps: Option<Vec<process_capture::Gap>>,
-    /// Davon die Stellen, die nur am Inhalt erkannt wurden.
+    /// Of these, the places that were only recognized by the content.
     silences: Vec<process_capture::Gap>,
 }
 
-/// Lücken hinter dem abgeschnittenen Vorlauf `trim`, in Frames der Ausgabe.
+/// Gaps behind the cut-off lead `trim`, in frames of the output.
 #[cfg(target_os = "windows")]
 fn gaps_in_output(
     gaps: Option<&[process_capture::Gap]>,
@@ -611,8 +654,8 @@ fn gaps_in_output(
     })
 }
 
-/// Lücken hinter dem abgeschnittenen Vorlauf `trim`, in Frames der
-/// Rohaufnahme. Im Vorlauf ist nichts zu füllen.
+/// Gaps after the trimmed lead-in `trim`, in raw recording frames. Skip gaps in the
+/// discarded lead-in.
 #[cfg(target_os = "windows")]
 fn in_music(gaps: &[process_capture::Gap], trim: Option<u64>) -> Vec<process_capture::Gap> {
     let first = trim.unwrap_or(0);
@@ -622,8 +665,8 @@ fn in_music(gaps: &[process_capture::Gap], trim: Option<u64>) -> Vec<process_cap
         .collect()
 }
 
-/// Warnung zu abrupter Stille, die erst der Inhalt der Datei zeigt; höchstens
-/// acht Stellen einzeln.
+/// Warning about abrupt silence, which only shows the contents of the file; maximum eight
+/// digits individually.
 #[cfg(target_os = "windows")]
 fn silence_warning(silences: &[process_capture::Gap], trim: Option<u64>) -> String {
     let rate = u64::from(process_capture::SAMPLE_RATE);
@@ -632,29 +675,30 @@ fn silence_warning(silences: &[process_capture::Gap], trim: Option<u64>) -> Stri
         .take(8)
         .map(|gap| {
             let at = gap.start.saturating_sub(trim.unwrap_or(0));
-            format!(
+            trf!(
                 "bei {}.{:03} s {} ms",
+                "at {}.{:03} s {} ms",
                 at / rate,
                 at % rate * 1000 / rate,
                 gap.frames * 1000 / rate
             )
         })
         .collect();
-    format!(
+    trf!(
         "Abrupte Stille in der Musik, von Windows nicht als Lücke gemeldet: {} {} ({})",
+        "Abrupt silence in the music, not reported as a gap by Windows: {} {} ({})",
         silences.len(),
         if silences.len() == 1 {
-            "Stelle"
+            tr!("Stelle", "spot")
         } else {
-            "Stellen"
+            tr!("Stellen", "spots")
         },
         places.join(", ")
     )
 }
 
-/// Füllt vor der Ausgabe die Lücken der Aufnahme, wenn `plan` es vorsieht,
-/// und gibt sie dann mit `output` aus. Eine beim Füllen beschädigte Aufnahme
-/// wird nicht ausgegeben.
+/// Before output, fill the gaps in the recording if `plan` provides it, and then output it
+/// with `output`. A recording damaged during filling is not output.
 #[cfg(target_os = "windows")]
 fn repair_and_output(
     wav: process_capture::SealedWav,
@@ -663,14 +707,14 @@ fn repair_and_output(
 ) -> Result<OutputDone, String> {
     let repair = plan.map(|plan| plan.apply(wav.temp_path()));
     if let Some(gap_repair::Outcome::Damaged(error)) = repair {
-        return Err(process_loopback::rejected(error, wav));
+        return Err(process_loopback::rejected(&error, wav));
     }
     output(wav).map(|done| OutputDone { repair, ..done })
 }
 
-/// Hängt `tags` an die noch nicht veröffentlichte WAV. Ein Fehler dabei
-/// ändert das Ergebnis nicht, solange die Datei danach noch `frames` Frames
-/// lesbar enthält; sonst wird sie nicht veröffentlicht.
+/// Adds `tags` to the as yet unreleased WAV. An error does not change the result as long as
+/// the file still contains `frames` frames readable afterwards; otherwise it will not be
+/// published.
 #[cfg(target_os = "windows")]
 fn tag_wav(
     wav: &process_capture::SealedWav,
@@ -697,16 +741,17 @@ fn tag_wav(
                 );
                 Ok(())
             } else {
-                Err(format!(
-                    "Tags der WAV nicht geschrieben und die Datei ist nicht mehr lesbar: {error}"
+                Err(trf!(
+                    "Tags der WAV nicht geschrieben und die Datei ist nicht mehr lesbar: {error}",
+                    "WAV tags not written and the file can no longer be read: {error}"
                 ))
             }
         }
     }
 }
 
-/// Schneidet die Aufnahme bei Bedarf zu, schreibt die Tags und veröffentlicht
-/// sie ohne zu ersetzen. Bei einem Fehler ist die Aufnahme entfernt.
+/// Cuts the recording if necessary, writes the tags and publishes them without replacing
+/// them. In the event of an error, the recording is removed.
 #[cfg(target_os = "windows")]
 fn finish_wav(
     wav: process_capture::SealedWav,
@@ -722,14 +767,26 @@ fn finish_wav(
                 summary.frames = remaining;
                 trimmed = Some(skip);
             }
-            Err(error) => note = Some(format!("Stille am Anfang nicht entfernt: {error}.")),
+            Err(error) => {
+                note = Some(trf!(
+                    "Stille am Anfang nicht entfernt: {error}.",
+                    "Silence at the start not removed: {error}."
+                ));
+            }
         }
     }
-    tag_wav(&wav, summary.frames, tags)
-        .map_err(|error| format!("{error}; die Aufnahme wurde nicht gespeichert"))?;
-    let path = wav
-        .publish()
-        .map_err(|error| format!("WAV-Aufnahme konnte nicht gespeichert werden: {error}"))?;
+    tag_wav(&wav, summary.frames, tags).map_err(|error| {
+        trf!(
+            "{error}; die Aufnahme wurde nicht gespeichert",
+            "{error}; the recording was not saved"
+        )
+    })?;
+    let path = wav.publish().map_err(|error| {
+        trf!(
+            "WAV-Aufnahme konnte nicht gespeichert werden: {error}",
+            "WAV recording could not be saved: {error}"
+        )
+    })?;
     app_log::info(
         app_log::Area::Output,
         format!("WAV veröffentlicht: {}", path.display()),
@@ -743,9 +800,8 @@ fn finish_wav(
     })
 }
 
-/// Kodiert die Aufnahme als FLAC neben ihrem Zielnamen und veröffentlicht
-/// danach die WAV. Scheitert die FLAC, wird die vollständige WAV trotzdem
-/// veröffentlicht und im Fehler genannt.
+/// Code the recording as FLAC next to its target name and then release the WAV. If the FLAC
+/// fails, the full WAV will still be published and named in the error.
 #[cfg(target_os = "windows")]
 fn finish_flac(
     wav: process_capture::SealedWav,
@@ -763,8 +819,8 @@ fn finish_flac(
             &error,
         ));
     }
-    // Die FLAC hat die Prüfung jedes Samples bestanden; die WAV war nur
-    // Zwischenstufe und wird nicht gespeichert.
+    // The FLAC has passed the examination of each sample; the WAV was only intermediate
+    // stage and is not stored.
     let removed = wav.discard();
     if let Err(error) = &removed {
         app_log::info(
@@ -780,15 +836,18 @@ fn finish_flac(
     Ok(OutputDone {
         summary,
         trimmed,
-        note: removed
-            .err()
-            .map(|error| format!("Zwischen-WAV nicht entfernt: {error}")),
+        note: removed.err().map(|error| {
+            trf!(
+                "Zwischen-WAV nicht entfernt: {error}",
+                "Intermediate WAV not removed: {error}"
+            )
+        }),
         repair: None,
     })
 }
 
-/// Ohne gültige FLAC bleibt die Aufnahme als getaggte WAV erhalten; liefert
-/// die Fehlermeldung für beide Teile.
+/// Without valid FLAC, the recording remains as tagged WAV; delivers the error message for
+/// both parts.
 fn keep_wav_after_failed_flac(
     wav: process_capture::SealedWav,
     frames: u64,
@@ -796,10 +855,16 @@ fn keep_wav_after_failed_flac(
     error: &std::io::Error,
 ) -> String {
     let saved_wav = match tag_wav(&wav, frames, tags) {
-        Ok(()) => wav
-            .publish()
-            .map_err(|error| format!("WAV-Aufnahme konnte nicht gespeichert werden: {error}")),
-        Err(error) => Err(format!("{error}; die WAV wurde nicht gespeichert")),
+        Ok(()) => wav.publish().map_err(|error| {
+            trf!(
+                "WAV-Aufnahme konnte nicht gespeichert werden: {error}",
+                "WAV recording could not be saved: {error}"
+            )
+        }),
+        Err(error) => Err(trf!(
+            "{error}; die WAV wurde nicht gespeichert",
+            "{error}; the WAV was not saved"
+        )),
     };
     match &saved_wav {
         Ok(path) => app_log::info(
@@ -809,11 +874,15 @@ fn keep_wav_after_failed_flac(
         Err(error) => app_log::info(app_log::Area::Output, error),
     }
     match saved_wav {
-        Ok(path) => format!(
+        Ok(path) => trf!(
             "FLAC-Konvertierung fehlgeschlagen: {error}. WAV-Aufnahme gespeichert: {}",
+            "FLAC conversion failed: {error}. WAV recording saved: {}",
             path.display()
         ),
-        Err(wav_error) => format!("FLAC-Konvertierung fehlgeschlagen: {error}. {wav_error}"),
+        Err(wav_error) => trf!(
+            "FLAC-Konvertierung fehlgeschlagen: {error}. {wav_error}",
+            "FLAC conversion failed: {error}. {wav_error}"
+        ),
     }
 }
 
@@ -834,83 +903,105 @@ struct TrackBoundaryObservation {
 
 #[cfg(target_os = "windows")]
 impl TrackBoundaryObservation {
-    /// Ablauf des Titels in einer Zeile; `open_end` steht dort, solange kein
-    /// Ende gemeldet ist.
+    /// Expiration of the track in one line; `open_end` is there as long as no end is
+    /// reported.
     fn summary(&self, open_end: &str) -> String {
         let end = if self.interrupted {
             let reason = self.interruption_reason.map_or(
-                "Grund nicht gemeldet",
+                tr!("Grund nicht gemeldet", "reason not reported"),
                 tracks::InterruptionReason::description,
             );
             let place = self
                 .interruption_trigger
                 .as_ref()
                 .and_then(|trigger| trigger.position)
-                .map(|position| format!(" bei {}", clock(position)))
+                .map(|position| trf!(" bei {}", " at {}", clock(position)))
                 .unwrap_or_default();
-            format!("nicht bis zum Ende beobachtet{place}: {reason}")
+            trf!(
+                "nicht bis zum Ende beobachtet{place}: {reason}",
+                "not observed to the end{place}: {reason}"
+            )
         } else {
             self.end.map_or_else(
                 || open_end.to_owned(),
-                |position| format!("Ende bei {} erkannt", clock(position)),
+                |position| trf!("Ende bei {} erkannt", "end detected at {}", clock(position)),
             )
         };
-        format!(
+        trf!(
             "„{}“ · Länge {} · Anfang bei {} erkannt · {end}",
+            "“{}” · length {} · start detected at {} · {end}",
             self.track.title,
             clock(self.duration),
             clock(self.start)
         )
     }
 
-    /// Genaue Werte für die Fehlersuche.
+    /// Precise values for troubleshooting.
     fn technical_details(&self) -> String {
         let seconds = |value: Option<f64>| {
             value.map_or_else(
-                || "nicht gemeldet".to_owned(),
+                || tr!("nicht gemeldet", "not reported").to_owned(),
                 |value| format!("{value:.3} s"),
             )
         };
         let frame = |value: Option<u64>| {
-            value.map_or_else(|| "nicht gemeldet".to_owned(), |value| value.to_string())
+            value.map_or_else(
+                || tr!("nicht gemeldet", "not reported").to_owned(),
+                |value| value.to_string(),
+            )
         };
         let mut lines = vec![
-            "Technische Werte für die Fehlersuche".to_owned(),
-            format!("Titel-ID: {}", self.track.id),
-            format!(
+            tr!(
+                "Technische Werte für die Fehlersuche",
+                "Technical values for troubleshooting"
+            )
+            .to_owned(),
+            trf!("Titel-ID: {}", "Track ID: {}", self.track.id),
+            trf!(
                 "Anfang: {}, gemeldet bei WAV-Frame {}",
+                "Start: {}, reported at WAV frame {}",
                 seconds(Some(self.start)),
                 frame(self.start_received_frame)
             ),
-            format!(
+            trf!(
                 "Ende: {}, gemeldet bei WAV-Frame {}",
+                "End: {}, reported at WAV frame {}",
                 seconds(self.end),
                 frame(self.end_received_frame)
             ),
-            format!("Dauer: {}", seconds(Some(self.duration))),
+            trf!("Dauer: {}", "Duration: {}", seconds(Some(self.duration))),
         ];
         if let Some(trigger) = &self.interruption_trigger {
-            lines.push(format!(
+            lines.push(trf!(
                 "Auslöser: Ereignis {}, Position {}, Dauer {}",
+                "Trigger: event {}, position {}, duration {}",
                 trigger.event,
                 seconds(trigger.position),
                 seconds(trigger.duration)
             ));
         }
         if let Some(origin) = self.media_origin {
-            lines.push(format!(
+            lines.push(trf!(
                 "Errechneter Titelanfang: QPC {}–{} (100 ns) aus {} Meldungen",
-                origin.earliest, origin.latest, origin.samples
+                "Calculated track start: QPC {}–{} (100 ns) from {} reports",
+                origin.earliest,
+                origin.latest,
+                origin.samples
             ));
         }
-        lines.push("Die Frames nennen den Empfang der Meldung, nicht den Schnitt.".to_owned());
+        lines.push(
+            tr!(
+                "Die Frames nennen den Empfang der Meldung, nicht den Schnitt.",
+                "The frames give the receipt of the report, not the cut."
+            )
+            .to_owned(),
+        );
         lines.join("\n")
     }
 }
 
-/// Position und Dauer für die Fortschrittsanzeige der laufenden
-/// Titelbeobachtung. Nach dem Ende steht die Anzeige auf der Endposition;
-/// Positionen anderer Titel werden nicht verwendet.
+/// Position and duration for the progress display of the ongoing track observation. After
+/// the end, the display is on the end position; positions of other tracks are not used.
 #[cfg(target_os = "windows")]
 fn track_progress(
     observation: &TrackBoundaryObservation,
@@ -931,9 +1022,9 @@ fn track_progress(
     Some((position.clamp(0.0, duration), duration))
 }
 
-/// Sekunden als `m:ss` oder `h:mm:ss`.
+/// Seconds as `m:ss` or `h:mm:ss`.
 fn clock(seconds: f64) -> String {
-    let total = seconds.max(0.0) as u64;
+    let total = numeric::saturating_u64(seconds);
     let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
     if hours > 0 {
         format!("{hours}:{minutes:02}:{seconds:02}")
@@ -957,11 +1048,11 @@ impl MediaOrigin {
         if !position.is_finite()
             || position < 0.0
             || !elapsed.is_finite()
-            || elapsed > received as f64
+            || elapsed > numeric::f64_from_u64(received)
         {
             return None;
         }
-        received.checked_sub(elapsed.round() as u64)
+        received.checked_sub(numeric::saturating_u64(elapsed.round()))
     }
 
     fn include(&mut self, value: u64) {
@@ -978,8 +1069,8 @@ fn received_frame(started: Option<u64>, received: Option<u64>) -> Option<u64> {
         .ok()
 }
 
-/// Spaltenaufteilung der Titelauswahl: Auswahlkästchen, rechtsbündige
-/// Nummer, Cover, Titel mit Künstler darunter, Album und rechts die Dauer.
+/// Column division of the track selection: Selection boxes, right-aligned number, cover,
+/// track with artist below, album and right the duration.
 const SELECTION_ROW_HEIGHT: f32 = 50.0;
 const SELECTION_CHECK_X: f32 = 10.0;
 const SELECTION_NUMBER_RIGHT: f32 = 56.0;
@@ -988,7 +1079,7 @@ const SELECTION_COVER_SIZE: f32 = 40.0;
 const SELECTION_TITLE_X: f32 = 116.0;
 const SELECTION_DURATION_WIDTH: f32 = 52.0;
 
-/// Linke Kante der Albumspalte und rechte Kante der Dauer.
+/// Left edge of the album column and right edge of the duration.
 fn selection_columns(rect: egui::Rect) -> (f32, f32) {
     let duration_right = rect.right() - 12.0;
     let album_x = (rect.left() + rect.width() * 0.58)
@@ -997,17 +1088,33 @@ fn selection_columns(rect: egui::Rect) -> (f32, f32) {
     (album_x, duration_right)
 }
 
-/// Höchstgröße eines Coverbilds: Titelzeilen liefern 64 × 64 Pixel, der
-/// laufende Titel 1000 × 1000; alles darüber wird nicht entschlüsselt.
+/// Maximum size of a cover image: Track lines provide 64 × 64 pixels, the running track 1000
+/// × 1000; everything above it is not decrypted.
 const COVER_MAX_BYTES: usize = 1024 * 1024;
 const COVER_MAX_SIDE: u32 = 1024;
 
 fn decode_cover(bytes: &[u8]) -> Result<egui::ColorImage, String> {
+    decode_image(bytes, image::ImageFormat::Jpeg)
+}
+
+/// Like [`decode_cover`], however, PNG also assumes as it occurs in tags; the format is
+/// derived from the identifier at the beginning of the file.
+fn decode_tag_cover(bytes: &[u8]) -> Result<egui::ColorImage, String> {
+    // PNG signature: ISO/IEC 15948 or W3C PNG, Section 5.2.
+    const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    let format = if bytes.starts_with(PNG_SIGNATURE) {
+        image::ImageFormat::Png
+    } else {
+        image::ImageFormat::Jpeg
+    };
+    decode_image(bytes, format)
+}
+
+fn decode_image(bytes: &[u8], format: image::ImageFormat) -> Result<egui::ColorImage, String> {
     if bytes.is_empty() || bytes.len() > COVER_MAX_BYTES {
         return Err(format!("{} Bytes", bytes.len()));
     }
-    let mut reader =
-        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(COVER_MAX_SIDE);
     limits.max_image_height = Some(COVER_MAX_SIDE);
@@ -1024,7 +1131,7 @@ fn decode_cover(bytes: &[u8]) -> Result<egui::ColorImage, String> {
     ))
 }
 
-/// Einzeiliger Text, bei Überlänge mit Auslassungszeichen gekürzt.
+/// Single-line text, abbreviated in the case of excess length with omission marks.
 fn one_line(
     painter: &egui::Painter,
     text: &str,
@@ -1075,7 +1182,11 @@ fn selection_header(ui: &mut egui::Ui) {
     );
 }
 
-/// Eine Zeile der Titelauswahl. Die ganze Zeile schaltet die Auswahl um.
+/// One line of track selection. The whole line switches the selection.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Baut eine zusammenhängende egui-Ansicht von oben nach unten; Teilfunktionen müssten nur Zustand durchreichen"
+)]
 fn selection_row(
     ui: &mut egui::Ui,
     number: usize,
@@ -1230,12 +1341,23 @@ mod selection_tests {
         assert!(decode_cover(&[]).is_err());
         assert!(decode_cover(&[0xff, 0xd8, 0xff, 0x00]).is_err());
         assert!(decode_cover(&vec![0u8; COVER_MAX_BYTES + 1]).is_err());
-        // PNG-Daten gelten nicht als Cover.
+        // PNG data is not considered a cover.
         let mut png = Vec::new();
         image::RgbImage::new(4, 4)
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
         assert!(decode_cover(&png).is_err());
+        // Read from tags, PNG applies, with the same limits.
+        assert_eq!(decode_tag_cover(&png).unwrap().resolution(), [4, 4]);
+        assert_eq!(decode_tag_cover(&jpeg(8, 8)).unwrap().resolution(), [8, 8]);
+        let mut wide = Vec::new();
+        image::RgbImage::new(COVER_MAX_SIDE + 1, 1)
+            .write_to(
+                &mut std::io::Cursor::new(&mut wide),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        assert!(decode_tag_cover(&wide).is_err());
     }
 
     #[test]
@@ -1252,7 +1374,7 @@ mod selection_tests {
     }
 }
 
-/// Antwort auf die Rückfrage beim Beenden.
+/// Answer to the question at the end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CloseChoice {
     KeepRunning,
@@ -1260,7 +1382,7 @@ enum CloseChoice {
     Now,
 }
 
-/// Arbeit, die das Beenden aufhält.
+/// Work that stops the finishing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct RunningWork {
     recording: bool,
@@ -1274,44 +1396,56 @@ impl RunningWork {
 
     fn title(self) -> &'static str {
         match (self.recording, self.converting) {
-            (true, true) => "Aufnahme und Konvertierung laufen",
-            (true, false) => "Aufnahme läuft",
-            (false, true) => "Konvertierung läuft",
-            (false, false) => "Nichts läuft",
+            (true, true) => tr!(
+                "Aufnahme und Konvertierung laufen",
+                "Recording and conversion are running"
+            ),
+            (true, false) => tr!("Aufnahme läuft", "Recording is running"),
+            (false, true) => tr!("Konvertierung läuft", "Conversion is running"),
+            (false, false) => tr!("Nichts läuft", "Nothing is running"),
         }
     }
 
     fn describe(self) -> &'static str {
         match (self.recording, self.converting) {
-            (true, true) => "eine Aufnahme und eine Konvertierung",
-            (true, false) => "eine Aufnahme",
-            (false, true) => "eine Konvertierung",
-            (false, false) => "nichts",
+            (true, true) => tr!(
+                "eine Aufnahme und eine Konvertierung",
+                "a recording and a conversion"
+            ),
+            (true, false) => tr!("eine Aufnahme", "a recording"),
+            (false, true) => tr!("eine Konvertierung", "a conversion"),
+            (false, false) => tr!("nichts", "nothing"),
         }
     }
 }
 
-/// Löschvorgang, der noch auf die Entscheidung im Dialog wartet.
+/// Deletion process that is still waiting for the decision in the dialogue.
 #[cfg(target_os = "windows")]
 #[derive(Clone, Debug, PartialEq)]
 enum DeleteRequest {
-    /// Eine oder mehrere Aufgaben, nach Titel-ID.
+    /// One or more tasks, according to Track ID.
     Tasks(Vec<String>),
-    /// Ein Verlaufseintrag, erkannt an seiner Datei im Verlaufsordner.
+    /// A history entry, recognized by its file in the history folder.
     HistoryEntry(PathBuf),
-    /// Der gesamte Verlauf.
+    /// The entire history.
     History,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Die Schalter sind unabhängige Zustände der Oberfläche, kein gemeinsamer Modus"
+)]
 struct AudioLibraryApp {
     page: Page,
     logbook: app_log::Logbook,
+    /// Why the chosen language could not be saved; shown below the choice.
+    language_error: Option<String>,
     search: String,
     screenshot_path: Option<PathBuf>,
     screenshot_requested: bool,
     detected_tracks: Vec<tracks::Track>,
     tasks: Vec<tracks::Track>,
-    /// In der Aufgabenliste angehakte Titel-IDs.
+    /// Track IDs linked to the task list.
     task_selection: std::collections::HashSet<String>,
     #[cfg(target_os = "windows")]
     tasks_load_error: Option<String>,
@@ -1321,24 +1455,22 @@ struct AudioLibraryApp {
     task_outputs: task_store::Outputs,
     #[cfg(target_os = "windows")]
     task_outputs_error: Option<String>,
-    /// Hinweise zu Ausgaben, die nicht in den Verlauf übernommen wurden.
+    /// Notes on expenses that have not been included in the history.
     #[cfg(target_os = "windows")]
     task_output_notes: task_store::Notes,
-    /// Titel, die wegen einer Lücke in dieser Sitzung schon einmal
-    /// automatisch wiederholt werden, mit dem ersten Versuch.
+    /// Tracks that are automatically repeated once because of a gap in this session, with
+    /// the first attempt.
     #[cfg(target_os = "windows")]
     gap_retries: std::collections::HashMap<String, FirstTake>,
-    /// Lücken dieser Sitzung für die Diagnose.
+    /// Gaps of this session for diagnosis.
     #[cfg(target_os = "windows")]
     gap_log: gap_log::GapLog,
-    /// Liest nach dem Start die zuletzt gespeicherte Aufnahme für die
-    /// Pegelanzeige.
+    /// After the start, read the last stored recording for the signal level display.
     #[cfg(target_os = "windows")]
     last_take: Option<std::sync::mpsc::Receiver<Result<Option<take::Take>, String>>>,
     #[cfg(target_os = "windows")]
     take_cover: TakeCover,
-    /// Titel, die in dieser Sitzung nach `ClockMismatch` schon einmal neu
-    /// begonnen werden durften.
+    /// Track that could be started again in this session after `ClockMismatch`.
     #[cfg(target_os = "windows")]
     clock_retries: std::collections::HashSet<String>,
     #[cfg(target_os = "windows")]
@@ -1347,33 +1479,32 @@ struct AudioLibraryApp {
     task_aborts: task_store::Aborts,
     #[cfg(target_os = "windows")]
     task_aborts_error: Option<String>,
-    /// Laufzeiten der vorgemerkten Titel; `None` als Pfad, wenn die Datei
-    /// nicht gelesen werden konnte und deshalb nicht überschrieben wird.
+    /// Durations of the queued track; `None` as a path if the file could not be read and is
+    /// therefore not overwritten.
     #[cfg(target_os = "windows")]
     task_durations_path: Option<PathBuf>,
     #[cfg(target_os = "windows")]
     task_durations: task_store::Durations,
-    /// Playlist je vorgemerktem Titel für den Unterordner; `None` als Pfad
-    /// wie bei den Laufzeiten.
+    /// Playlist for each queued track for the subfolder; `None` as path as for the
+    /// durations.
     #[cfg(target_os = "windows")]
     task_playlists_path: Option<PathBuf>,
-    /// Pausierte Aufgaben; die automatische Aufnahme überspringt sie.
+    /// Paused tasks; automatic recording skips them.
     #[cfg(target_os = "windows")]
     task_paused_path: Option<PathBuf>,
     #[cfg(target_os = "windows")]
     task_paused: task_store::Paused,
     #[cfg(target_os = "windows")]
     task_playlists: task_store::Playlists,
-    /// Playlist der letzten Seitenanalyse, falls sie auf einer Playlist lief.
+    /// Playlist of the last page analysis, if it was on a playlist.
     #[cfg(target_os = "windows")]
     selection_playlist: Option<tracks::Playlist>,
-    /// Künstler und Album je vorgemerktem Titel; `None` als Pfad wie bei den
-    /// Laufzeiten.
+    /// Artist and album each queued track; `None` as a path as in the durations.
     #[cfg(target_os = "windows")]
     task_tags_path: Option<PathBuf>,
     #[cfg(target_os = "windows")]
     task_tags: task_store::Tags,
-    /// Ordner der Coverbilder vorgemerkter Titel.
+    /// Folder of the cover images of queued track.
     #[cfg(target_os = "windows")]
     task_covers_dir: Option<PathBuf>,
     #[cfg(target_os = "windows")]
@@ -1386,45 +1517,45 @@ struct AudioLibraryApp {
     history_error: Option<String>,
     #[cfg(target_os = "windows")]
     delete_request: Option<DeleteRequest>,
-    /// Titel-ID des laufenden Titels, dessen Abbruch noch bestätigt werden
-    /// muss.
+    /// Track ID of the running track, the cancellation of which still needs to be confirmed.
     #[cfg(target_os = "windows")]
     cancel_request: Option<String>,
-    /// Titel-ID, die der Benutzer von vorne aufnehmen will; sie kommt vor
-    /// allen anderen Titeln dran, sobald die verworfene Aufnahme beendet ist.
+    /// Track ID, which the user wants to record from the front; it comes before all other
+    /// tracks once the discarded recording is finished.
     #[cfg(target_os = "windows")]
     restart_next: Option<String>,
     #[cfg(target_os = "windows")]
     history_status: String,
-    /// Ob die Dateien des Verlaufs noch vorhanden sind, mit Zeitpunkt der
-    /// Prüfung; so wird nicht bei jedem Neuzeichnen jede Datei geprüft.
+    /// Whether the files of the history still exist, at the time of checking; so not every
+    /// redrawing every file is checked.
     #[cfg(target_os = "windows")]
     history_files: std::collections::HashMap<PathBuf, (bool, std::time::Instant)>,
     #[cfg(target_os = "windows")]
     history_covers: history_covers::HistoryCovers,
-    /// Liest fehlende Angaben von den Titelseiten.
+    /// Read missing information from the track pages.
     #[cfg(target_os = "windows")]
     details_view: Option<wry::WebView>,
     #[cfg(target_os = "windows")]
     details_queue: details_view::Queue,
-    /// Die Ansicht ließ sich nicht öffnen; bis zum Neustart kein Versuch mehr.
+    /// The view could not be opened; until the restart no more attempt.
     #[cfg(target_os = "windows")]
     details_failed: bool,
     #[cfg(target_os = "windows")]
     convert_page: convert::ConvertPage,
+    #[cfg(target_os = "windows")]
+    tag_editor_page: tag_editor::page::TagEditorPage,
     selection: Vec<(tracks::Track, bool)>,
-    /// Künstler, Album und Dauer der Auswahl, nach Titel-ID.
+    /// Artist, album and duration of selection, according to track ID.
     selection_details: std::collections::HashMap<String, tracks::TrackDetails>,
-    /// Zeigt auf der Aufgabenseite die Webplayer-Diagnosen; aus beim Start.
+    /// Shows the web player diagnoses on the task page; off at start.
     show_task_diagnostics: bool,
-    /// Zugeklappte Gruppen der Aufgabenliste; leerer Name für Titel ohne
-    /// Album oder Playlist.
+    /// Folded groups of the task list; empty name for track without album or playlist.
     collapsed_task_groups: std::collections::HashSet<String>,
-    /// Zugeklappte Tage im Verlauf (Jahr, Monat, Tag; `None` ohne Datum).
+    /// Closed days in history (year, month, day; `None` without date).
     collapsed_history_days: std::collections::HashSet<Option<(u16, u16, u16)>>,
-    /// Entschlüsselte Coverbilder, die beim nächsten Zeichnen zu Texturen werden.
+    /// Decrypted cover images that become textures the next time you draw.
     selection_cover_images: Vec<(String, egui::ColorImage)>,
-    /// JPEG-Bytes der Coverbilder der Auswahl, für die Tags der Aufnahme.
+    /// JPEG bytes of the cover images of the selection, for the recording tags.
     selection_cover_bytes: std::collections::HashMap<String, Vec<u8>>,
     selection_covers: std::collections::HashMap<String, egui::TextureHandle>,
     selection_open: bool,
@@ -1435,24 +1566,22 @@ struct AudioLibraryApp {
     #[cfg(target_os = "windows")]
     title_bar_error: Option<String>,
     track_status: String,
-    /// Rückmeldung in der Kopfzeile mit Zeitpunkt; verschwindet nach
-    /// [`NOTICE_SECONDS`].
+    /// Feedback in the header with time; disappears after [`NOTICE_SECONDS`].
     notice: Option<(String, NoticeKind, std::time::Instant)>,
-    /// Fehler der letzten Aufnahme; steht auf der Musikseite in der Kopfzeile,
-    /// bis der Nutzer ihn wegklickt oder eine neue Aufnahme beginnt.
+    /// Error of the last recording; is on the music page in the header until the user clicks
+    /// it away or a new recording begins.
     recording_warning: Option<String>,
-    /// Abbruchgrund je Titel-ID für die Anzeige in der Aufgabenliste; wird
-    /// nicht gespeichert.
+    /// Reason for cancellation per track ID for display in the task list; is not saved.
     #[cfg(target_os = "windows")]
     task_errors: std::collections::HashMap<String, String>,
     #[cfg(target_os = "windows")]
     output_folder: Option<PathBuf>,
     #[cfg(target_os = "windows")]
     output_folder_status: String,
-    /// Selbst gewählter Log-Ordner; `None` heißt `<Ausgabeordner>\log`.
+    /// Custom log folder. `None` uses `<output folder>\log`.
     #[cfg(target_os = "windows")]
     log_folder: Option<PathBuf>,
-    /// Ordner der laufenden Protokolldatei.
+    /// folder of the running log file.
     #[cfg(target_os = "windows")]
     active_log_dir: Option<PathBuf>,
     #[cfg(target_os = "windows")]
@@ -1462,102 +1591,105 @@ struct AudioLibraryApp {
     #[cfg(target_os = "windows")]
     output_format_status: String,
     #[cfg(target_os = "windows")]
-    /// Nutzer hat „Beenden, sobald fertig“ gewählt; die App schließt, wenn
-    /// nichts mehr läuft.
+    /// User has dialed “quit as soon as finished”; the app closes when nothing is running
+    /// anymore.
     close_after_recording: bool,
-    /// Was nach dem letzten Titel geschehen soll; gilt nur für diese Sitzung
-    /// der App und wird nicht gespeichert.
+    /// What should happen after the last track; applies only to this session of the app and
+    /// is not saved.
     #[cfg(target_os = "windows")]
     after_run: power_action::AfterRun,
-    /// Ob Windows den Ruhezustand erlaubt, beim Start ermittelt.
+    /// Whether Windows allows the sleep state is determined at startup.
     #[cfg(target_os = "windows")]
     hibernate_available: bool,
-    /// Gewählte Aktion und Zeitpunkt, zu dem sie ausgeführt wird.
+    /// Selected action and time at which it is executed.
     #[cfg(target_os = "windows")]
     power_countdown: Option<(power_action::AfterRun, std::time::Instant)>,
-    /// Option „PC und Bildschirm während der Aufnahme wach halten“;
-    /// gespeichert.
+    /// Option “Keep PC and screen awake during recording”; saved.
     #[cfg(target_os = "windows")]
     keep_awake: bool,
-    /// Ob die App Windows gerade wach hält.
+    /// Whether the app keeps Windows up right now.
     #[cfg(target_os = "windows")]
     keep_awake_active: bool,
-    /// Rückfrage beim Beenden wird angezeigt.
+    /// Ask them when they are finished.
     close_prompt: bool,
-    /// Nutzer hat „Sofort beenden“ gewählt; das Schließen wird nicht mehr
-    /// aufgehalten.
+    /// User has dialed “End Immediately”; closing is no longer stopped.
     close_now: bool,
-    /// Webplayer mit Titelerkennung und Aufnahme.
+    /// Web player with track recognition and recording.
     #[cfg(target_os = "windows")]
     slot: PlayerSlot,
-    /// Stummschaltung des Ausgabegeräts während Aufnahmen.
+    /// Muting of the output device during recordings.
     #[cfg(target_os = "windows")]
     output_mute: Option<output_mute::Muted>,
     #[cfg(target_os = "windows")]
     output_mute_failed: bool,
     #[cfg(target_os = "windows")]
     output_mute_checked: Option<std::time::Instant>,
-    /// Bis dahin bleibt das Gerät nach einer Aufnahme stumm, solange der
-    /// Webplayer nicht „Paused“ meldet.
+    /// Until then, the device remains muted after a recording, as long as the web player
+    /// does not report "Paused".
     #[cfg(target_os = "windows")]
     unmute_hold: Option<std::time::Instant>,
-    /// Grund, wenn Windows kein Standard-Ausgabegerät meldet; dann sind alle
-    /// Aufnahmen gesperrt.
+    /// Reason if Windows does not report a default output device; then all recordings are
+    /// locked.
     #[cfg(target_os = "windows")]
     audio_output_error: Option<String>,
-    /// Zeitpunkt der letzten Prüfung auf ein Ausgabegerät.
+    /// Time of last check on an output device.
     #[cfg(target_os = "windows")]
     audio_output_checked: std::time::Instant,
-    /// Diagnose: ohne Ausgabegerät trotzdem aufnehmen, ohne Stummschaltung.
-    /// Nur für diese Sitzung der App, nicht gespeichert.
+    /// Diagnosis: record without output device anyway, without muting. Only for this session
+    /// of the app, not saved.
     #[cfg(target_os = "windows")]
     record_without_output: bool,
-    /// Der Nutzer hört die automatische Aufnahme mit. Bleibt über Titel und
-    /// Läufe hinweg eingeschaltet, bis der Nutzer es wieder ausschaltet;
-    /// wirksam ist es nur über `listening_now`. Nicht gespeichert.
+    /// The user listens to the automatic recording. Stay on over track and runs until the
+    /// user turns it off again; it is only effective over `listening_now`. Not stored.
     #[cfg(target_os = "windows")]
     listening: bool,
-    /// Die Aufgabenliste wird automatisch aufgenommen; die offenen Titel
-    /// werden nacheinander bearbeitet.
+    /// The task list is automatically recorded; the open tracks are edited one after the
+    /// other.
     #[cfg(target_os = "windows")]
     automatic_session: bool,
-    /// Gruppe (Album oder Playlist), auf die sich die laufende Sitzung
-    /// beschränkt; `Some(None)` für Titel ohne Gruppe, `None` für die ganze
-    /// Liste.
+    /// Group (album or playlist) to which the current session is limited; `Some(None)` for
+    /// track without group, `None` for the whole list.
     #[cfg(target_os = "windows")]
+    #[expect(
+        clippy::option_option,
+        reason = "Drei Fälle: ganze Liste, Titel ohne Gruppe, eine benannte Gruppe"
+    )]
     session_group: Option<Option<String>>,
-    /// Start, der auf das Anhalten des Webplayers wartet.
+    /// Start waiting for the web player to stop.
     #[cfg(target_os = "windows")]
     pending_start: Option<PendingStart>,
-    /// In dieser Sitzung abgebrochene Titel; sie werden nicht erneut begonnen.
+    /// Track aborted in this session; they will not be started again.
     #[cfg(target_os = "windows")]
     session_skipped: std::collections::HashSet<String>,
-    /// Ansicht zum Stöbern, solange der Webplayer aufnimmt. Danach bleibt sie,
-    /// bis der Nutzer die Musikseite verlässt oder zum Webplayer wechselt.
+    /// View to browse as long as the web player records. After that, it remains until the
+    /// user leaves the music page or switches to the web player.
     #[cfg(target_os = "windows")]
     browse: Option<wry::WebView>,
-    /// Seite, die der Webplayer vor der Aufnahme zeigte.
+    /// Page that the web player showed before the recording.
     #[cfg(target_os = "windows")]
     browse_address: String,
-    /// Grund, warum es in diesem Lauf keine Ansicht zum Stöbern gibt.
+    /// Reason why there is no view to browse in this run.
     #[cfg(target_os = "windows")]
     browse_error: Option<String>,
 }
 
-/// Der Webplayer mit eigenem Profil, Titelerkennung und Aufnahme. Er läuft in
-/// einem eigenen Browserprozess; aufgenommen wird nur dieser Prozessbaum.
+/// The web player with its own profile, track recognition and recording. It runs in its own
+/// browser process; only this process tree is recorded.
 #[cfg(target_os = "windows")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Die Schalter sind unabhängige Zustände des Webplayers, kein gemeinsamer Modus"
+)]
 struct PlayerSlot {
     track_sender: std::sync::mpsc::Sender<Result<tracks::Message, String>>,
     track_receiver: std::sync::mpsc::Receiver<Result<tracks::Message, String>>,
     recognition_needs_sync: bool,
-    /// Beginn des laufenden automatischen Auftrags in Sekunden seit 1970 (UTC).
+    /// Start of the current automatic order in seconds since 1970 (UTC).
     run_started_unix_seconds: Option<u64>,
-    /// Die Prozessaufnahme meldete Lücken oder einen Fehler; die Aufgabe
-    /// bleibt dann zur Prüfung in der Liste statt in den Verlauf zu wandern.
+    /// The process recording reported gaps or an error; the task then remains in the list
+    /// for checking instead of migrating to the history.
     capture_problem: bool,
-    /// Zuletzt an die Seite übergebene Sperre; `None` nach einem neuen
-    /// Dokument, dann wird sie erneut gesendet.
+    /// Last lock passed to the site; `None` after a new document, then it is sent again.
     page_lock_sent: Option<bool>,
     webview: Option<wry::WebView>,
     webview_context: Option<wry::WebContext>,
@@ -1570,57 +1702,56 @@ struct PlayerSlot {
     webview_error: Option<String>,
     process_recording: Option<process_loopback::ProcessRecording>,
     automatic_recording: Option<automatic_recording::Run>,
-    process_recording_path: Option<PathBuf>,
+    /// WAV path the running recording will be published under, from the start of the
+    /// capture until its output is finished (`finish_recording`); follows a new name after a
+    /// title change.
+    output_target: Option<PathBuf>,
     process_recording_started: Option<u64>,
     process_diagnostic: bool,
-    /// Die laufende Aufnahme wurde abgebrochen; ihr Ergebnis wird verworfen.
+    /// The ongoing recording has been aborted; its result is discarded.
     process_aborted: bool,
     recording_format: Option<output_folder::OutputFormat>,
     conversion: Option<std::sync::mpsc::Receiver<Result<OutputDone, String>>>,
     conversion_warning: Option<String>,
-    /// Hinweis für die Aufgabenzeile, wenn die Aufnahme Lücken in der Musik
-    /// hat.
+    /// Note for the task row if the recording has gaps in the music.
     output_note: Option<String>,
-    /// Alle Lücken der Aufnahme in Frames der Rohaufnahme, wenn einzeln
-    /// bekannt.
+    /// All gaps of recording in frames of raw recording, if individually known.
     capture_gaps: Option<Vec<process_capture::Gap>>,
-    /// Der Webplayer hat für den laufenden Titel einen anderen Titeltext
-    /// gemeldet; der Zielname wird beim Veröffentlichen neu gebildet.
+    /// The web player has reported a different track text for the current track; the target
+    /// name is re-formed when it is published.
     retitled: bool,
-    /// Lücken in der Musik, die die laufende Aufnahme schon gemeldet hat.
+    /// Gaps in the music that the current recording has already reported.
     #[cfg(target_os = "windows")]
     live_gaps: Option<LiveGaps>,
-    /// Laufende oder zuletzt beendete Aufnahme für die Pegelanzeige.
+    /// Ongoing or last ended recording for signal level display.
     take: take::Take,
-    /// Abrupte Stille im Inhalt der Aufnahme in Frames der Rohaufnahme, die
-    /// nicht als Lücke gemeldet war.
+    /// Abrupt silence in the contents of the recording in frames of the raw recording that
+    /// was not reported as a gap.
     capture_silences: Vec<process_capture::Gap>,
-    /// Die Aufnahme hat dieselbe Stille wie der erste Versuch.
+    /// The recording has the same silence as the first attempt.
     silence_belongs: bool,
-    /// Protokoll der zuletzt beendeten Prozessaufnahme; `finish_recording`
-    /// ergänzt das Ergebnis und speichert es.
+    /// Log of the last completed process recording; `finish_recording` adds to the result
+    /// and saves it.
     pending_report: Option<recording_report::Report>,
     playing_title: Option<String>,
-    /// Künstler und Album aus den Medien-Metadaten des Webplayers.
+    /// Artist and album from the media metadata of the web player.
     playing_artist: Option<String>,
     playing_album: Option<String>,
-    /// Coverbild aus den Medien-Metadaten mit dem Titeltext, zu dem es kam.
+    /// Cover image from the media metadata with the track text that came up.
     playing_cover: Option<(String, Vec<u8>)>,
     current_track: Option<tracks::Track>,
     playback_state: Option<tracks::PlaybackState>,
     track_boundary: Option<TrackBoundaryObservation>,
     previous_track_boundary: Option<TrackBoundaryObservation>,
-    /// Zuletzt gemeldete Wiedergabeposition (Titel-ID, Sekunden); nur für
-    /// die Fortschrittsanzeige.
+    /// Recent reported playback position (track ID, seconds); for progress viewing only.
     media_progress: Option<(String, f64)>,
     recording_stopping: bool,
     recording_status: String,
 
-    /// Der Wiedergabestart wartet, bis die Webansicht erzeugt ist; nur, damit
-    /// das einmal protokolliert wird.
+    /// The playback start waits until the web view is created; only so that it is logged
+    /// once.
     waiting_for_view: bool,
-    /// Zuletzt gesetzte Lage der Webansicht (`true` = geparkt); nur, damit
-    /// ein Wechsel einmal protokolliert wird.
+    /// Recent web view location (`true` = parked); only so that a change is logged once.
     parked: Option<bool>,
 }
 
@@ -1644,7 +1775,7 @@ impl PlayerSlot {
             webview_error: None,
             process_recording: None,
             automatic_recording: None,
-            process_recording_path: None,
+            output_target: None,
             process_recording_started: None,
             process_diagnostic: false,
             process_aborted: false,
@@ -1676,15 +1807,15 @@ impl PlayerSlot {
         }
     }
 
-    /// Aufnahme, FLAC-Arbeiter oder automatischer Lauf ist aktiv.
+    /// Recording, FLAC worker or automatic running is active.
     fn busy(&self) -> bool {
         self.process_recording.is_some()
             || self.conversion.is_some()
             || self.automatic_recording.is_some()
     }
 
-    /// Titel-ID, Abspielposition und Dauer (Sekunden) des Titels, der während
-    /// einer laufenden Aufnahme gerade wiedergegeben wird.
+    /// Track ID, playback position and duration (seconds) of the track currently playing
+    /// during a running recording.
     fn recorded_track_progress(&self) -> Option<(String, f64, f64)> {
         self.process_recording.as_ref()?;
         let observation = self.track_boundary.as_ref()?;
@@ -1692,15 +1823,15 @@ impl PlayerSlot {
         Some((observation.track.id.clone(), position, duration))
     }
 
-    /// Wahr, sobald Windows den Aufnahmebeginn gemeldet hat; bis dahin zeigt
-    /// die Pegelanzeige noch den vorigen Titel.
+    /// True, as soon as Windows has reported the start of recording; until then, the signal
+    /// level indicator still shows the previous track.
     fn take_is_live(&self) -> bool {
         self.process_recording.is_some() && self.process_recording_started.is_some()
     }
 
-    /// Titelbeobachtung zur laufenden Aufnahme. Nach dem Titelende startet
-    /// der Webplayer von selbst den nächsten Titel; im automatischen Lauf
-    /// zählt deshalb nur der aufgenommene.
+    /// Track observation for ongoing recording. After the end of the track, the web player
+    /// starts the next track by itself; in the automatic run, therefore, only the recorded
+    /// one counts.
     fn observed_take(&self) -> Option<&TrackBoundaryObservation> {
         let started = self.process_recording_started?;
         [&self.track_boundary, &self.previous_track_boundary]
@@ -1770,13 +1901,20 @@ impl AudioLibraryApp {
         ctx.set_style_of(egui::Theme::Dark, style);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Setzt jedes Feld des App-Zustands an einer Stelle"
+    )]
     fn new(screenshot_path: Option<PathBuf>) -> Self {
         #[cfg(target_os = "windows")]
         let (output_folder, output_folder_status) = match output_folder::load() {
             Ok(folder) => (folder, String::new()),
             Err(error) => (
                 None,
-                format!("Ausgabeordner konnte nicht geladen werden: {error}"),
+                trf!(
+                    "Ausgabeordner konnte nicht geladen werden: {error}",
+                    "Output folder could not be loaded: {error}"
+                ),
             ),
         };
         #[cfg(target_os = "windows")]
@@ -1784,7 +1922,10 @@ impl AudioLibraryApp {
             Ok(folder) => (folder, String::new()),
             Err(error) => (
                 None,
-                format!("Log-Ordner konnte nicht geladen werden, es gilt die Vorgabe: {error}"),
+                trf!(
+                    "Log-Ordner konnte nicht geladen werden, es gilt die Vorgabe: {error}",
+                    "Log folder could not be loaded, the default applies: {error}"
+                ),
             ),
         };
         #[cfg(target_os = "windows")]
@@ -1792,7 +1933,10 @@ impl AudioLibraryApp {
             Ok(format) => (Some(format), String::new()),
             Err(error) => (
                 None,
-                format!("Ausgabeformat konnte nicht geladen werden: {error}"),
+                trf!(
+                    "Ausgabeformat konnte nicht geladen werden: {error}",
+                    "Output format could not be loaded: {error}"
+                ),
             ),
         };
         #[cfg(target_os = "windows")]
@@ -1800,8 +1944,9 @@ impl AudioLibraryApp {
             Ok(tasks) => (tasks, None),
             Err(error) => (
                 Vec::new(),
-                Some(format!(
-                    "Aufgabenliste konnte nicht geladen werden: {error}"
+                Some(trf!(
+                    "Aufgabenliste konnte nicht geladen werden: {error}",
+                    "Task list could not be loaded: {error}"
                 )),
             ),
         };
@@ -1813,8 +1958,9 @@ impl AudioLibraryApp {
             Err(error) => (
                 None,
                 task_store::Outputs::new(),
-                Some(format!(
-                    "Aufgabenausgaben konnten nicht geladen werden: {error}"
+                Some(trf!(
+                    "Aufgabenausgaben konnten nicht geladen werden: {error}",
+                    "Task outputs could not be loaded: {error}"
                 )),
             ),
         };
@@ -1834,7 +1980,10 @@ impl AudioLibraryApp {
         {
             Ok((path, aborts)) => (Some(path), aborts, None),
             Err(error) => {
-                let message = format!("Abbruchdiagnosen konnten nicht geladen werden: {error}");
+                let message = trf!(
+                    "Abbruchdiagnosen konnten nicht geladen werden: {error}",
+                    "Abort diagnoses could not be loaded: {error}"
+                );
                 app_log::info(app_log::Area::Tasks, &message);
                 (None, task_store::Aborts::new(), Some(message))
             }
@@ -1895,8 +2044,9 @@ impl AudioLibraryApp {
         let (output_subfolders, output_subfolders_status) = match output_folder::load_subfolders() {
             Ok(subfolders) => (subfolders, String::new()),
             Err(error) => {
-                let message = format!(
-                    "Unterordner-Einstellung konnte nicht geladen werden: {error}. Es werden keine Unterordner angelegt."
+                let message = trf!(
+                    "Unterordner-Einstellung konnte nicht geladen werden: {error}. Es werden keine Unterordner angelegt.",
+                    "Subfolder setting could not be loaded: {error}. No subfolders are created."
                 );
                 app_log::info(app_log::Area::Output, &message);
                 (output_folder::Subfolders::default(), message)
@@ -1908,7 +2058,7 @@ impl AudioLibraryApp {
         if let Some(error) = &audio_output_error {
             app_log::info(
                 app_log::Area::Recording,
-                format!("{NO_AUDIO_OUTPUT} ({error})"),
+                format!("{} ({error})", no_audio_output()),
             );
         }
         #[cfg(target_os = "windows")]
@@ -1924,12 +2074,14 @@ impl AudioLibraryApp {
             Ok(history) => (history, None),
             Err(error) => (
                 Vec::new(),
-                Some(format!("Verlauf konnte nicht geladen werden: {error}")),
+                Some(trf!(
+                    "Verlauf konnte nicht geladen werden: {error}",
+                    "History could not be loaded: {error}"
+                )),
             ),
         };
 
-        // Nach einem Absturz während einer Aufnahme kann das Ausgabegerät
-        // noch stumm sein.
+        // After a crash during a recording, the output device can still be muted.
         #[cfg(target_os = "windows")]
         let mute_status = match output_mute::state_file()
             .map_err(|error| error.to_string())
@@ -1944,8 +2096,9 @@ impl AudioLibraryApp {
             }
             Ok(false) => String::new(),
             Err(error) => {
-                let message = format!(
-                    "Stummschaltung des Ausgabegeräts aus der letzten Sitzung nicht aufgehoben: {error}"
+                let message = trf!(
+                    "Stummschaltung des Ausgabegeräts aus der letzten Sitzung nicht aufgehoben: {error}",
+                    "Muting of the output device from the last session not lifted: {error}"
                 );
                 app_log::info(app_log::Area::Recording, &message);
                 message
@@ -1960,16 +2113,16 @@ impl AudioLibraryApp {
             use app_log::Area;
             match &output_folder {
                 Some(folder) => {
-                    app_log::debug(Area::Output, format!("Ausgabeordner: {}", folder.display()))
+                    app_log::debug(Area::Output, format!("Ausgabeordner: {}", folder.display()));
                 }
                 None if output_folder_status.is_empty() => {
-                    app_log::debug(Area::Output, "Kein Ausgabeordner festgelegt")
+                    app_log::debug(Area::Output, "Kein Ausgabeordner festgelegt");
                 }
                 None => app_log::info(Area::Output, &output_folder_status),
             }
             match output_format {
                 Some(format) => {
-                    app_log::debug(Area::Output, format!("Ausgabeformat: {}", format.label()))
+                    app_log::debug(Area::Output, format!("Ausgabeformat: {}", format.label()));
                 }
                 None => app_log::info(Area::Output, &output_format_status),
             }
@@ -1993,6 +2146,7 @@ impl AudioLibraryApp {
         Self {
             page: Page::Music,
             logbook: app_log::Logbook::new(),
+            language_error: None,
             search: String::new(),
             screenshot_path,
             screenshot_requested: false,
@@ -2010,15 +2164,15 @@ impl AudioLibraryApp {
             #[cfg(target_os = "windows")]
             task_output_notes,
             #[cfg(target_os = "windows")]
-            gap_retries: Default::default(),
+            gap_retries: std::collections::HashMap::new(),
             #[cfg(target_os = "windows")]
             last_take: None,
             #[cfg(target_os = "windows")]
             take_cover: TakeCover::default(),
             #[cfg(target_os = "windows")]
-            gap_log: Default::default(),
+            gap_log: gap_log::GapLog::default(),
             #[cfg(target_os = "windows")]
-            clock_retries: Default::default(),
+            clock_retries: std::collections::HashSet::new(),
             #[cfg(target_os = "windows")]
             task_aborts_path,
             #[cfg(target_os = "windows")]
@@ -2064,20 +2218,22 @@ impl AudioLibraryApp {
             #[cfg(target_os = "windows")]
             history_files: std::collections::HashMap::new(),
             #[cfg(target_os = "windows")]
-            history_covers: Default::default(),
+            history_covers: history_covers::HistoryCovers::default(),
             #[cfg(target_os = "windows")]
             details_view: None,
             #[cfg(target_os = "windows")]
-            details_queue: Default::default(),
+            details_queue: details_view::Queue::default(),
             #[cfg(target_os = "windows")]
             details_failed: false,
             #[cfg(target_os = "windows")]
             convert_page: convert::ConvertPage::default(),
+            #[cfg(target_os = "windows")]
+            tag_editor_page: tag_editor::page::TagEditorPage::default(),
             selection: Vec::new(),
             selection_details: std::collections::HashMap::new(),
             show_task_diagnostics: false,
-            collapsed_task_groups: Default::default(),
-            collapsed_history_days: Default::default(),
+            collapsed_task_groups: std::collections::HashSet::new(),
+            collapsed_history_days: std::collections::HashSet::new(),
             selection_cover_images: Vec::new(),
             selection_cover_bytes: std::collections::HashMap::new(),
             selection_covers: std::collections::HashMap::new(),
@@ -2092,7 +2248,7 @@ impl AudioLibraryApp {
             notice: None,
             recording_warning: None,
             #[cfg(target_os = "windows")]
-            task_errors: Default::default(),
+            task_errors: std::collections::HashMap::new(),
             #[cfg(target_os = "windows")]
             output_folder,
             #[cfg(target_os = "windows")]
@@ -2146,7 +2302,7 @@ impl AudioLibraryApp {
             #[cfg(target_os = "windows")]
             pending_start: None,
             #[cfg(target_os = "windows")]
-            session_skipped: Default::default(),
+            session_skipped: std::collections::HashSet::new(),
             #[cfg(target_os = "windows")]
             browse: None,
             #[cfg(target_os = "windows")]
@@ -2193,10 +2349,11 @@ impl AudioLibraryApp {
                 ui.add_space(12.0);
 
                 for (page, label) in [
-                    (Page::Music, "Musik"),
-                    (Page::Tasks, "Aufnahmen"),
-                    (Page::History, "Verlauf"),
-                    (Page::Convert, "Konvertierung"),
+                    (Page::Music, tr!("Musik", "Music")),
+                    (Page::Tasks, tr!("Aufnahmen", "Recordings")),
+                    (Page::History, tr!("Verlauf", "History")),
+                    (Page::Convert, tr!("Konvertierung", "Conversion")),
+                    (Page::TagEditor, tr!("Tag-Editor", "Tag editor")),
                 ] {
                     let selected = self.page == page;
                     if ui
@@ -2222,7 +2379,7 @@ impl AudioLibraryApp {
                     if ui
                         .add_sized(
                             [ui.available_width(), 42.0],
-                            egui::Button::new("Einstellungen")
+                            egui::Button::new(tr!("Einstellungen", "Settings"))
                                 .selected(self.page == Page::Settings)
                                 .corner_radius(7),
                         )
@@ -2234,11 +2391,14 @@ impl AudioLibraryApp {
                     if ui
                         .add_sized(
                             [ui.available_width(), 42.0],
-                            egui::Button::new("Protokoll")
+                            egui::Button::new(tr!("Protokoll", "Log"))
                                 .selected(self.logbook.open)
                                 .corner_radius(7),
                         )
-                        .on_hover_text("Öffnet das Protokoll in einem eigenen Fenster.")
+                        .on_hover_text(tr!(
+                            "Öffnet das Protokoll in einem eigenen Fenster.",
+                            "Opens the log in a window of its own."
+                        ))
                         .clicked()
                     {
                         self.logbook.open = !self.logbook.open;
@@ -2264,11 +2424,12 @@ impl AudioLibraryApp {
                     ui.add_space(12.0);
                     ui.label(
                         egui::RichText::new(match self.page {
-                            Page::Music => "Amazon Music Webplayer",
-                            Page::Tasks => "Aufnahmen",
-                            Page::History => "Verlauf",
-                            Page::Convert => "Konvertierung",
-                            Page::Settings => "Einstellungen",
+                            Page::Music => tr!("Amazon Music Webplayer", "Amazon Music web player"),
+                            Page::Tasks => tr!("Aufnahmen", "Recordings"),
+                            Page::History => tr!("Verlauf", "History"),
+                            Page::Convert => tr!("Konvertierung", "Conversion"),
+                            Page::TagEditor => tr!("Tag-Editor", "Tag editor"),
+                            Page::Settings => tr!("Einstellungen", "Settings"),
                         })
                         .size(16.0)
                         .strong(),
@@ -2278,7 +2439,10 @@ impl AudioLibraryApp {
                     if self.page == Page::History {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.search)
-                                .hint_text("Nach Titel, Künstler oder Album suchen")
+                                .hint_text(tr!(
+                                    "Nach Titel, Künstler oder Album suchen",
+                                    "Search by title, artist or album"
+                                ))
                                 .desired_width(360.0),
                         );
                     }
@@ -2289,23 +2453,26 @@ impl AudioLibraryApp {
                         if let Some(error) = &self.title_bar_error {
                             ui.colored_label(
                                 egui::Color32::from_rgb(245, 181, 109),
-                                format!("Titelleiste: {error}"),
+                                trf!("Titelleiste: {error}", "Title bar: {error}"),
                             );
                         }
-                        // Eine laufende Aufnahme zeigt die blinkende REC-Leuchte
-                        // statt eines Textes.
+                        // A running recording shows the flashing REC light instead of a
+                        // text.
                         #[cfg(target_os = "windows")]
                         let status = if self.close_after_recording {
-                            Some("Wird nach Abschluss beendet …")
+                            Some(tr!(
+                                "Wird nach Abschluss beendet …",
+                                "Closing when finished …"
+                            ))
                         } else if self.any_slot_recording() {
                             None
                         } else if self.slot.conversion.is_some() || self.convert_page.running() {
-                            Some("Konvertierung läuft")
+                            Some(tr!("Konvertierung läuft", "Converting"))
                         } else {
-                            Some("Bereit")
+                            Some(tr!("Bereit", "Ready"))
                         };
                         #[cfg(not(target_os = "windows"))]
-                        let status = Some("Bereit");
+                        let status = Some(tr!("Bereit", "Ready"));
                         match status {
                             Some(status) => {
                                 ui.label(status);
@@ -2329,6 +2496,12 @@ impl AudioLibraryApp {
     }
 
     fn render_content(&mut self, ui: &mut egui::Ui) {
+        // The player is only controlled from the tag editor; it stops when any other page is
+        // shown, yet the page was changed.
+        #[cfg(target_os = "windows")]
+        if self.page != Page::TagEditor {
+            self.tag_editor_page.stop_playback("Seite verlassen");
+        }
         let margin = if self.page == Page::Music { 0 } else { 20 };
         egui::CentralPanel::default()
             .frame(
@@ -2341,6 +2514,7 @@ impl AudioLibraryApp {
                 Page::Tasks => self.render_tasks(ui),
                 Page::History => self.render_history(ui),
                 Page::Convert => self.render_convert(ui),
+                Page::TagEditor => self.render_tag_editor(ui),
                 Page::Settings => self.render_settings(ui),
             });
     }
@@ -2362,24 +2536,27 @@ impl AudioLibraryApp {
                     #[cfg(not(target_os = "windows"))]
                     let ready = false;
                     for (label, tooltip, action) in [
-                        ("Start", "Webplayer-Startseite", "home"),
-                        ("Zurück", "Zurück", "back"),
-                        ("Vorwärts", "Vorwärts", "forward"),
-                        ("Neu laden", "Neu laden", "reload"),
+                        (tr!("Start", "Home"), tr!("Webplayer-Startseite", "Web player start page"), "home"),
+                        (tr!("Zurück", "Back"), tr!("Zurück", "Back"), "back"),
+                        (tr!("Vorwärts", "Forward"), tr!("Vorwärts", "Forward"), "forward"),
+                        (tr!("Neu laden", "Reload"), tr!("Neu laden", "Reload"), "reload"),
                     ] {
                         if ui
                             .add_enabled(ready, egui::Button::new(label))
                             .on_hover_text(tooltip)
                             .on_disabled_hover_text(if recording {
-                                "Während einer Aufnahme gesperrt, sonst bricht die Wiedergabe ab."
+                                tr!(
+                                    "Während einer Aufnahme gesperrt, sonst bricht die Wiedergabe ab.",
+                                    "Locked during a recording, otherwise playback stops."
+                                )
                             } else {
                                 tooltip
                             })
                             .clicked()
                         {
-                            // egui 0.38 (context.rs, `FAKE_PRIMARY_CLICKED`) meldet einen
-                            // Klick auch für Leertaste oder Eingabe auf dem fokussierten
-                            // Knopf und für eine Klick-Anfrage der Bedienungshilfen.
+                            // egui 0.38 (context.rs, `FAKE_PRIMARY_CLICKED`) also reports a
+                            // click for spacebar or input on the focused button and for a
+                            // click request of the operating aids.
                             let source = if ui.input(|input| input.pointer.any_click()) {
                                 "Maus"
                             } else {
@@ -2417,22 +2594,7 @@ impl AudioLibraryApp {
             .rect_filled(rect, 4.0, egui::Color32::from_rgb(20, 20, 20));
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
             ui.centered_and_justified(|ui| {
-                #[cfg(target_os = "windows")]
-                let message = if self.screenshot_path.is_some() {
-                    "Screenshot-Modus: Webplayer nicht gestartet."
-                } else if self.slot.webview.is_some() && (self.selection_open || self.close_prompt)
-                {
-                    // Die Webansicht liegt über allen egui-Fenstern; solange
-                    // ein Dialog offen ist, ist sie deshalb beiseitegelegt.
-                    "Webplayer ausgeblendet, solange das Fenster offen ist."
-                } else {
-                    self.slot
-                        .webview_error
-                        .as_deref()
-                        .unwrap_or("Webplayer wird geladen …")
-                };
-                #[cfg(not(target_os = "windows"))]
-                let message = "Der eingebettete Webplayer ist nur unter Windows verfügbar.";
+                let message = self.webview_placeholder();
                 ui.label(
                     egui::RichText::new(message)
                         .size(22.0)
@@ -2442,23 +2604,57 @@ impl AudioLibraryApp {
         });
     }
 
-    /// Hinweis neben den Navigationsknöpfen, solange die Ansicht zum Stöbern
-    /// statt des Webplayers zu sehen ist.
+    /// Text shown in place of the web player while it is not visible.
+    #[cfg(target_os = "windows")]
+    fn webview_placeholder(&self) -> &str {
+        if self.screenshot_path.is_some() {
+            tr!(
+                "Screenshot-Modus: Webplayer nicht gestartet.",
+                "Screenshot mode: web player not started."
+            )
+        } else if self.slot.webview.is_some() && (self.selection_open || self.close_prompt) {
+            // The web view is above all egui windows; as long as a dialogue is open,
+            // it is therefore set aside.
+            tr!(
+                "Webplayer ausgeblendet, solange das Fenster offen ist.",
+                "Web player hidden while the window is open."
+            )
+        } else {
+            self.slot
+                .webview_error
+                .as_deref()
+                .unwrap_or(tr!("Webplayer wird geladen …", "Loading web player …"))
+        }
+    }
+
+    /// Text shown in place of the web player, which needs Windows.
+    #[cfg(not(target_os = "windows"))]
+    fn webview_placeholder(&self) -> &str {
+        tr!(
+            "Der eingebettete Webplayer ist nur unter Windows verfügbar.",
+            "The embedded web player is only available on Windows."
+        )
+    }
+
+    /// Note next to the navigation buttons, as long as the view is visible for browsing
+    /// instead of the web player.
     #[cfg(target_os = "windows")]
     fn render_browse_hint(&mut self, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         if self.automatic_active() {
             ui.label(
-                egui::RichText::new(
+                egui::RichText::new(tr!(
                     "Aufnahme läuft: Stöbern und Hinzufügen möglich, Abspielen nicht",
-                )
+                    "Recording: browsing and adding possible, playing not"
+                ))
                 .color(level_view::FAULT),
             );
         } else if ui
-            .button("Zum Webplayer")
-            .on_hover_text(
+            .button(tr!("Zum Webplayer", "To the web player"))
+            .on_hover_text(tr!(
                 "Ansicht zum Stöbern schließen; im Webplayer lässt sich wieder abspielen",
-            )
+                "Close the browsing view; the web player can play again"
+            ))
             .clicked()
         {
             self.close_browse_view();
@@ -2484,7 +2680,10 @@ impl AudioLibraryApp {
             };
             app_log::debug(app_log::Area::Webplayer, format!("Navigation: {action}"));
             if let Err(error) = result {
-                self.track_status = format!("Webplayer-Navigation fehlgeschlagen: {error}");
+                self.track_status = trf!(
+                    "Webplayer-Navigation fehlgeschlagen: {error}",
+                    "Web player navigation failed: {error}"
+                );
                 app_log::info(app_log::Area::Webplayer, &self.track_status);
             }
         }
@@ -2514,24 +2713,34 @@ impl AudioLibraryApp {
                     }
                     Err(error) => {
                         self.analysis_started = None;
-                        self.analysis_error =
-                            format!("Analyse konnte nicht gestartet werden: {error}");
+                        self.analysis_error = trf!(
+                            "Analyse konnte nicht gestartet werden: {error}",
+                            "Analysis could not be started: {error}"
+                        );
                         app_log::info(app_log::Area::Recognition, &self.analysis_error);
                     }
                 }
             } else {
                 self.analysis_started = None;
-                self.analysis_error = "Webplayer ist nicht verfügbar.".into();
+                self.analysis_error = tr!(
+                    "Webplayer ist nicht verfügbar.",
+                    "Web player is not available."
+                )
+                .into();
                 app_log::info(app_log::Area::Recognition, &self.analysis_error);
             }
         }
         #[cfg(not(target_os = "windows"))]
         {
-            self.analysis_error = "Webplayer ist nur unter Windows verfügbar.".into();
+            self.analysis_error = tr!(
+                "Webplayer ist nur unter Windows verfügbar.",
+                "Web player is only available on Windows."
+            )
+            .into();
         }
     }
 
-    /// Name der Playlist oder des Albums, unter dem `id` vorgemerkt wurde.
+    /// Name of the playlist or album under which `id` was queued.
     fn task_group(&self, id: &str) -> Option<&str> {
         #[cfg(target_os = "windows")]
         return self.task_playlists.get(id).map(String::as_str);
@@ -2542,35 +2751,45 @@ impl AudioLibraryApp {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Baut eine zusammenhängende egui-Ansicht von oben nach unten; Teilfunktionen müssten nur Zustand durchreichen"
+    )]
     fn render_tasks(&mut self, ui: &mut egui::Ui) {
         #[cfg(target_os = "windows")]
         self.history_covers.poll(ui.ctx());
         #[cfg(target_os = "windows")]
         if let Some(error) = &self.tasks_load_error {
-            ui.heading("Aufnahmen");
+            ui.heading(tr!("Aufnahmen", "Recordings"));
             ui.label(egui::RichText::new(error).color(egui::Color32::LIGHT_RED));
             Self::render_recording_card(ui, &self.recording_card());
             return;
         }
         if self.tasks.is_empty() {
-            // Nach dem letzten Titel ist die Liste leer; seine Pegel bleiben.
+            // After the last track, the list is empty; its signal levels remain.
             #[cfg(target_os = "windows")]
             Self::render_recording_card(ui, &self.recording_card());
             #[cfg(target_os = "windows")]
             {
-                ui.checkbox(&mut self.show_task_diagnostics, "Diagnose anzeigen");
+                ui.checkbox(
+                    &mut self.show_task_diagnostics,
+                    tr!("Diagnose anzeigen", "Show diagnostics"),
+                );
                 if self.show_task_diagnostics {
                     self.render_gap_diagnostics(ui);
                 }
             }
             Self::render_empty_state(
                 ui,
-                "Keine aktiven Aufgaben",
-                "Füge Titel aus dem Webplayer hinzu.",
+                tr!("Keine aktiven Aufgaben", "No active tasks"),
+                tr!(
+                    "Füge Titel aus dem Webplayer hinzu.",
+                    "Add tracks from the web player."
+                ),
             );
             return;
         }
-        ui.heading("Aufnahmen");
+        ui.heading(tr!("Aufnahmen", "Recordings"));
         #[cfg(target_os = "windows")]
         {
             self.render_audio_output_warning(ui);
@@ -2582,13 +2801,19 @@ impl AudioLibraryApp {
             }
             ui.horizontal(|ui| {
                 if self.automatic_active() {
-                    if ui.button("Automatische Aufnahme abbrechen").clicked() {
+                    if ui
+                        .button(tr!(
+                            "Automatische Aufnahme abbrechen",
+                            "Cancel automatic recording"
+                        ))
+                        .clicked()
+                    {
                         self.abort_all_automatic(USER_ABORT);
                     }
                 } else if ui
                     .add_enabled(
                         !self.audio_output_blocks(),
-                        egui::Button::new("Liste abarbeiten"),
+                        egui::Button::new(tr!("Liste abarbeiten", "Work through list")),
                     )
                     .clicked()
                 {
@@ -2606,7 +2831,12 @@ impl AudioLibraryApp {
                     .tasks
                     .iter()
                     .any(|track| self.task_outputs.contains_key(&track.id))
-                && ui.button("Aufgenommene Titel erneut vormerken").clicked()
+                && ui
+                    .button(tr!(
+                        "Aufgenommene Titel erneut vormerken",
+                        "Queue recorded tracks again"
+                    ))
+                    .clicked()
             {
                 self.retry_unverified_tasks();
             }
@@ -2616,11 +2846,15 @@ impl AudioLibraryApp {
                 .any(|track| self.task_output_notes.contains_key(&track.id))
             {
                 ui.label(
-                    egui::RichText::new(format!(
-                        "„{GAP_LABEL}“: Die Datei ist gespeichert, enthält aber eine Lücke \
+                    egui::RichText::new(trf!(
+                        "„{}“: Die Datei ist gespeichert, enthält aber eine Lücke \
                          (kurz mit Stille aufgefüllt). Solche Titel bleiben zur Prüfung hier und \
                          kommen nicht in den Verlauf. Einzelheiten beim Überfahren; \
-                         „Zurücksetzen“ und neu aufnehmen ergibt eine neue Datei."
+                         „Zurücksetzen“ und neu aufnehmen ergibt eine neue Datei.",
+                        "“{}”: The file is saved but contains a gap (briefly filled with \
+                         silence). Such tracks stay here for checking and do not go to the \
+                         history. Details on hover; “Reset” and recording again gives a new file.",
+                        gap_label()
                     ))
                     .color(MUTED),
                 );
@@ -2629,9 +2863,12 @@ impl AudioLibraryApp {
         if !self.track_status.is_empty() {
             ui.label(&self.track_status);
         }
-        // Beobachtungen des Webplayers und Rückrechnungen sind Diagnosen;
-        // sie erscheinen nur auf Wunsch.
-        ui.checkbox(&mut self.show_task_diagnostics, "Diagnose anzeigen");
+        // Web player observations and back calculations are diagnoses; they only appear on
+        // request.
+        ui.checkbox(
+            &mut self.show_task_diagnostics,
+            tr!("Diagnose anzeigen", "Show diagnostics"),
+        );
         if self.show_task_diagnostics {
             #[cfg(target_os = "windows")]
             self.render_gap_diagnostics(ui);
@@ -2653,8 +2890,8 @@ impl AudioLibraryApp {
         let mut remove: Option<Vec<String>> = None;
         #[cfg(target_os = "windows")]
         let mut cancel: Option<String> = None;
-        // Ohne laufende Aufnahme lassen sich alle Titel bearbeiten, während
-        // einer Aufnahme alle außer dem laufenden.
+        // Without ongoing recording, all tracks can be edited, while one recording all but
+        // the current one.
         #[cfg(target_os = "windows")]
         let idle = !self.automatic_active();
         #[cfg(target_os = "windows")]
@@ -2663,7 +2900,7 @@ impl AudioLibraryApp {
         let mut pause: Option<String> = None;
         #[cfg(target_os = "windows")]
         let mut pause_selection: Option<(Vec<String>, bool)> = None;
-        // Titel, der gerade aufgenommen wird.
+        // Track that is currently being recorded.
         #[cfg(target_os = "windows")]
         let running: Vec<String> = self
             .slot
@@ -2688,7 +2925,7 @@ impl AudioLibraryApp {
         self.task_errors
             .retain(|id, _| tasks.iter().any(|track| &track.id == id));
         let selected = self.task_selection.len();
-        // Fortschritt der Zeile, deren Titel gerade aufgenommen wird.
+        // Progress of the line whose track is currently being recorded.
         #[cfg(target_os = "windows")]
         let recorded: Vec<(String, f64, f64)> =
             self.slot.recorded_track_progress().into_iter().collect();
@@ -2698,26 +2935,26 @@ impl AudioLibraryApp {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(250));
         }
-        // Bei schmalem Fenster rutschen die hinteren Knöpfe in die nächste Zeile.
+        // With a narrow window, the rear buttons slide into the next line.
         ui.horizontal_wrapped(|ui| {
             let mut all = !editable.is_empty() && selected == editable.len();
             if ui
                 .add_enabled(
                     !editable.is_empty(),
-                    egui::Checkbox::new(&mut all, "Alle auswählen"),
+                    egui::Checkbox::new(&mut all, tr!("Alle auswählen", "Select all")),
                 )
                 .changed()
             {
                 self.task_selection = if all {
                     editable.iter().cloned().collect()
                 } else {
-                    Default::default()
+                    std::collections::HashSet::new()
                 };
             }
             if ui
                 .add_enabled(
                     selected > 0,
-                    egui::Button::new(format!("Auswahl entfernen ({selected})")),
+                    egui::Button::new(trf!("Auswahl entfernen ({selected})", "Remove selection ({selected})")),
                 )
                 .clicked()
             {
@@ -2732,17 +2969,23 @@ impl AudioLibraryApp {
             #[cfg(target_os = "windows")]
             for (label, hint, pausing) in [
                 (
-                    "Auswahl pausieren",
-                    "Die automatische Aufnahme überspringt die ausgewählten Titel, bis sie fortgesetzt werden",
+                    tr!("Auswahl pausieren", "Pause selection"),
+                    tr!(
+                        "Die automatische Aufnahme überspringt die ausgewählten Titel, bis sie fortgesetzt werden",
+                        "Automatic recording skips the selected tracks until they are resumed"
+                    ),
                     true,
                 ),
                 (
-                    "Auswahl fortsetzen",
-                    "Die automatische Aufnahme nimmt die ausgewählten pausierten Titel wieder auf",
+                    tr!("Auswahl fortsetzen", "Resume selection"),
+                    tr!(
+                        "Die automatische Aufnahme nimmt die ausgewählten pausierten Titel wieder auf",
+                        "Automatic recording takes up the selected paused tracks again"
+                    ),
                     false,
                 ),
             ] {
-                // Die Zahl nennt nur die Titel, an denen sich etwas ändert.
+                // The number only mentions the track on which something changes.
                 let ids = self.pause_changes(&self.task_selection, pausing);
                 if ui
                     .add_enabled(
@@ -2757,9 +3000,9 @@ impl AudioLibraryApp {
                 }
             }
             let everything = if idle {
-                "Alle entfernen"
+                tr!("Alle entfernen", "Remove all")
             } else {
-                "Alle anderen entfernen"
+                tr!("Alle anderen entfernen", "Remove all others")
             };
             if ui
                 .add_enabled(!editable.is_empty(), egui::Button::new(everything))
@@ -2768,8 +3011,8 @@ impl AudioLibraryApp {
                 remove = Some(editable.clone());
             }
         });
-        // Titel derselben Playlist oder desselben Albums stehen unter einer
-        // gemeinsamen Überschrift; ohne jede Zuordnung gibt es keine.
+        // Tracks of the same playlist or album are under a common heading; without any
+        // assignment, there is none.
         let grouped = self
             .tasks
             .iter()
@@ -2779,8 +3022,8 @@ impl AudioLibraryApp {
         let mut start_group: Option<Option<String>> = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             let mut previous_group: Option<Option<String>> = None;
-            // Nummer je Gruppe in der Reihenfolge der Liste; ohne Gruppen
-            // zählt die ganze Liste durch.
+            // Number per group in the order of the list; excluding groups, count through the
+            // whole list.
             let mut numbers: std::collections::HashMap<Option<String>, usize> =
                 std::collections::HashMap::new();
             for track in &self.tasks {
@@ -2801,7 +3044,9 @@ impl AudioLibraryApp {
                         .count();
                     let label = format!(
                         "{} ({count})",
-                        group.as_deref().unwrap_or("Ohne Album oder Playlist")
+                        group
+                            .as_deref()
+                            .unwrap_or(tr!("Ohne Album oder Playlist", "Without album or playlist"))
                     );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -2821,13 +3066,13 @@ impl AudioLibraryApp {
                                     && !self.task_paused.contains(&other.id)
                             });
                             let hint = if !idle {
-                                "Während der automatischen Aufnahme nicht möglich"
+                                tr!("Während der automatischen Aufnahme nicht möglich", "Not possible during automatic recording")
                             } else if open {
-                                "Die offenen Titel dieser Gruppe nacheinander aufnehmen"
+                                tr!("Die offenen Titel dieser Gruppe nacheinander aufnehmen", "Record the open tracks of this group one after another")
                             } else {
-                                "Keine offenen Titel in dieser Gruppe"
+                                tr!("Keine offenen Titel in dieser Gruppe", "No open tracks in this group")
                             };
-                            let hint = format!("Gruppe aufnehmen\n{hint}");
+                            let hint = trf!("Gruppe aufnehmen\n{hint}", "Record group\n{hint}");
                             if ui
                                 .add_enabled(can_record && open, TaskAction::Record.button(ui))
                                 .on_hover_text(&hint)
@@ -2839,8 +3084,7 @@ impl AudioLibraryApp {
                         }
                     });
                 }
-                // Der laufende Titel bleibt sichtbar, damit sein Fortschritt
-                // nicht verschwindet.
+                // The running track remains visible so that its progress does not disappear.
                 if collapsed && !running.contains(&track.id) {
                     continue;
                 }
@@ -2866,8 +3110,8 @@ impl AudioLibraryApp {
                             self.task_selection.remove(&track.id);
                         }
                     }
-                    // Feste Breite, damit die Knöpfe auch bei zweistelligen
-                    // Nummern untereinander stehen.
+                    // Fixed width, so that the buttons are also standing with two-digit
+                    // numbers among each other.
                     ui.add_sized(
                         [32.0, ui.spacing().interact_size.y],
                         egui::Label::new(egui::RichText::new(format!("{number}.")).color(MUTED)),
@@ -2875,13 +3119,13 @@ impl AudioLibraryApp {
                     #[cfg(target_os = "windows")]
                     {
                         let hint = TaskAction::Record.hint(if output.is_some() {
-                            "Bereits aufgenommen"
+                            tr!("Bereits aufgenommen", "Already recorded")
                         } else if !idle {
-                            "Während der automatischen Aufnahme nicht möglich"
+                            tr!("Während der automatischen Aufnahme nicht möglich", "Not possible during automatic recording")
                         } else if !can_record {
-                            NO_AUDIO_OUTPUT
+                            no_audio_output()
                         } else {
-                            "Diesen Titel jetzt aufnehmen"
+                            tr!("Diesen Titel jetzt aufnehmen", "Record this track now")
                         });
                         if ui
                             .add_enabled(
@@ -2897,25 +3141,25 @@ impl AudioLibraryApp {
                     }
                     #[cfg(target_os = "windows")]
                     {
-                        // Das Symbol zeigt den Zustand des Titels, der
-                        // Tooltip, was ein Klick bewirkt.
+                        // The icon shows the state of the track, the tooltip, which causes a
+                        // click.
                         let paused = self.task_paused.contains(&track.id);
                         let (action, detail) = if paused {
                             (
                                 TaskAction::Paused,
-                                "Wird nicht aufgenommen. Klick: fortsetzen, die automatische Aufnahme nimmt ihn wieder auf",
+                                tr!("Wird nicht aufgenommen. Klick: fortsetzen, die automatische Aufnahme nimmt ihn wieder auf", "Not recorded. Click: resume, automatic recording takes it up again"),
                             )
                         } else if !removable {
                             (
                                 TaskAction::Queued,
-                                "Wird gerade aufgenommen und lässt sich nicht pausieren",
+                                tr!("Wird gerade aufgenommen und lässt sich nicht pausieren", "Being recorded and cannot be paused"),
                             )
                         } else if output.is_some() {
-                            (TaskAction::Queued, "Bereits aufgenommen")
+                            (TaskAction::Queued, tr!("Bereits aufgenommen", "Already recorded"))
                         } else {
                             (
                                 TaskAction::Queued,
-                                "Wird aufgenommen. Klick: pausieren, er wird übersprungen, bis er fortgesetzt wird",
+                                tr!("Wird aufgenommen. Klick: pausieren, er wird übersprungen, bis er fortgesetzt wird", "Will be recorded. Click: pause, it is skipped until resumed"),
                             )
                         };
                         let hint = action.hint(detail);
@@ -2945,13 +3189,13 @@ impl AudioLibraryApp {
                             TaskAction::Reset
                         };
                         let hint = action.hint(if recording && saving {
-                            "Die Aufnahme wird gerade gespeichert"
+                            tr!("Die Aufnahme wird gerade gespeichert", "The recording is being saved")
                         } else if recording {
-                            "Angefangene Aufnahme löschen und diesen Titel sofort neu aufnehmen"
+                            tr!("Angefangene Aufnahme löschen und diesen Titel sofort neu aufnehmen", "Delete the started recording and record this track again now")
                         } else if resettable {
-                            "Wieder auf „Vorgemerkt“ setzen; vorhandene Dateien bleiben erhalten"
+                            tr!("Wieder auf „Vorgemerkt“ setzen; vorhandene Dateien bleiben erhalten", "Set back to “Queued”; existing files are kept")
                         } else {
-                            "Die Aufgabe ist bereits vorgemerkt"
+                            tr!("Die Aufgabe ist bereits vorgemerkt", "The task is already queued")
                         });
                         if ui
                             .add_enabled(
@@ -2969,18 +3213,18 @@ impl AudioLibraryApp {
                             }
                         }
                     }
-                    // Der laufende Titel lässt sich abbrechen, solange seine
-                    // Aufnahme nicht schon gespeichert wird.
+                    // The running track can be canceled as long as its recording is not
+                    // already saved.
                     #[cfg(target_os = "windows")]
                     let cancellable = !removable && self.slot.conversion.is_none();
                     #[cfg(not(target_os = "windows"))]
                     let cancellable = false;
                     let hint = TaskAction::Remove.hint(if removable {
-                        "Aufgabe aus der Liste nehmen; Dateien bleiben erhalten"
+                        tr!("Aufgabe aus der Liste nehmen; Dateien bleiben erhalten", "Take the task off the list; files are kept")
                     } else if cancellable {
-                        "Aufnahme dieses Titels abbrechen; die angefangene Datei wird gelöscht, danach folgt der nächste Titel"
+                        tr!("Aufnahme dieses Titels abbrechen; die angefangene Datei wird gelöscht, danach folgt der nächste Titel", "Cancel recording this track; the started file is deleted, then the next track follows")
                     } else {
-                        "Die Aufnahme wird gerade gespeichert und lässt sich nicht mehr abbrechen"
+                        tr!("Die Aufnahme wird gerade gespeichert und lässt sich nicht mehr abbrechen", "The recording is being saved and can no longer be cancelled")
                     });
                     if ui
                         .add_enabled(removable || cancellable, TaskAction::Remove.button(ui))
@@ -3011,14 +3255,18 @@ impl AudioLibraryApp {
                     #[cfg(target_os = "windows")]
                     let diagnosis =
                         diagnosis.map(|abort| (abort.summary(), abort.details(&track.id)));
+                    #[cfg(target_os = "windows")]
+                    let diagnosis = diagnosis
+                        .as_ref()
+                        .map(|(summary, details)| (*summary, details.as_str()));
                     #[cfg(not(target_os = "windows"))]
                     let diagnosis = None;
                     #[cfg(target_os = "windows")]
                     let length = self.task_durations.get(&track.id).copied();
                     #[cfg(not(target_os = "windows"))]
                     let length = None;
-                    // Pausiert wird wie ein Zustand angezeigt, solange nichts
-                    // Wichtigeres (Aufnahme, Ausgabe, Fehler) ansteht.
+                    // Pauses are displayed like a state as long as nothing more important
+                    // (recording, output, error) is pending.
                     #[cfg(target_os = "windows")]
                     let error = error.or_else(|| {
                         (self.task_paused.contains(&track.id) && output.is_none()).then_some(PAUSED)
@@ -3098,8 +3346,8 @@ impl AudioLibraryApp {
             self.cancel_request = Some(id);
         }
         if let Some(ids) = remove {
-            // Mehrere Aufgaben oder eine mit vorhandener Ausgabe gehen über
-            // den Dialog; eine einzelne vorgemerkte Aufgabe wird direkt entfernt.
+            // Multiple tasks or one with an existing output go through the dialog; a single
+            // queued task is removed directly.
             #[cfg(target_os = "windows")]
             if ids.len() > 1 || ids.iter().any(|id| self.task_outputs.contains_key(id)) {
                 self.delete_request = Some(DeleteRequest::Tasks(ids));
@@ -3109,9 +3357,9 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Nimmt Titel aus der Aufgabenliste. Bereits erzeugte Ausgabedateien
-    /// werden nur mit `with_audio` gelöscht, sonst verfällt nur ihr Status.
-    /// Lässt sich eine Datei nicht löschen, bleibt ihre Aufgabe bestehen.
+    /// Takes track from the task list. Already created output files are only deleted with
+    /// `with_audio`, otherwise only their status expires. If a file cannot be deleted, its
+    /// task remains.
     #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
     fn remove_tasks(&mut self, ids: &[String], with_audio: bool) {
         #[cfg(target_os = "windows")]
@@ -3133,15 +3381,18 @@ impl AudioLibraryApp {
             .collect();
         #[allow(unused_mut)]
         let mut notes: Vec<String> = Vec::new();
-        // Der laufende Titel bleibt; alle anderen lassen sich entfernen.
+        // The running track remains; all others can be removed.
         let kept_running = running.as_ref().is_some_and(|id| ids.contains(id));
         if kept_running {
-            notes.push("der laufende Titel bleibt".into());
+            notes.push(tr!("der laufende Titel bleibt", "the running track stays").into());
         }
         if targets.is_empty() {
             if kept_running {
-                self.track_status =
-                    "Der gerade aufgenommene Titel kann nicht entfernt werden.".into();
+                self.track_status = tr!(
+                    "Der gerade aufgenommene Titel kann nicht entfernt werden.",
+                    "The track being recorded cannot be removed."
+                )
+                .into();
                 #[cfg(target_os = "windows")]
                 app_log::info(app_log::Area::Tasks, &self.track_status);
             }
@@ -3172,13 +3423,19 @@ impl AudioLibraryApp {
                 }
             }
             targets.retain(|id| !failed.contains(id));
-            notes.push(format!("{deleted} Audiodatei(en) gelöscht"));
+            notes.push(trf!(
+                "{deleted} Audiodatei(en) gelöscht",
+                "{deleted} audio file(s) deleted"
+            ));
             if missing > 0 {
-                notes.push(format!("{missing} war(en) nicht mehr vorhanden"));
+                notes.push(trf!(
+                    "{missing} war(en) nicht mehr vorhanden",
+                    "{missing} no longer existed"
+                ));
             }
             if !failed.is_empty() {
-                notes.push(format!(
-                    "{} Aufgabe(n) bleiben, weil ihre Audiodatei nicht gelöscht werden konnte (siehe Protokoll)",
+                notes.push(trf!(
+                    "{} Aufgabe(n) bleiben, weil ihre Audiodatei nicht gelöscht werden konnte (siehe Protokoll)", "{} task(s) remain because their audio file could not be deleted (see log)",
                     failed.len()
                 ));
             }
@@ -3194,7 +3451,7 @@ impl AudioLibraryApp {
             }
         };
         let removed_ids = targets;
-        let mut status = format!("{removed} Aufgabe(n) entfernt");
+        let mut status = trf!("{removed} Aufgabe(n) entfernt", "{removed} task(s) removed");
         for note in notes {
             status.push_str(", ");
             status.push_str(&note);
@@ -3208,10 +3465,9 @@ impl AudioLibraryApp {
         );
     }
 
-    /// Nimmt `targets` mit allen zugehörigen Angaben (Ausgabe, Laufzeit,
-    /// Playlist, Tags, Cover, Pause) aus der Aufgabenliste und speichert sie.
-    /// Liefert die Zahl der entfernten Aufgaben oder den Grund, warum die
-    /// Liste nicht gespeichert werden konnte; dann bleibt alles unverändert.
+    /// Takes `targets` with all related information (output, runtime, playlist, tags, cover,
+    /// break) from the task list and saves it. Provides the number of removed tasks or the
+    /// reason why the list could not be saved; then everything remains unchanged.
     fn drop_tasks(&mut self, targets: &[String]) -> Result<usize, String> {
         let updated: Vec<tracks::Track> = self
             .tasks
@@ -3223,8 +3479,9 @@ impl AudioLibraryApp {
         #[cfg(target_os = "windows")]
         {
             if let Err(error) = task_store::save(&updated) {
-                return Err(format!(
-                    "Aufgabenliste konnte nicht gespeichert werden: {error}"
+                return Err(trf!(
+                    "Aufgabenliste konnte nicht gespeichert werden: {error}",
+                    "Task list could not be saved: {error}"
                 ));
             }
             if targets.iter().any(|id| self.task_outputs.contains_key(id)) {
@@ -3233,7 +3490,13 @@ impl AudioLibraryApp {
                 let saved = self
                     .task_outputs_path
                     .as_ref()
-                    .ok_or_else(|| "Aufgabenstatus ist nicht verfügbar".to_owned())
+                    .ok_or_else(|| {
+                        tr!(
+                            "Aufgabenstatus ist nicht verfügbar",
+                            "Task status is not available"
+                        )
+                        .to_owned()
+                    })
                     .and_then(|path| {
                         task_store::save_outputs(path, &outputs).map_err(|error| error.to_string())
                     });
@@ -3241,7 +3504,10 @@ impl AudioLibraryApp {
                     Ok(()) => self.task_outputs = outputs,
                     Err(error) => app_log::info(
                         app_log::Area::Tasks,
-                        format!("Aufgabenstatus konnte nicht gespeichert werden: {error}"),
+                        trf!(
+                            "Aufgabenstatus konnte nicht gespeichert werden: {error}",
+                            "Task status could not be saved: {error}"
+                        ),
                     ),
                 }
             }
@@ -3298,13 +3564,16 @@ impl AudioLibraryApp {
         Ok(removed)
     }
 
-    /// Zeichnet eine Aufgabenzeile. Hinter dem Titel steht in Klammern die
-    /// bekannte Laufzeit (`length`, Sekunden). `progress` (Abspielposition und
-    /// Dauer) füllt den Zeilengrund von links grün, solange der Titel gerade
-    /// aufgenommen wird; dann stehen beide Zeiten in der Klammer. Der dritte
-    /// Wert ist der Hinweis zu Lücken, die die laufende Aufnahme schon
-    /// gemeldet hat. Rechts steht „Aufgenommen“ (Ausgabe vorhanden),
-    /// „Fehler“, der Abbruchgrund oder „Vorgemerkt“.
+    /// Draws a task row. Behind the track is the known running time (`length`, seconds) in
+    /// brackets. `progress` (playback position and duration) fills the line bottom from left
+    /// green as long as the track is recorded; then both times are in the bracket. The third
+    /// value is the indication of gaps that the current recording has already reported. On
+    /// the right is "Recorded" (issue available), "Error", the reason for discontinuation or
+    /// "Noted".
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Baut eine zusammenhängende egui-Ansicht von oben nach unten; Teilfunktionen müssten nur Zustand durchreichen"
+    )]
     fn render_task_row(
         ui: &mut egui::Ui,
         track: &tracks::Track,
@@ -3312,27 +3581,28 @@ impl AudioLibraryApp {
         about: (Option<f64>, Option<&str>),
         progress: Option<(f64, f64, Option<&str>)>,
         error: Option<&str>,
-        diagnosis: Option<(&str, String)>,
+        diagnosis: Option<(&str, &str)>,
     ) -> egui::Response {
         let live_gap = progress.and_then(|(_, _, gap)| gap);
-        // Zeit und Pegel des laufenden Titels stehen in der Aufnahme-Karte;
-        // die Tabelle nennt nur die Dauer.
+        // The time and signal level of the running track are in the recording card; the
+        // table only mentions the duration.
         let (length, details) = about;
         let length = progress.map(|(_, duration, _)| duration).or(length);
-        let progress = progress.map(|(position, duration, _)| (position / duration) as f32);
-        // Der Grund wird nach dem Inhalt gesetzt, liegt aber dahinter.
+        let progress =
+            progress.map(|(position, duration, _)| numeric::f32_from_f64(position / duration));
+        // The reason is set according to the content, but lies behind it.
         let background = ui.painter().add(egui::Shape::Noop);
         let response = egui::Frame::default()
             .corner_radius(7)
             .inner_margin(egui::Margin::symmetric(12, 5))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                // Die Zeile steht in der Aufgabenliste in einer waagerechten
-                // Anordnung; der Inhalt bekommt deshalb eine eigene Zeile.
+                // The line is in the task list in a horizontal arrangement; the content
+                // therefore gets its own line.
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
                         let spacing = ui.spacing().item_spacing.x;
-                        // Abbruchgründe sind länger als die übrigen Zustände.
+                        // Reasons for termination are longer than the other conditions.
                         let wide = (progress.is_some() && live_gap.is_some())
                             || (progress.is_none()
                                 && output.is_none()
@@ -3348,9 +3618,9 @@ impl AudioLibraryApp {
                             - status_width
                             - duration_width)
                             .max(0.0);
-                        // Titel linksbündig, beim laufenden Titel mit rotem
-                        // Aufnahmepunkt davor. Der Hinweistext zeigt den vollen
-                        // Titel, falls er abgeschnitten ist.
+                        // Track left flush, with the current track with red recording point
+                        // in front of it. The clue text shows the full track if it is cut
+                        // off.
                         ui.allocate_ui_with_layout(
                             egui::vec2(title_width, 28.0),
                             egui::Layout::left_to_right(egui::Align::Center),
@@ -3363,8 +3633,8 @@ impl AudioLibraryApp {
                                     );
                                     ui.painter().circle_filled(dot.center(), 4.0, RECORDING_DOT);
                                 }
-                                // Titel kräftig, Künstler, Album und Jahr gedämpft
-                                // dahinter; gekürzt wird am Ende.
+                                // Track strong, artist, album and year muted behind it;
+                                // shortened at the end.
                                 let body = egui::TextStyle::Body.resolve(ui.style());
                                 let mut text = egui::text::LayoutJob::default();
                                 text.append(
@@ -3405,8 +3675,8 @@ impl AudioLibraryApp {
                         let (label, hint) = match (progress, output, error) {
                             (Some(fraction), _, _) => match live_gap {
                                 Some(text) => (
-                                    egui::RichText::new(format!(
-                                        "Aufnahme {:.0} % · Lücke",
+                                    egui::RichText::new(trf!(
+                                        "Aufnahme {:.0} % · Lücke", "Recording {:.0} % · gap",
                                         fraction * 100.0
                                     ))
                                     .strong()
@@ -3414,8 +3684,8 @@ impl AudioLibraryApp {
                                     Some(text.to_owned()),
                                 ),
                                 None => (
-                                    egui::RichText::new(format!(
-                                        "Aufnahme {:.0} %",
+                                    egui::RichText::new(trf!(
+                                        "Aufnahme {:.0} %", "Recording {:.0} %",
                                         fraction * 100.0
                                     ))
                                     .strong(),
@@ -3423,35 +3693,39 @@ impl AudioLibraryApp {
                                 ),
                             },
                             (None, Some((path, Some(note))), _) => (
-                                egui::RichText::new(GAP_LABEL)
+                                egui::RichText::new(gap_label())
                                     .color(egui::Color32::from_rgb(245, 181, 109)),
-                                Some(format!("{note}\nAusgabe: {}", path.display())),
+                                Some(trf!(
+                                    "{note}\nAusgabe: {}",
+                                    "{note}\nOutput: {}",
+                                    path.display()
+                                )),
                             ),
                             (None, Some((path, None)), _) => (
-                                egui::RichText::new("Aufgenommen").color(TASK_DONE),
-                                Some(format!(
-                                    "Ausgabe: {}\nNicht in den Verlauf übernommen; den Grund nennt das Protokoll unter „Ausgabe nicht abgeschlossen“.",
+                                egui::RichText::new(tr!("Aufgenommen", "Recorded")).color(TASK_DONE),
+                                Some(trf!(
+                                    "Ausgabe: {}\nNicht in den Verlauf übernommen; den Grund nennt das Protokoll unter „Ausgabe nicht abgeschlossen“.", "Output: {}\nNot added to the history; the log gives the reason under “Ausgabe nicht abgeschlossen”.",
                                     path.display()
                                 )),
                             ),
                             (None, None, Some(USER_ABORT)) => {
-                                (egui::RichText::new(USER_ABORT).color(MUTED), None)
+                                (egui::RichText::new(tr!("Vom Benutzer abgebrochen", "Cancelled by user")).color(MUTED), None)
                             }
                             (None, None, Some(PAUSED)) => (
-                                egui::RichText::new(PAUSED)
+                                egui::RichText::new(tr!("Pausiert", "Paused"))
                                     .color(egui::Color32::from_rgb(245, 181, 109)),
-                                Some("Wird bei der automatischen Aufnahme übersprungen".to_owned()),
+                                Some(tr!("Wird bei der automatischen Aufnahme übersprungen", "Skipped by automatic recording").to_owned()),
                             ),
                             (None, None, Some(reason)) => (
-                                egui::RichText::new("Fehler").color(egui::Color32::LIGHT_RED),
+                                egui::RichText::new(tr!("Fehler", "Error")).color(egui::Color32::LIGHT_RED),
                                 Some(reason.to_owned()),
                             ),
-                            (None, None, None) => match &diagnosis {
+                            (None, None, None) => match diagnosis {
                                 Some((reason, details)) => (
-                                    egui::RichText::new(*reason).color(egui::Color32::LIGHT_RED),
-                                    Some(details.clone()),
+                                    egui::RichText::new(reason).color(egui::Color32::LIGHT_RED),
+                                    Some(details.to_owned()),
                                 ),
-                                None => (egui::RichText::new("Vorgemerkt").color(MUTED), None),
+                                None => (egui::RichText::new(tr!("Vorgemerkt", "Queued")).color(MUTED), None),
                             },
                         };
                         let response = ui.add_sized(
@@ -3468,8 +3742,8 @@ impl AudioLibraryApp {
             })
             .response;
         let rect = response.rect;
-        // Alle Zeilen haben denselben Grund; den laufenden Titel markiert
-        // ein feiner grüner Rahmen. Den Fortschritt zeigt die Aufnahme-Karte.
+        // All lines have the same reason; the running track is marked by a fine green frame.
+        // The progress is shown by the recording card.
         let mut shapes = vec![egui::Shape::rect_filled(rect, 7, SURFACE)];
         if progress.is_some() {
             shapes.push(egui::Shape::rect_stroke(
@@ -3483,21 +3757,28 @@ impl AudioLibraryApp {
         response
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Baut eine zusammenhängende egui-Ansicht von oben nach unten; Teilfunktionen müssten nur Zustand durchreichen"
+    )]
     fn render_history(&mut self, ui: &mut egui::Ui) {
         #[cfg(target_os = "windows")]
         {
             if let Some(error) = &self.history_error {
-                ui.heading("Verlauf");
+                ui.heading(tr!("Verlauf", "History"));
                 ui.label(egui::RichText::new(error).color(egui::Color32::LIGHT_RED));
                 return;
             }
             if !self.history.is_empty() {
                 self.history_covers.poll(ui.ctx());
-                ui.heading("Verlauf");
+                ui.heading(tr!("Verlauf", "History"));
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Abgeschlossene Aufnahmen").color(MUTED));
+                    ui.label(
+                        egui::RichText::new(tr!("Abgeschlossene Aufnahmen", "Finished recordings"))
+                            .color(MUTED),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Verlauf leeren").clicked() {
+                        if ui.button(tr!("Verlauf leeren", "Clear history")).clicked() {
                             self.delete_request = Some(DeleteRequest::History);
                         }
                     });
@@ -3518,8 +3799,7 @@ impl AudioLibraryApp {
                     .ok()
                     .and_then(|now| output_folder::local_time(now.as_secs()).ok());
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    // Der Verlauf ist neu nach alt sortiert; eine Überschrift
-                    // beginnt jeden Tag.
+                    // Group history by day, newest first.
                     let mut shown_day = None;
                     for entry in &self.history {
                         let name = entry
@@ -3533,7 +3813,7 @@ impl AudioLibraryApp {
                             entry.album.as_deref(),
                             entry.year.as_deref(),
                         );
-                        // Gesucht wird auch nach Künstler, Album und Jahr.
+                        // We are also looking for artists, album and year.
                         if !title.to_lowercase().contains(&query)
                             && !name.to_lowercase().contains(&query)
                             && !about
@@ -3543,8 +3823,8 @@ impl AudioLibraryApp {
                             continue;
                         }
                         count += 1;
-                        // Angezeigt wird der Start des Auftrags; ältere Einträge
-                        // kennen nur das Ende.
+                        // The start of the order is displayed; older entries only know the
+                        // end.
                         let started = entry.started_unix_seconds;
                         let when = output_folder::local_time(
                             started.unwrap_or(entry.completed_unix_seconds),
@@ -3576,7 +3856,7 @@ impl AudioLibraryApp {
                                 let side = egui::vec2(HISTORY_COVER, HISTORY_COVER);
                                 let (rect, _) =
                                     ui.allocate_exact_size(side, egui::Sense::hover());
-                                // Gelesen werden nur Dateien sichtbarer Einträge.
+                                // Only files of visible entries are read.
                                 if ui.is_rect_visible(rect) {
                                     let cover = self.history_covers.get(ui.ctx(), &entry.path);
                                     paint_cover(ui, rect, cover);
@@ -3588,7 +3868,7 @@ impl AudioLibraryApp {
                                     |time| {
                                         format!(
                                             "{}{:02}:{:02}:{:02}",
-                                            if started.is_some() { "" } else { "Ende " },
+                                            if started.is_some() { "" } else { tr!("Ende ", "End ") },
                                             time.hour,
                                             time.minute,
                                             time.second
@@ -3603,11 +3883,10 @@ impl AudioLibraryApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.button("Entfernen").clicked() {
+                                        if ui.button(tr!("Entfernen", "Remove")).clicked() {
                                             remove = Some(entry.file.clone());
                                         }
-                                        // Abspielen nur, solange die Datei
-                                        // noch auf der Platte liegt.
+                                        // Play only as long as the file is still on the disk.
                                         let present = match self.history_files.get(&entry.path) {
                                             Some((present, at))
                                                 if checked_at.duration_since(*at)
@@ -3628,21 +3907,21 @@ impl AudioLibraryApp {
                                             && ui
                                                 .add(TaskAction::Play.button(ui))
                                                 .on_hover_text(TaskAction::Play.hint(
-                                                    "Im Standardplayer von Windows öffnen",
+                                                    tr!("Im Standardplayer von Windows öffnen", "Open in the Windows default player"),
                                                 ))
                                                 .clicked()
                                         {
                                             play = Some(entry.path.clone());
                                         }
                                         let hint = if entry.track_id.is_some() {
-                                            "Wieder in die Aufgabenliste übernehmen; die Audiodatei bleibt erhalten"
+                                            tr!("Wieder in die Aufgabenliste übernehmen; die Audiodatei bleibt erhalten", "Put back into the task list; the audio file is kept")
                                         } else {
-                                            "Nur Aufnahmen aus der Aufgabenliste lassen sich zurücksetzen"
+                                            tr!("Nur Aufnahmen aus der Aufgabenliste lassen sich zurücksetzen", "Only recordings from the task list can be reset")
                                         };
                                         if ui
                                             .add_enabled(
                                                 entry.track_id.is_some(),
-                                                egui::Button::new("Zurücksetzen"),
+                                                egui::Button::new(tr!("Zurücksetzen", "Reset")),
                                             )
                                             .on_hover_text(hint)
                                             .on_disabled_hover_text(hint)
@@ -3655,8 +3934,8 @@ impl AudioLibraryApp {
                             });
                             ui.label(entry.path.display().to_string());
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "{} · {} Hz · {} Kanäle · {:.1} s",
+                                egui::RichText::new(trf!(
+                                    "{} · {} Hz · {} Kanäle · {:.1} s", "{} · {} Hz · {} channels · {:.1} s",
                                     entry
                                         .path
                                         .extension()
@@ -3665,19 +3944,19 @@ impl AudioLibraryApp {
                                         .to_uppercase(),
                                     entry.sample_rate,
                                     entry.channels,
-                                    entry.frames as f64 / f64::from(entry.sample_rate)
+                                    numeric::f64_from_u64(entry.frames)
+                                        / f64::from(entry.sample_rate)
                                 ))
                                 .color(MUTED),
                             );
                                 });
                             });
-                            // Technische Hinweise stehen im Aufnahmeprotokoll,
-                            // nicht im Verlauf.
+                            // Technical notes are in the recording log, not in the history.
                         });
                     }
                 });
                 if count == 0 {
-                    ui.label("Keine passenden Aufnahmen.");
+                    ui.label(tr!("Keine passenden Aufnahmen.", "No matching recordings."));
                 }
                 if let Some(day) = toggle_day {
                     if !self.collapsed_history_days.remove(&day) {
@@ -3694,8 +3973,11 @@ impl AudioLibraryApp {
                             format!("Im Standardplayer geöffnet: {}", path.display()),
                         ),
                         Err(error) => {
-                            self.history_status =
-                                format!("„{}“ ließ sich nicht abspielen: {error}", path.display());
+                            self.history_status = trf!(
+                                "„{}“ ließ sich nicht abspielen: {error}",
+                                "“{}” could not be played: {error}",
+                                path.display()
+                            );
                             app_log::info(app_log::Area::History, &self.history_status);
                         }
                     }
@@ -3708,9 +3990,100 @@ impl AudioLibraryApp {
         }
         Self::render_empty_state(
             ui,
-            "Noch kein Verlauf",
-            "Abgeschlossene Vorgänge werden hier angezeigt.",
+            tr!("Noch kein Verlauf", "No history yet"),
+            tr!(
+                "Abgeschlossene Vorgänge werden hier angezeigt.",
+                "Finished tasks are shown here."
+            ),
         );
+    }
+
+    fn render_tag_editor(&mut self, ui: &mut egui::Ui) {
+        #[cfg(target_os = "windows")]
+        {
+            let recording = self.automatic_active() || self.slot.busy();
+            // While a recording is captured or converted, its target names are taken.
+            let reserved: Vec<PathBuf> = self
+                .slot
+                .output_target
+                .as_ref()
+                .filter(|_| self.slot.busy())
+                .map(|target| vec![target.with_extension("wav"), target.with_extension("flac")])
+                .unwrap_or_default();
+            if let Some(saved) = self.tag_editor_page.show(
+                ui,
+                self.output_folder.as_deref(),
+                recording,
+                &reserved,
+                MUTED,
+            ) {
+                self.apply_tag_edit(&saved);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        Self::render_empty_state(
+            ui,
+            tr!("Tag-Editor", "Tag editor"),
+            tr!(
+                "Der Tag-Editor ist nur unter Windows verfügbar.",
+                "The tag editor is only available on Windows."
+            ),
+        );
+    }
+
+    /// Takes the information stored in the tag editor into all history entries of the same
+    /// file and reloads their cover. If the file has been renamed, the entries then show the
+    /// new name.
+    #[cfg(target_os = "windows")]
+    fn apply_tag_edit(&mut self, saved: &tag_editor::page::SavedFile) {
+        // After a rename the old path no longer exists and cannot be canonicalised; folder
+        // and name are compared instead, the name without case as Windows does.
+        let old = saved.previous.as_deref().unwrap_or(&saved.path);
+        let key = |path: &std::path::Path| {
+            let folder = std::fs::canonicalize(path.parent()?).ok()?;
+            let name = path.file_name()?.to_string_lossy().to_lowercase();
+            Some((folder, name))
+        };
+        let target = key(old);
+        let same = |path: &std::path::Path| match (&target, key(path)) {
+            (Some(target), Some(path)) => *target == path,
+            _ => path == old,
+        };
+        let fields = &saved.fields;
+        let mut updated = 0;
+        let mut errors = Vec::new();
+        for entry in self.history.iter_mut().filter(|entry| same(&entry.path)) {
+            entry.title.clone_from(&fields.title);
+            entry.artist.clone_from(&fields.artist);
+            entry.album.clone_from(&fields.album);
+            entry.year.clone_from(&fields.year);
+            if saved.previous.is_some() {
+                entry.path.clone_from(&saved.path);
+            }
+            match history_store::update(entry) {
+                Ok(()) => updated += 1,
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+        self.history_covers.refresh(&saved.path);
+        if let Some(previous) = &saved.previous {
+            self.history_covers.refresh(previous);
+        }
+        if updated > 0 {
+            app_log::info(
+                app_log::Area::History,
+                format!("Tag-Editor: {updated} Verlaufseintrag/-einträge aktualisiert"),
+            );
+        }
+        if let Some(first) = errors.first() {
+            app_log::info(
+                app_log::Area::History,
+                format!(
+                    "Tag-Editor: {} Verlaufseintrag/-einträge nicht aktualisiert, zuerst: {first}",
+                    errors.len()
+                ),
+            );
+        }
     }
 
     fn render_convert(&mut self, ui: &mut egui::Ui) {
@@ -3723,14 +4096,17 @@ impl AudioLibraryApp {
         #[cfg(not(target_os = "windows"))]
         Self::render_empty_state(
             ui,
-            "Konvertierung",
-            "Die Umwandlung ist nur unter Windows verfügbar.",
+            tr!("Konvertierung", "Conversion"),
+            tr!(
+                "Die Umwandlung ist nur unter Windows verfügbar.",
+                "Conversion is only available on Windows."
+            ),
         );
     }
 
-    /// Entfernt einen Verlaufseintrag (`only`) oder alle. Mit `with_audio`
-    /// wird vorher die Aufnahme gelöscht; scheitert das, bleibt der Eintrag
-    /// stehen, damit die Datei weiter auffindbar ist.
+    /// Removes a history entry (`only`) or all. With `with_audio`, the recording is deleted
+    /// beforehand; if this fails, the entry remains standing so that the file can still be
+    /// found.
     #[cfg(target_os = "windows")]
     fn remove_history(&mut self, only: Option<&std::path::Path>, with_audio: bool) {
         let mut kept = Vec::new();
@@ -3763,18 +4139,31 @@ impl AudioLibraryApp {
             }
         }
         self.history = kept;
-        let mut status = format!("{removed} Verlaufseintrag/-einträge entfernt");
+        let mut status = trf!(
+            "{removed} Verlaufseintrag/-einträge entfernt",
+            "{removed} history entry/entries removed"
+        );
         if with_audio {
-            status.push_str(&format!(", {audio_removed} Audiodatei(en) gelöscht"));
+            status = trf!(
+                "{status}, {audio_removed} Audiodatei(en) gelöscht",
+                "{status}, {audio_removed} audio file(s) deleted"
+            );
             if audio_missing > 0 {
-                status.push_str(&format!(", {audio_missing} war(en) nicht mehr vorhanden"));
+                status = trf!(
+                    "{status}, {audio_missing} war(en) nicht mehr vorhanden",
+                    "{status}, {audio_missing} no longer existed"
+                );
             }
         } else {
             status.push_str(", Audiodateien bleiben erhalten");
         }
         status.push('.');
         if let Some(first) = errors.first() {
-            status.push_str(&format!(" {} Fehler, zuerst: {first}", errors.len()));
+            status = trf!(
+                "{status} {} Fehler, zuerst: {first}",
+                "{status} {} error(s), first: {first}",
+                errors.len()
+            );
         }
         self.history_status = status;
         app_log::info(app_log::Area::History, &self.history_status);
@@ -3783,9 +4172,8 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Fragt nach, was gelöscht werden soll: nur der Eintrag oder auch die
-    /// Aufnahme. Ohne Entscheidung passiert nichts.
-    /// Was beim Beenden noch läuft.
+    /// Ask what you want to delete: only the entry or the recording. Without a decision,
+    /// nothing happens. What is still going on at the end.
     #[cfg(target_os = "windows")]
     #[must_use]
     fn running_work(&self) -> RunningWork {
@@ -3795,9 +4183,8 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Hält das Schließen auf, solange etwas läuft, und fragt nach. Hat der
-    /// Nutzer „Beenden, sobald fertig“ gewählt, schließt die App, sobald
-    /// nichts mehr läuft.
+    /// Stop closing while something is going on and ask. If the user has selected “End as
+    /// soon as finished”, the app closes as soon as nothing runs anymore.
     #[cfg(target_os = "windows")]
     fn guard_close(&mut self, ctx: &egui::Context) {
         let running = self.running_work();
@@ -3826,7 +4213,7 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Rückfrage beim Beenden während einer Aufnahme oder Konvertierung.
+    /// Ask when quitting during a recording or conversion.
     #[cfg(target_os = "windows")]
     fn render_close_dialog(&mut self, ctx: &egui::Context) {
         if !self.close_prompt {
@@ -3834,7 +4221,7 @@ impl AudioLibraryApp {
         }
         let running = self.running_work();
         if !running.any() {
-            // Inzwischen ist alles fertig; dem Beenden steht nichts mehr im Weg.
+            // In the meantime, everything is finished; nothing stands in the way of the end.
             self.apply_close_choice(ctx, CloseChoice::Now);
             return;
         }
@@ -3844,27 +4231,27 @@ impl AudioLibraryApp {
             ui.set_max_width(480.0);
             ui.heading(running.title());
             if waiting {
-                ui.label("Die App wartet bereits auf den Abschluss und schließt danach.");
+                ui.label(tr!("Die App wartet bereits auf den Abschluss und schließt danach.", "The app is already waiting for completion and closes afterwards."));
             } else {
-                ui.label("Beim sofortigen Beenden bleiben unvollständige Dateien zurück.");
+                ui.label(tr!("Beim sofortigen Beenden bleiben unvollständige Dateien zurück.", "Quitting immediately leaves incomplete files behind."));
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button("Weiterlaufen lassen").clicked() {
+                if ui.button(tr!("Weiterlaufen lassen", "Keep running")).clicked() {
                     choice = Some(CloseChoice::KeepRunning);
                 }
                 if ui
-                    .add_enabled(!waiting, egui::Button::new("Beenden, sobald fertig"))
+                    .add_enabled(!waiting, egui::Button::new(tr!("Beenden, sobald fertig", "Quit when finished")))
                     .on_hover_text(
-                        "Aufnahmen werden gestoppt und gespeichert, eine Konvertierung läuft zu Ende. Danach schließt die App.",
+                        tr!("Aufnahmen werden gestoppt und gespeichert, eine Konvertierung läuft zu Ende. Danach schließt die App.", "Recordings are stopped and saved, a conversion runs to the end. Then the app closes."),
                     )
                     .clicked()
                 {
                     choice = Some(CloseChoice::AfterFinish);
                 }
                 if ui
-                    .button(egui::RichText::new("Sofort beenden").color(egui::Color32::LIGHT_RED))
-                    .on_hover_text("Bricht alles ab; unvollständige Dateien bleiben zurück.")
+                    .button(egui::RichText::new(tr!("Sofort beenden", "Quit now")).color(egui::Color32::LIGHT_RED))
+                    .on_hover_text(tr!("Bricht alles ab; unvollständige Dateien bleiben zurück.", "Cancels everything; incomplete files remain."))
                     .clicked()
                 {
                     choice = Some(CloseChoice::Now);
@@ -3874,7 +4261,7 @@ impl AudioLibraryApp {
         if let Some(choice) = choice {
             self.apply_close_choice(ctx, choice);
         } else if response.should_close() {
-            // Escape oder Klick daneben: nur die Rückfrage schließen.
+            // Escape or click next to it: just close the query.
             self.close_prompt = false;
             app_log::debug(app_log::Area::App, "Rückfrage beim Beenden geschlossen");
         }
@@ -3897,8 +4284,8 @@ impl AudioLibraryApp {
                     app_log::Area::App,
                     "Beenden nach Abschluss gewählt; Aufnahmen werden gestoppt, Konvertierungen laufen zu Ende",
                 );
-                // Keine weiteren Titel beginnen; ein noch nicht aufnehmender
-                // Lauf endet sofort, eine laufende Aufnahme wird abgeschlossen.
+                // No further tracks begin; a run that is not yet recording ends immediately,
+                // a running recording is completed.
                 self.automatic_session = false;
                 let capturing = self.slot.process_recording.is_some();
                 if capturing {
@@ -3906,7 +4293,10 @@ impl AudioLibraryApp {
                         self.stop_recording();
                     }
                 } else {
-                    self.abort_automatic_recording("Die App wird beendet");
+                    self.abort_automatic_recording(tr!(
+                        "Die App wird beendet",
+                        "The app is closing"
+                    ));
                 }
             }
             CloseChoice::Now => {
@@ -3916,7 +4306,7 @@ impl AudioLibraryApp {
                 self.convert_page.cancel();
                 if let Some(muted) = self.output_mute.take() {
                     if let Err(error) = muted.release() {
-                        // Der gesicherte Zustand wird beim nächsten Start wiederhergestellt.
+                        // The safe state is restored at the next start.
                         app_log::info(
                             app_log::Area::Recording,
                             format!("Stummschaltung beim Beenden nicht aufgehoben: {error}"),
@@ -3928,13 +4318,13 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Sicherheitsabfrage, bevor der laufende Titel abgebrochen wird.
+    /// Security query before the running track is canceled.
     #[cfg(target_os = "windows")]
     fn render_cancel_dialog(&mut self, ctx: &egui::Context) {
         let Some(id) = self.cancel_request.clone() else {
             return;
         };
-        // Läuft inzwischen ein anderer Titel, gilt die Anfrage nicht mehr.
+        // If another track is now running, the request is no longer valid.
         let title = self
             .tasks
             .iter()
@@ -3947,28 +4337,36 @@ impl AudioLibraryApp {
         let mut confirmed = false;
         let response = egui::Modal::new(egui::Id::unique("cancel_dialog")).show(ctx, |ui| {
             ui.set_max_width(460.0);
-            ui.heading("Aufnahme abbrechen");
-            ui.label(format!("„{title}“ nicht weiter aufnehmen?"));
+            ui.heading(tr!("Aufnahme abbrechen", "Cancel recording"));
+            ui.label(trf!(
+                "„{title}“ nicht weiter aufnehmen?",
+                "Stop recording “{title}”?"
+            ));
             ui.add_space(6.0);
             ui.label(
-                egui::RichText::new(
+                egui::RichText::new(tr!(
                     "Die angefangene Aufnahme wird gelöscht und die Aufgabe entfernt. \
-                     Danach geht es mit dem nächsten Titel weiter.",
-                )
+                         Danach geht es mit dem nächsten Titel weiter.",
+                    "The started recording is deleted and the task removed. \
+                         Then the next track follows."
+                ))
                 .color(MUTED),
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui
                     .button(
-                        egui::RichText::new("Abbrechen und löschen")
+                        egui::RichText::new(tr!("Abbrechen und löschen", "Cancel and delete"))
                             .color(egui::Color32::LIGHT_RED),
                     )
                     .clicked()
                 {
                     confirmed = true;
                 }
-                if ui.button("Weiter aufnehmen").clicked() {
+                if ui
+                    .button(tr!("Weiter aufnehmen", "Keep recording"))
+                    .clicked()
+                {
                     self.cancel_request = None;
                 }
             });
@@ -3982,10 +4380,9 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Beendet den laufenden Titel und hält den Webplayer an. Die Datei wird
-    /// beim Abschluss der Aufnahme verworfen, auch wenn der Stopp schon
-    /// angefordert war. Liefert den Fehler, falls sich der Webplayer nicht
-    /// anhalten ließ.
+    /// Finish the running track and stop the web player. The file is discarded at the end of
+    /// the recording, even if the stop was already requested. Delivers the error if the web
+    /// player did not stop.
     #[cfg(target_os = "windows")]
     fn discard_running_take(&mut self) -> Option<String> {
         self.follow_take();
@@ -4003,18 +4400,26 @@ impl AudioLibraryApp {
         pause_error
     }
 
-    /// Verwirft die angefangene Aufnahme des laufenden Titels und nimmt ihn
-    /// als Nächstes noch einmal von vorne auf. Bei der Wiederholung nach
-    /// einer Lücke bleibt die erste Datei erhalten.
+    /// Discard the started recording of the current track and record it again from scratch.
+    /// Upon repetition after a gap, the first file remains.
     #[cfg(target_os = "windows")]
     fn restart_running_task(&mut self, id: &str) {
         let refused = if self.running_task_id() != Some(id) {
-            Some("Der Titel wird nicht mehr aufgenommen; es wurde nichts verworfen.")
+            Some(tr!(
+                "Der Titel wird nicht mehr aufgenommen; es wurde nichts verworfen.",
+                "The track is no longer being recorded; nothing was discarded."
+            ))
         } else if self.slot.conversion.is_some() {
-            Some("Die Aufnahme wird gerade gespeichert und beginnt nicht von vorne.")
+            Some(tr!(
+                "Die Aufnahme wird gerade gespeichert und beginnt nicht von vorne.",
+                "The recording is being saved and does not start over."
+            ))
         } else if !self.automatic_session {
-            // Beim Beenden nach Abschluss beginnt kein Titel mehr.
-            Some("Die automatische Aufnahme endet gerade; es wurde nichts verworfen.")
+            // When quitting after completion, no track starts anymore.
+            Some(tr!(
+                "Die automatische Aufnahme endet gerade; es wurde nichts verworfen.",
+                "Automatic recording is ending; nothing was discarded."
+            ))
         } else {
             None
         };
@@ -4031,29 +4436,36 @@ impl AudioLibraryApp {
         self.restart_next = Some(id.to_owned());
         self.cancel_request = None;
         let pause_error = self.discard_running_take();
-        self.track_status = format!(
-            "„{title}“ wird von vorne aufgenommen; die angefangene Aufnahme wird gelöscht."
+        self.track_status = trf!(
+            "„{title}“ wird von vorne aufgenommen; die angefangene Aufnahme wird gelöscht.",
+            "“{title}” is recorded from the start; the started recording is deleted."
         );
         if let Some(error) = pause_error {
-            self.track_status.push_str(&format!(" {error}"));
+            self.track_status = format!("{} {error}", self.track_status);
         }
         app_log::info(app_log::Area::Tasks, &self.track_status);
     }
 
-    /// Bricht den laufenden Titel auf Wunsch des Benutzers ab: Die
-    /// angefangene Aufnahme wird verworfen, die Aufgabe entfernt, und die
-    /// automatische Aufnahme fährt mit dem nächsten offenen Titel fort.
+    /// Break off the running track at the user's request: the started recording is
+    /// discarded, the task is removed, and the automatic recording continues to the next
+    /// open track.
     #[cfg(target_os = "windows")]
     fn cancel_running_task(&mut self, id: &str) {
         if self.running_task_id() != Some(id) {
-            self.track_status =
-                "Der Titel wird nicht mehr aufgenommen; es wurde nichts abgebrochen.".into();
+            self.track_status = tr!(
+                "Der Titel wird nicht mehr aufgenommen; es wurde nichts abgebrochen.",
+                "The track is no longer being recorded; nothing was cancelled."
+            )
+            .into();
             app_log::info(app_log::Area::Tasks, &self.track_status);
             return;
         }
         if self.slot.conversion.is_some() {
-            self.track_status =
-                "Die Aufnahme wird gerade gespeichert und lässt sich nicht mehr abbrechen.".into();
+            self.track_status = tr!(
+                "Die Aufnahme wird gerade gespeichert und lässt sich nicht mehr abbrechen.",
+                "The recording is being saved and can no longer be cancelled."
+            )
+            .into();
             app_log::info(app_log::Area::Tasks, &self.track_status);
             return;
         }
@@ -4065,25 +4477,35 @@ impl AudioLibraryApp {
         if self.gap_retries.contains_key(id) {
             self.gap_log.settle_first(
                 id,
-                gap_log::Outcome::Unrepaired("Wiederholung vom Benutzer abgebrochen".into()),
+                gap_log::Outcome::Unrepaired(
+                    tr!(
+                        "Wiederholung vom Benutzer abgebrochen",
+                        "Repeat cancelled by the user"
+                    )
+                    .into(),
+                ),
             );
         }
         self.session_skipped.insert(id.to_owned());
         let pause_error = self.discard_running_take();
         self.task_errors.remove(id);
         self.track_status = match self.drop_tasks(&[id.to_owned()]) {
-            Ok(_) => format!(
-                "„{title}“ abgebrochen und entfernt; die angefangene Aufnahme wird gelöscht. Es geht mit dem nächsten Titel weiter."
+            Ok(_) => trf!(
+                "„{title}“ abgebrochen und entfernt; die angefangene Aufnahme wird gelöscht. Es geht mit dem nächsten Titel weiter.", "“{title}” cancelled and removed; the started recording is deleted. Continuing with the next track."
             ),
-            Err(error) => format!("„{title}“ abgebrochen; {error}"),
+            Err(error) => trf!("„{title}“ abgebrochen; {error}", "“{title}” cancelled; {error}"),
         };
         if let Some(error) = pause_error {
-            self.track_status.push_str(&format!(" {error}"));
+            self.track_status = format!("{} {error}", self.track_status);
         }
         app_log::info(app_log::Area::Tasks, &self.track_status);
     }
 
     #[cfg(target_os = "windows")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Baut eine zusammenhängende egui-Ansicht von oben nach unten; Teilfunktionen müssten nur Zustand durchreichen"
+    )]
     fn render_delete_dialog(&mut self, ctx: &egui::Context) {
         let Some(request) = self.delete_request.clone() else {
             return;
@@ -4101,17 +4523,17 @@ impl AudioLibraryApp {
                         self.delete_request = None;
                         return;
                     }
-                    [name] => format!("„{name}“"),
-                    names => format!("{} Aufgaben", names.len()),
+                    [name] => trf!("„{name}“", "“{name}”"),
+                    names => trf!("{} Aufgaben", "{} tasks", names.len()),
                 };
                 let audio = ids
                     .iter()
                     .filter_map(|id| self.task_outputs.get(id).cloned())
                     .collect();
                 let title = if names.len() == 1 {
-                    "Aufgabe entfernen"
+                    tr!("Aufgabe entfernen", "Remove task")
                 } else {
-                    "Aufgaben entfernen"
+                    tr!("Aufgaben entfernen", "Remove tasks")
                 };
                 (title, subject, audio)
             }
@@ -4127,22 +4549,25 @@ impl AudioLibraryApp {
                     .to_string_lossy()
                     .into_owned();
                 (
-                    "Verlaufseintrag entfernen",
-                    format!("„{name}“"),
+                    tr!("Verlaufseintrag entfernen", "Remove history entry"),
+                    trf!("„{name}“", "“{name}”"),
                     vec![entry.path.clone()],
                 )
             }
             DeleteRequest::History => (
-                "Verlauf leeren",
-                format!("Alle {} Verlaufseinträge", self.history.len()),
+                tr!("Verlauf leeren", "Clear history"),
+                trf!(
+                    "Alle {} Verlaufseinträge",
+                    "All {} history entries",
+                    self.history.len()
+                ),
                 self.history
                     .iter()
                     .map(|entry| entry.path.clone())
                     .collect(),
             ),
         };
-        // Nur Aufnahmen, die tatsächlich noch auf dem Datenträger liegen,
-        // können mitgelöscht werden.
+        // Only recordings that are actually still on the data carrier can be deleted.
         let present = audio.iter().filter(|path| path.is_file()).count();
         let tasks = matches!(request, DeleteRequest::Tasks(_));
         let mut choice = None;
@@ -4150,43 +4575,54 @@ impl AudioLibraryApp {
             ui.set_max_width(460.0);
             ui.heading(title);
             if audio.is_empty() {
-                ui.label(format!("{subject} entfernen?"));
+                ui.label(trf!("{subject} entfernen?", "Remove {subject}?"));
             } else {
-                ui.label(format!("{subject} – was soll gelöscht werden?"));
+                ui.label(trf!(
+                    "{subject} – was soll gelöscht werden?",
+                    "{subject}: what should be deleted?"
+                ));
                 ui.add_space(6.0);
                 let missing = audio.len() - present;
                 let text = match audio.as_slice() {
                     [path] if present == 1 => path.display().to_string(),
-                    [path] => format!("{} (nicht mehr vorhanden)", path.display()),
-                    paths if missing > 0 => format!(
+                    [path] => trf!(
+                        "{} (nicht mehr vorhanden)",
+                        "{} (no longer exists)",
+                        path.display()
+                    ),
+                    paths if missing > 0 => trf!(
                         "{} Audiodateien, davon {missing} nicht mehr vorhanden",
+                        "{} audio files, {missing} of them no longer exist",
                         paths.len()
                     ),
-                    paths => format!("{} Audiodateien", paths.len()),
+                    paths => trf!("{} Audiodateien", "{} audio files", paths.len()),
                 };
                 ui.label(egui::RichText::new(text).color(MUTED));
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let only = match (audio.is_empty(), tasks) {
-                    (true, _) => "Entfernen",
-                    (false, true) => "Nur Aufgabe",
-                    (false, false) => "Nur Eintrag",
+                    (true, _) => tr!("Entfernen", "Remove"),
+                    (false, true) => tr!("Nur Aufgabe", "Task only"),
+                    (false, false) => tr!("Nur Eintrag", "Entry only"),
                 };
                 let keep = ui.button(only);
                 let keep = if audio.is_empty() {
                     keep
                 } else {
-                    keep.on_hover_text("Die Audiodatei bleibt erhalten.")
+                    keep.on_hover_text(tr!(
+                        "Die Audiodatei bleibt erhalten.",
+                        "The audio file is kept."
+                    ))
                 };
                 if keep.clicked() {
                     choice = Some(false);
                 }
                 if !audio.is_empty() {
                     let label = if present == 1 {
-                        "Auch Audiodatei löschen"
+                        tr!("Auch Audiodatei löschen", "Also delete audio file")
                     } else {
-                        "Auch Audiodateien löschen"
+                        tr!("Auch Audiodateien löschen", "Also delete audio files")
                     };
                     if ui
                         .add_enabled(
@@ -4195,14 +4631,20 @@ impl AudioLibraryApp {
                                 egui::RichText::new(label).color(egui::Color32::LIGHT_RED),
                             ),
                         )
-                        .on_hover_text("Löscht die Aufnahme endgültig vom Datenträger.")
-                        .on_disabled_hover_text("Die Audiodatei ist nicht mehr vorhanden.")
+                        .on_hover_text(tr!(
+                            "Löscht die Aufnahme endgültig vom Datenträger.",
+                            "Deletes the recording permanently from disk."
+                        ))
+                        .on_disabled_hover_text(tr!(
+                            "Die Audiodatei ist nicht mehr vorhanden.",
+                            "The audio file no longer exists."
+                        ))
                         .clicked()
                     {
                         choice = Some(true);
                     }
                 }
-                if ui.button("Abbrechen").clicked() {
+                if ui.button(tr!("Abbrechen", "Cancel")).clicked() {
                     self.delete_request = None;
                 }
             });
@@ -4225,13 +4667,13 @@ impl AudioLibraryApp {
     fn refresh_history(&mut self) {
         match history_store::load() {
             Ok(mut history) => {
-                // Einträge von vor Version 0.2.0 haben keine Titel-ID; das
-                // Aufnahmeprotokoll derselben Datei nennt sie.
+                // Entries from before version 0.2.0 do not have a track ID; the recording
+                // log of the same file names them.
                 if let Ok(folder) = output_folder::app_data_dir() {
                     let reports = folder.join("Aufnahmeprotokolle");
                     for entry in &mut history {
-                        // Diesen Hinweis schrieben ältere Versionen in jeden
-                        // Eintrag; er gilt nicht mehr.
+                        // This note was written by older versions in each entry; it no
+                        // longer applies.
                         if entry.note.as_deref()
                             == Some("Titelanfang und -ende sind nicht samplegenau geprüft.")
                         {
@@ -4253,7 +4695,10 @@ impl AudioLibraryApp {
                 self.history_error = None;
             }
             Err(error) => {
-                let message = format!("Verlauf konnte nicht geladen werden: {error}");
+                let message = trf!(
+                    "Verlauf konnte nicht geladen werden: {error}",
+                    "History could not be loaded: {error}"
+                );
                 app_log::info(app_log::Area::History, &message);
                 self.history_error = Some(message);
             }
@@ -4263,7 +4708,10 @@ impl AudioLibraryApp {
     fn add_tracks(&mut self, candidates: impl IntoIterator<Item = tracks::Track>) -> bool {
         #[cfg(target_os = "windows")]
         if let Some(error) = &self.tasks_load_error {
-            self.track_status = format!("{error} Neue Titel wurden nicht gespeichert.");
+            self.track_status = trf!(
+                "{error} Neue Titel wurden nicht gespeichert.",
+                "{error} New tracks were not saved."
+            );
             app_log::info(app_log::Area::Tasks, &self.track_status);
             self.show_notice(
                 "Nicht hinzugefügt: Aufgabenliste nicht geladen",
@@ -4284,14 +4732,18 @@ impl AudioLibraryApp {
         }
         let count = added.len();
         if count == 0 {
-            self.track_status = "Keine neuen Titel hinzugefügt.".into();
+            self.track_status =
+                tr!("Keine neuen Titel hinzugefügt.", "No new tracks added.").into();
             app_log::debug(app_log::Area::Tasks, &self.track_status);
             self.show_notice("Schon in der Aufgabenliste", NoticeKind::Unchanged);
             return true;
         }
         #[cfg(target_os = "windows")]
         if let Err(error) = task_store::save(&updated) {
-            self.track_status = format!("Aufgabenliste konnte nicht gespeichert werden: {error}");
+            self.track_status = trf!(
+                "Aufgabenliste konnte nicht gespeichert werden: {error}",
+                "Task list could not be saved: {error}"
+            );
             app_log::info(app_log::Area::Tasks, &self.track_status);
             self.show_notice(
                 "Nicht hinzugefügt: Aufgabenliste nicht gespeichert",
@@ -4300,7 +4752,7 @@ impl AudioLibraryApp {
             return false;
         }
         self.tasks = updated;
-        // Laufzeiten aus der Seitenanalyse, soweit die Seite sie angezeigt hat.
+        // durations from the page analysis, as far as the page has displayed them.
         #[cfg(target_os = "windows")]
         {
             let known: Vec<(String, f64)> = added
@@ -4313,11 +4765,14 @@ impl AudioLibraryApp {
                 .collect();
             self.remember_durations(known);
         }
-        self.track_status = format!("{count} Titel zur Aufgabenliste hinzugefügt.");
+        self.track_status = trf!(
+            "{count} Titel zur Aufgabenliste hinzugefügt.",
+            "{count} track(s) added to the task list."
+        );
         app_log::info(app_log::Area::Tasks, &self.track_status);
         let notice = match (count, first_title) {
-            (1, Some(title)) => format!("Hinzugefügt: {title}"),
-            _ => format!("{count} Titel hinzugefügt"),
+            (1, Some(title)) => trf!("Hinzugefügt: {title}", "Added: {title}"),
+            _ => trf!("{count} Titel hinzugefügt", "{count} track(s) added"),
         };
         self.show_notice(&notice, NoticeKind::Success);
         app_log::debug(
@@ -4331,37 +4786,35 @@ impl AudioLibraryApp {
         self.notice = Some((text.to_owned(), kind, std::time::Instant::now()));
     }
 
-    /// Merkt sich einen Aufnahmefehler für die Kopfzeile. Der erste Fehler
-    /// bleibt stehen: Nach einem Abbruch folgt meist noch die Meldung der
-    /// beendeten Aufnahme, der Abbruchgrund ist aber verständlicher.
+    /// Remembers a recording error for the header. The first error remains: After a
+    /// termination, the message of the finished recording usually follows, but the reason
+    /// for termination is more understandable.
     fn warn_recording(&mut self, text: &str) {
         self.recording_warning
             .get_or_insert_with(|| text.to_owned());
     }
 
-    /// Zeigt einen Aufnahmefehler in der Kopfzeile und wechselt zur
-    /// Einstellungsseite, außer der Nutzer ist im Webplayer oder in der
-    /// Aufgabenliste.
+    /// Shows a recording error in the header and moves to the settings page unless the user
+    /// is in the web player or in the task list.
     fn show_recording_failure(&mut self, text: &str) {
         self.warn_recording(text);
         self.leave_for_settings_after_failure();
     }
 
-    /// Webplayer und Aufgabenliste bleiben bei einem Aufnahmefehler stehen;
-    /// die Kopfzeile zeigt ihn dort. Von anderen Seiten geht es zu den
-    /// Einstellungen.
+    /// Web player and task list remain in the event of a recording error; the header shows
+    /// it there. From other sides it goes to the attitudes.
     fn leave_for_settings_after_failure(&mut self) {
         if !self.warning_in_top_bar() {
             self.page = Page::Settings;
         }
     }
 
-    /// Seiten, deren Kopfzeile Aufnahmefehler zeigt.
+    /// Pages whose header shows recording errors.
     fn warning_in_top_bar(&self) -> bool {
         matches!(self.page, Page::Music | Page::Tasks)
     }
 
-    /// Rotes Warnschild mit Text; ein Klick blendet beides aus.
+    /// Red warning sign with text; one click hides both.
     fn render_recording_warning(&mut self, ui: &mut egui::Ui) {
         let Some(text) = &self.recording_warning else {
             return;
@@ -4371,7 +4824,7 @@ impl AudioLibraryApp {
             shown_text.push('…');
         }
         let hover = format!("{text}\n\nKlicken zum Ausblenden.");
-        // Rechts-nach-links-Layout: erst der Text, dann das Schild davor.
+        // Right-to-left layout: first the text, then the sign in front.
         let label = ui
             .add(
                 egui::Label::new(egui::RichText::new(shown_text).color(ALERT_RED).strong())
@@ -4408,8 +4861,7 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Rückmeldung in der Kopfzeile, solange sie frisch ist; danach wird sie
-    /// gelöscht.
+    /// Feedback in the header as long as it is fresh; then it is deleted.
     fn render_notice(&mut self, ui: &mut egui::Ui) {
         let Some((text, kind, shown)) = &self.notice else {
             return;
@@ -4425,18 +4877,22 @@ impl AudioLibraryApp {
             NoticeKind::Unchanged => egui::Color32::from_rgb(245, 181, 109),
             NoticeKind::Failure => ALERT_RED,
         };
-        // Lange Titel werden gekürzt, damit die Kopfzeile nicht überläuft.
+        // Long tracks are shortened so that the header does not overflow.
         let mut shown_text: String = text.chars().take(60).collect();
         if text.chars().count() > 60 {
             shown_text.push('…');
         }
-        // Rechts-nach-links-Layout: erst der Text, dann der Punkt davor.
+        // Right-to-left layout: first the text, then the point before it.
         ui.colored_label(color, shown_text).on_hover_text(text);
         let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
         ui.painter().circle_filled(dot.center(), 4.0, color);
-        ui.ctx().request_repaint_after(limit - age);
+        ui.ctx().request_repaint_after(limit.saturating_sub(age));
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Baut eine zusammenhängende egui-Ansicht von oben nach unten; Teilfunktionen müssten nur Zustand durchreichen"
+    )]
     fn render_track_selection(&mut self, ctx: &egui::Context) {
         if !self.selection_open {
             return;
@@ -4450,9 +4906,9 @@ impl AudioLibraryApp {
         let mut add = false;
         let mut cancel = false;
         egui::Window::new(if self.analysis_started.is_some() {
-            "Seite wird analysiert …"
+            tr!("Seite wird analysiert …", "Analysing page …")
         } else {
-            "Erkannte Titel"
+            tr!("Erkannte Titel", "Recognised tracks")
         })
         .open(&mut open)
         .collapsible(false)
@@ -4460,10 +4916,10 @@ impl AudioLibraryApp {
         .default_width(780.0)
         .show(ctx, |ui| {
             if self.analysis_started.is_some() {
-                ui.label("music.amazon.de – aktuelle Seite");
+                ui.label(tr!("music.amazon.de – aktuelle Seite", "music.amazon.de – current page"));
                 ui.spinner();
-                ui.label("Titel werden analysiert, bitte warten …");
-                if ui.button("Abbrechen").clicked() {
+                ui.label(tr!("Titel werden analysiert, bitte warten …", "Analysing tracks, please wait …"));
+                if ui.button(tr!("Abbrechen", "Cancel")).clicked() {
                     cancel = true;
                 }
                 return;
@@ -4476,17 +4932,17 @@ impl AudioLibraryApp {
                 .iter()
                 .filter(|(_, selected)| *selected)
                 .count();
-            ui.label(format!(
-                "{} Titel, davon {} ausgewählt",
+            ui.label(trf!(
+                "{} Titel, davon {} ausgewählt", "{} tracks, {} of them selected",
                 self.selection.len(),
                 selected
             ));
-            ui.label(egui::RichText::new("Momentaufnahme der bereits geladenen Seite; weitere Titel können später nachgeladen werden.").color(MUTED));
+            ui.label(egui::RichText::new(tr!("Momentaufnahme der bereits geladenen Seite; weitere Titel können später nachgeladen werden.", "Snapshot of the page loaded so far; more tracks can be loaded later.")).color(MUTED));
             if self.selection.is_empty() {
-                ui.label("Keine Titel auf der aktuellen Seite erkannt.");
+                ui.label(tr!("Keine Titel auf der aktuellen Seite erkannt.", "No tracks recognised on the current page."));
             } else {
                 let mut all = selected == self.selection.len();
-                if ui.checkbox(&mut all, "Alle auswählen").changed() {
+                if ui.checkbox(&mut all, tr!("Alle auswählen", "Select all")).changed() {
                     for (_, selected) in &mut self.selection {
                         *selected = all;
                     }
@@ -4511,12 +4967,12 @@ impl AudioLibraryApp {
             }
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(selected > 0, egui::Button::new("Hinzufügen"))
+                    .add_enabled(selected > 0, egui::Button::new(tr!("Hinzufügen", "Add")))
                     .clicked()
                 {
                     add = true;
                 }
-                if ui.button("Abbrechen").clicked() {
+                if ui.button(tr!("Abbrechen", "Cancel")).clicked() {
                     cancel = true;
                 }
             });
@@ -4556,9 +5012,9 @@ impl AudioLibraryApp {
 
     fn render_recognition_toggle(&mut self, ui: &mut egui::Ui) -> egui::Response {
         let (label, fill) = if self.recognition_enabled {
-            ("Erkennung an", RECOGNITION_ON)
+            (tr!("Erkennung an", "Recognition on"), RECOGNITION_ON)
         } else {
-            ("Erkennung aus", RECOGNITION_OFF)
+            (tr!("Erkennung aus", "Recognition off"), RECOGNITION_OFF)
         };
         let response = ui.add(
             egui::Button::new(egui::RichText::new(label).color(egui::Color32::WHITE)).fill(fill),
@@ -4585,6 +5041,10 @@ impl AudioLibraryApp {
     }
 
     #[cfg(target_os = "windows")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Ein Ablauf in fester Reihenfolge; eine Aufteilung nur nach Zeilenzahl trennt zusammengehörende Zustandswechsel"
+    )]
     fn poll_tracks(&mut self) {
         while let Ok(message) = self.slot.track_receiver.try_recv() {
             match message {
@@ -4631,18 +5091,17 @@ impl AudioLibraryApp {
                     if let Some(playlist) = &playlist {
                         self.remember_playlist([id.clone()], playlist);
                     }
-                    // Künstler, Album und Jahr der Zeile, nur für die ID des
-                    // vorgemerkten Titels und nach denselben Prüfungen wie
-                    // bei der Seitenanalyse.
+                    // Artist, album and year of the line, only for the ID of the queued
+                    // track and after the same checks as in the page analysis.
                     if let Some(details) = details
                         .and_then(tracks::TrackDetails::checked)
                         .filter(|details| details.id == id && added)
                     {
                         self.remember_tags(&id, &details);
                     }
-                    // Die vom Webplayer gemeldete Länge ist genauer als die auf
-                    // ganze Sekunden gerundete Anzeige. Ist sie deutlich
-                    // kürzer, war es ein Ausschnitt; dann gilt die Anzeige.
+                    // The length reported by the web player is more accurate than the
+                    // display rounded to full seconds. If it is much shorter, it was a
+                    // section; then the advertisement applies.
                     let played = self.played_duration(&id);
                     let shown = duration.as_deref().and_then(tracks::duration_seconds);
                     let length = match (played, shown) {
@@ -4730,18 +5189,19 @@ impl AudioLibraryApp {
                         );
                     }
                     if state.is_none() {
-                        // Nur eine Navigation meldet keinen Zustand: neues Dokument.
+                        // Only one navigation does not report a state: new document.
                         self.slot.track_boundary = None;
                         self.slot.previous_track_boundary = None;
-                        // Ein neues Dokument beendet die laufende Wiedergabe.
-                        // Die eigene Navigation zum Titel liegt vor `Playing`.
+                        // A new document ends the ongoing playback. The own navigation to
+                        // the track is before `Playing`.
                         let playing = self.slot.automatic_recording.as_ref().is_some_and(|run| {
                             matches!(run.phase(), automatic_recording::Phase::Playing(_))
                         });
                         if playing {
-                            self.abort_automatic_recording(
+                            self.abort_automatic_recording(tr!(
                                 "Die Seite wurde während der Aufnahme neu geladen oder verlassen",
-                            );
+                                "The page was reloaded or left during the recording"
+                            ));
                         }
                     }
                     self.slot.playback_state = state;
@@ -4750,12 +5210,13 @@ impl AudioLibraryApp {
                             .slot
                             .automatic_recording
                             .as_ref()
-                            .map(|run| run.phase())
+                            .map(automatic_recording::Run::phase)
                         {
                             Some(automatic_recording::Phase::Preroll(_)) => {
-                                self.abort_automatic_recording(
+                                self.abort_automatic_recording(tr!(
                                     "Während des Vorlaufs wurde eine Wiedergabe gestartet",
-                                );
+                                    "Playback was started during the pre-roll"
+                                ));
                             }
                             Some(automatic_recording::Phase::WaitingForSilence { .. }) => {
                                 if let Err(error) = self.pause_webplayer() {
@@ -4789,22 +5250,21 @@ impl AudioLibraryApp {
                             && !observation.interrupted
                             && observation.end.is_none()
                         {
-                            match &mut observation.media_origin {
-                                Some(current) => current.include(origin),
-                                None => {
-                                    observation.media_origin = Some(MediaOrigin {
-                                        earliest: origin,
-                                        latest: origin,
-                                        samples: 1,
-                                    });
-                                    app_log::debug(
-                                        app_log::Area::Recognition,
-                                        format!(
-                                            "Medienzeit-Rückrechnung für Titel {} begonnen",
-                                            track.id
-                                        ),
-                                    );
-                                }
+                            if let Some(current) = &mut observation.media_origin {
+                                current.include(origin);
+                            } else {
+                                observation.media_origin = Some(MediaOrigin {
+                                    earliest: origin,
+                                    latest: origin,
+                                    samples: 1,
+                                });
+                                app_log::debug(
+                                    app_log::Area::Recognition,
+                                    format!(
+                                        "Medienzeit-Rückrechnung für Titel {} begonnen",
+                                        track.id
+                                    ),
+                                );
                             }
                         } else {
                             app_log::debug(
@@ -4880,9 +5340,10 @@ impl AudioLibraryApp {
                                     automatic_recording::Phase::WaitingForPlayback(_)
                                         | automatic_recording::Phase::Playing(_)
                                 ) {
-                                    self.abort_automatic_recording(
+                                    self.abort_automatic_recording(tr!(
                                         "Wiedergabe gehört nicht zur aktuellen Aufgabe",
-                                    );
+                                        "Playback does not belong to the current task"
+                                    ));
                                 }
                                 false
                             }
@@ -4891,7 +5352,10 @@ impl AudioLibraryApp {
                                 if run.interrupted(&track) =>
                             {
                                 self.abort_automatic_recording_with_media(
-                                    "Wiedergabe wurde vor dem Titelende unterbrochen",
+                                    tr!(
+                                        "Wiedergabe wurde vor dem Titelende unterbrochen",
+                                        "Playback was interrupted before the end of the track"
+                                    ),
                                     Some((reason, trigger.as_ref())),
                                 );
                                 false
@@ -4910,7 +5374,7 @@ impl AudioLibraryApp {
                         }
                         match boundary {
                             tracks::TrackBoundary::Start => {
-                                // Ein Ausschnitt soll die bekannte Länge nicht ersetzen.
+                                // A cutout is not intended to replace the known length.
                                 if shortened.is_none() {
                                     self.remember_durations([(track.id.clone(), duration)]);
                                 }
@@ -4986,8 +5450,11 @@ impl AudioLibraryApp {
                                                 observation.interruption_trigger = Some(trigger);
                                             } else {
                                                 observation.interruption_trigger = None;
-                                                self.track_status =
-                                                    "Ungültige Diagnose zum Medienereignis.".into();
+                                                self.track_status = tr!(
+                                                    "Ungültige Diagnose zum Medienereignis.",
+                                                    "Invalid diagnosis for the media event."
+                                                )
+                                                .into();
                                                 app_log::info(
                                                     app_log::Area::Recognition,
                                                     &self.track_status,
@@ -5010,8 +5477,8 @@ impl AudioLibraryApp {
                     paused,
                     track,
                 }) => {
-                    // Nur für das Protokoll; Titelgrenzen und Aufnahme werten
-                    // diese Meldung nicht aus.
+                    // Only for the log; track boundaries and recording do not evaluate this
+                    // message.
                     let seconds = |value: Option<f64>| {
                         value
                             .filter(|value| value.is_finite() && *value >= 0.0)
@@ -5151,17 +5618,18 @@ impl AudioLibraryApp {
                 Err(error) => {
                     if self.selection_open && self.analysis_started.is_some() {
                         self.analysis_started = None;
-                        self.analysis_error = format!("Seitenanalyse: {error}");
+                        self.analysis_error =
+                            trf!("Seitenanalyse: {error}", "Page analysis: {error}");
                         app_log::info(app_log::Area::Recognition, &self.analysis_error);
                     } else {
-                        self.track_status = format!("Titelerkennung: {error}");
+                        self.track_status =
+                            trf!("Titelerkennung: {error}", "Track recognition: {error}");
                         app_log::info(app_log::Area::Recognition, &self.track_status);
                     }
                 }
             }
         }
-        // Erst nach allen Meldungen: Titel-ID, Metadaten und Titelstart
-        // kommen getrennt an.
+        // Only after all messages: Track ID, Metadata and Trackstart arrive separately.
         #[cfg(target_os = "windows")]
         self.fill_tags_from_player();
     }
@@ -5171,7 +5639,7 @@ impl AudioLibraryApp {
         self.render_audio_output_warning(ui);
         settings_hint(
             ui,
-            "Aufgenommen wird der Browserprozess des Webplayers. Andere Medien im selben Profil können mit aufgenommen werden. Titelstart und -ende müssen manuell gesteuert werden.",
+            tr!("Aufgenommen wird der Browserprozess des Webplayers. Andere Medien im selben Profil können mit aufgenommen werden. Titelstart und -ende müssen manuell gesteuert werden.", "The web player's browser process is recorded. Other media in the same profile may be recorded too. Track start and end must be controlled manually."),
         );
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -5180,9 +5648,15 @@ impl AudioLibraryApp {
                 && ui
                     .add_enabled(
                         self.webplayer_recording_can_start(),
-                        egui::Button::new("Diagnoseaufnahme starten"),
+                        egui::Button::new(tr!(
+                            "Diagnoseaufnahme starten",
+                            "Start diagnostic recording"
+                        )),
                     )
-                    .on_hover_text("WAV zur Diagnose behalten; keine FLAC und kein Verlauf.")
+                    .on_hover_text(tr!(
+                        "WAV zur Diagnose behalten; keine FLAC und kein Verlauf.",
+                        "Keep WAV for diagnosis; no FLAC and no history."
+                    ))
                     .clicked()
             {
                 self.start_process_recording(true);
@@ -5193,13 +5667,14 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Lücken der laufenden Aufnahme aus der Titelposition; genau bekannt
-    /// sind ihre Stellen erst in der fertigen Datei.
+    /// Gaps in the ongoing recording from the track position; their positions are only known
+    /// exactly in the finished file.
     #[cfg(target_os = "windows")]
     fn running_gaps(&self, outcome: gap_log::Outcome) -> Option<gap_log::Report> {
         let take = &self.slot.take;
-        let frames =
-            |seconds: f64| (seconds * f64::from(process_capture::SAMPLE_RATE)).round() as u64;
+        let frames = |seconds: f64| {
+            numeric::saturating_u64((seconds * f64::from(process_capture::SAMPLE_RATE)).round())
+        };
         let places: Vec<_> = take
             .levels
             .gap_marks(take.base.as_ref()?)
@@ -5226,7 +5701,7 @@ impl AudioLibraryApp {
         })
     }
 
-    /// Hält die Lücken einer gescheiterten oder abgebrochenen Aufnahme fest.
+    /// Holds the gaps of a failed or aborted recording.
     #[cfg(target_os = "windows")]
     fn log_lost_gaps(&mut self, reason: &str) {
         let outcome = gap_log::Outcome::Unrepaired(reason.to_owned());
@@ -5235,35 +5710,40 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Was der Webplayer gerade meldet. Titel-IDs, Frames und Zeitstempel
-    /// stehen nur im Hinweistext.
+    /// What the web player is reporting. Track IDs, frames and timestamps are only in the
+    /// reference text.
     #[cfg(target_os = "windows")]
     fn render_player_diagnostics(&self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("Webplayer").strong());
-        let state = self
-            .slot
-            .playback_state
-            .map_or("Noch keine Meldung", tracks::PlaybackState::description);
-        ui.label(egui::RichText::new(format!("Zustand: {state}")).color(MUTED));
+        let state = self.slot.playback_state.map_or(
+            tr!("Noch keine Meldung", "No report yet"),
+            tracks::PlaybackState::description,
+        );
+        ui.label(egui::RichText::new(trf!("Zustand: {state}", "State: {state}")).color(MUTED));
         let observed = self.slot.track_boundary.as_ref();
         if let Some(track) = &self.slot.current_track {
-            // Sonst nennt schon die Zeile darunter denselben Titel.
+            // Otherwise, the line below already calls the same track.
             if observed.is_none_or(|observation| observation.track.id != track.id) {
                 ui.label(
-                    egui::RichText::new(format!(
+                    egui::RichText::new(trf!(
                         "Titel im Webplayer: „{}“ · Anfang noch nicht erkannt",
+                        "Track in the web player: “{}” · start not recognised yet",
                         track.title
                     ))
                     .color(MUTED),
                 )
-                .on_hover_text(format!("Titel-ID: {}", track.id));
+                .on_hover_text(trf!("Titel-ID: {}", "Track ID: {}", track.id));
             }
         }
         for (label, open_end, observation) in [
-            ("Beobachteter Titel", "Ende noch nicht erreicht", observed),
             (
-                "Vorheriger Titel",
-                "Ende nicht erkannt",
+                tr!("Beobachteter Titel", "Observed track"),
+                tr!("Ende noch nicht erreicht", "End not reached yet"),
+                observed,
+            ),
+            (
+                tr!("Vorheriger Titel", "Previous track"),
+                tr!("Ende nicht erkannt", "End not recognised"),
                 self.slot.previous_track_boundary.as_ref(),
             ),
         ] {
@@ -5278,17 +5758,28 @@ impl AudioLibraryApp {
         ui.add_space(6.0);
     }
 
-    /// Lücken dieser Sitzung mit Stelle, Länge und Ergebnis, die neueste
-    /// Aufnahme zuerst.
+    /// Gaps of this session with location, length and result, the latest recording first.
     #[cfg(target_os = "windows")]
     fn render_gap_diagnostics(&self, ui: &mut egui::Ui) {
         let running = (self.slot.take_is_live() && self.slot.take.end == take::End::Recording)
             .then(|| self.running_gaps(gap_log::Outcome::Open))
             .flatten();
-        ui.label(egui::RichText::new("Lücken in den Aufnahmen dieser Sitzung").strong());
+        ui.label(
+            egui::RichText::new(tr!(
+                "Lücken in den Aufnahmen dieser Sitzung",
+                "Gaps in this session's recordings"
+            ))
+            .strong(),
+        );
         let reports: Vec<_> = running.iter().chain(self.gap_log.newest_first()).collect();
         if reports.is_empty() {
-            ui.label(egui::RichText::new("Keine Lücke in der Musik erkannt.").color(MUTED));
+            ui.label(
+                egui::RichText::new(tr!(
+                    "Keine Lücke in der Musik erkannt.",
+                    "No gap in the music detected."
+                ))
+                .color(MUTED),
+            );
         } else {
             egui::ScrollArea::vertical()
                 .id_salt("gap_diagnostics")
@@ -5317,9 +5808,8 @@ impl AudioLibraryApp {
         ui.add_space(6.0);
     }
 
-    /// Übernimmt Titel, Lage und Position der laufenden Aufnahme in die
-    /// Pegelanzeige. Im automatischen Lauf bleibt nach dem gemeldeten
-    /// Titelende alles stehen.
+    /// Applies track, location and position of the ongoing recording to the signal level
+    /// display. In the automatic run, everything stops after the reported track end.
     #[cfg(target_os = "windows")]
     fn follow_take(&mut self) {
         if !self.slot.take_is_live() || self.slot.take.end != take::End::Recording {
@@ -5371,8 +5861,8 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Liest im Hintergrund die zuletzt gespeicherte Aufnahme, damit die
-    /// Pegelanzeige schon nach dem Start etwas zeigt.
+    /// Read the last recorded audio in the background so that the signal level indicator
+    /// shows something after the start.
     #[cfg(target_os = "windows")]
     fn load_last_take(&mut self, ctx: &egui::Context) {
         let finished = self.history.iter().map(|entry| take::Candidate {
@@ -5386,8 +5876,7 @@ impl AudioLibraryApp {
             ),
             completed: Some(entry.completed_unix_seconds),
         });
-        // Aufnahmen mit Lücke stehen nicht im Verlauf, sondern als Ausgabe
-        // ihrer Aufgabe.
+        // Recordings with gaps are not in the history, but as an output of their task.
         let unfinished = self.task_outputs.iter().map(|(id, path)| take::Candidate {
             path: path.clone(),
             track_id: Some(id.clone()),
@@ -5421,23 +5910,34 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Zeigt die gelesene letzte Aufnahme, wenn inzwischen keine neue
-    /// begonnen hat.
+    /// Shows the read last recording if no new one has begun in the meantime.
     #[cfg(target_os = "windows")]
     fn poll_last_take(&mut self) {
         use std::sync::mpsc::TryRecvError;
 
-        let result = match self.last_take.as_ref().map(|loading| loading.try_recv()) {
+        let result = match self
+            .last_take
+            .as_ref()
+            .map(std::sync::mpsc::Receiver::try_recv)
+        {
             None | Some(Err(TryRecvError::Empty)) => return,
             Some(Ok(result)) => result,
-            Some(Err(TryRecvError::Disconnected)) => Err("Lesethread unerwartet beendet".into()),
+            Some(Err(TryRecvError::Disconnected)) => Err(tr!(
+                "Lesethread unerwartet beendet",
+                "Reading thread ended unexpectedly"
+            )
+            .into()),
         };
         self.last_take = None;
         match result {
             Ok(Some(take)) if self.slot.take.title.is_empty() && !self.slot.take_is_live() => {
                 self.slot.take = take;
                 let outcome = gap_log::Outcome::Unrepaired(
-                    "Die zuletzt gespeicherte Datei enthält die Stille".into(),
+                    tr!(
+                        "Die zuletzt gespeicherte Datei enthält die Stille",
+                        "The last saved file contains the silence"
+                    )
+                    .into(),
                 );
                 if let Some(mut report) = self.running_gaps(outcome) {
                     report.trimmed = Some(0);
@@ -5455,9 +5955,8 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Sucht das Cover zum Titel der Pegelanzeige. Ein gefundenes Bild bleibt
-    /// stehen, auch wenn die Aufgabe nach dem Speichern samt Bilddatei
-    /// entfernt wird.
+    /// Find the cover to the track of the signal level indicator. A found image remains,
+    /// even if the task is removed after saving together with the image file.
     #[cfg(target_os = "windows")]
     fn update_take_cover(&mut self, ctx: &egui::Context) {
         const RETRY: std::time::Duration = std::time::Duration::from_secs(1);
@@ -5482,7 +5981,7 @@ impl AudioLibraryApp {
             let folder = self.task_covers_dir.as_deref()?;
             task_store::load_cover(folder, take.track_id.as_deref()?).ok()?
         };
-        // Ein unlesbares Bild wurde schon beim Empfang gemeldet.
+        // An unreadable picture was already reported at reception.
         let image = take
             .cover
             .clone()
@@ -5495,8 +5994,8 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Daten der Karte mit der Pegelanzeige: die laufende Aufnahme, sonst die
-    /// zuletzt beendete.
+    /// Data of the card with the signal level indicator: the ongoing recording, otherwise
+    /// the last one ended.
     #[cfg(target_os = "windows")]
     fn recording_card(&self) -> RecordingCard<'_> {
         let take = &self.slot.take;
@@ -5506,18 +6005,22 @@ impl AudioLibraryApp {
         let gaps = take.gaps();
         let (status, status_color, hint) = match &take.end {
             _ if empty => (String::new(), MUTED, None),
-            take::End::Cancelled => ("abgebrochen".to_owned(), MUTED, None),
-            take::End::Failed(reason) => {
-                ("Fehler".to_owned(), level_view::FAULT, Some(reason.clone()))
-            }
+            take::End::Cancelled => (tr!("abgebrochen", "cancelled").to_owned(), MUTED, None),
+            take::End::Failed(reason) => (
+                tr!("Fehler", "Error").to_owned(),
+                level_view::FAULT,
+                Some(reason.clone()),
+            ),
             running_or_saved => {
                 let status = match running_or_saved {
                     take::End::Recording if placed => {
                         format!("{:.0} %", take.position / take.duration * 100.0)
                     }
-                    take::End::Recording => "Warte auf den Titelstart".to_owned(),
-                    take::End::Saved => "gespeichert".to_owned(),
-                    _ => "wird gespeichert".to_owned(),
+                    take::End::Recording => {
+                        tr!("Warte auf den Titelstart", "Waiting for the track start").to_owned()
+                    }
+                    take::End::Saved => tr!("gespeichert", "saved").to_owned(),
+                    _ => tr!("wird gespeichert", "saving").to_owned(),
                 };
                 let repeat = take
                     .track_id
@@ -5530,12 +6033,21 @@ impl AudioLibraryApp {
                     .map(|gaps| live_gap_text(gaps, repeat));
                 if gaps > 0 || live_gaps.is_some() {
                     let hint = live_gaps.unwrap_or_else(|| {
-                        format!(
+                        trf!(
                             "{gaps} {} in der Musik, in der Anzeige rot markiert.",
-                            if gaps == 1 { "Lücke" } else { "Lücken" }
+                            "{gaps} {} in the music, marked red in the display.",
+                            if gaps == 1 {
+                                tr!("Lücke", "gap")
+                            } else {
+                                tr!("Lücken", "gaps")
+                            }
                         )
                     });
-                    (format!("{status} · Lücke"), level_view::FAULT, Some(hint))
+                    (
+                        trf!("{status} · Lücke", "{status} · gap"),
+                        level_view::FAULT,
+                        Some(hint),
+                    )
                 } else {
                     (status, TASK_DONE, None)
                 }
@@ -5544,7 +6056,7 @@ impl AudioLibraryApp {
         RecordingCard {
             cover: self.take_cover.texture.as_ref(),
             title: if take.title.is_empty() && live {
-                "Webplayer-Aufnahme"
+                tr!("Webplayer-Aufnahme", "Web player recording")
             } else {
                 &take.title
             },
@@ -5563,13 +6075,13 @@ impl AudioLibraryApp {
             view: level_view::View {
                 base: take.base,
                 hint: if live {
-                    "Warte auf den Titelstart"
+                    tr!("Warte auf den Titelstart", "Waiting for the track start")
                 } else if !empty {
-                    "Kein Titelstart erkannt"
+                    tr!("Kein Titelstart erkannt", "No track start detected")
                 } else if self.last_take.is_some() {
-                    "Letzte Aufnahme wird gelesen …"
+                    tr!("Letzte Aufnahme wird gelesen …", "Reading last recording …")
                 } else {
-                    "Noch keine Aufnahme"
+                    tr!("Noch keine Aufnahme", "No recording yet")
                 },
                 position: take.position,
                 duration: take.duration,
@@ -5579,8 +6091,7 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Karte über der Aufgabentabelle: Titel, Zeit, Zustand und die große
-    /// Pegelanzeige.
+    /// Map above the task table: track, time, status and the large signal level indicator.
     #[cfg(target_os = "windows")]
     fn render_recording_card(ui: &mut egui::Ui, card: &RecordingCard<'_>) {
         egui::Frame::default()
@@ -5592,12 +6103,12 @@ impl AudioLibraryApp {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     if card.view.live {
-                        // Roter Punkt, der langsam pulsiert, wie eine
-                        // Aufnahmelampe.
+                        // Red dot that pulsates slowly, like a recording lamp.
                         let (dot, _) =
                             ui.allocate_exact_size(egui::vec2(12.0, 20.0), egui::Sense::hover());
-                        let pulse =
-                            (ui.input(|input| input.time) * std::f64::consts::PI).sin() as f32;
+                        let pulse = numeric::f32_from_f64(
+                            (ui.input(|input| input.time) * std::f64::consts::PI).sin(),
+                        );
                         ui.painter().circle_filled(
                             dot.center(),
                             5.0,
@@ -5673,17 +6184,32 @@ impl AudioLibraryApp {
         self.slot
             .webview
             .as_ref()
-            .ok_or_else(|| "Webplayer ist nicht verfügbar".to_owned())?
+            .ok_or_else(|| {
+                tr!(
+                    "Webplayer ist nicht verfügbar",
+                    "Web player is not available"
+                )
+                .to_owned()
+            })?
             .evaluate_script(
                 "document.querySelectorAll('audio,video').forEach(element => element.pause());",
             )
-            .map_err(|error| format!("Wiedergabe konnte nicht angehalten werden: {error}"))
+            .map_err(|error| {
+                trf!(
+                    "Wiedergabe konnte nicht angehalten werden: {error}",
+                    "Playback could not be paused: {error}"
+                )
+            })
     }
 
     #[cfg(target_os = "windows")]
     fn retry_unverified_tasks(&mut self) {
         let Some(path) = &self.task_outputs_path else {
-            self.track_status = "Aufgabenausgaben sind nicht verfügbar.".into();
+            self.track_status = tr!(
+                "Aufgabenausgaben sind nicht verfügbar.",
+                "Task outputs are not available."
+            )
+            .into();
             app_log::info(app_log::Area::Tasks, &self.track_status);
             return;
         };
@@ -5699,20 +6225,25 @@ impl AudioLibraryApp {
                 if self.task_aborts.len() != before {
                     self.save_task_aborts();
                 }
-                self.track_status =
-                    "Aufgenommene Titel erneut vorgemerkt; Dateien bleiben erhalten.".into();
+                self.track_status = tr!(
+                    "Aufgenommene Titel erneut vorgemerkt; Dateien bleiben erhalten.",
+                    "Recorded tracks queued again; files are kept."
+                )
+                .into();
             }
             Err(error) => {
-                self.track_status =
-                    format!("Aufgabenstatus konnte nicht gespeichert werden: {error}");
+                self.track_status = trf!(
+                    "Aufgabenstatus konnte nicht gespeichert werden: {error}",
+                    "Task status could not be saved: {error}"
+                );
             }
         }
         app_log::info(app_log::Area::Tasks, &self.track_status);
     }
 
-    /// Übernimmt den Titeltext des Webplayers für eine Aufgabe, deren Liste
-    /// einen anderen Text gezeigt hatte. Maßgeblich ist die ID; Dateiname,
-    /// Tags und Verlauf folgen dem Webplayer.
+    /// Takes over the track text of the web player for a task whose list had shown a
+    /// different text. Decisive is the ID; file name, tags and history follow the web
+    /// player.
     #[cfg(target_os = "windows")]
     fn apply_player_title(&mut self, id: &str, old: &str, title: &str) {
         self.slot.retitled = true;
@@ -5735,10 +6266,9 @@ impl AudioLibraryApp {
         );
     }
 
-    /// Ordnet eine während der Aufnahme gemeldete Lücke ein. In der Musik
-    /// liegt sie, wenn sie zwischen dem empfangenen Start und dem empfangenen
-    /// Ende des laufenden Titels beginnt; davor liegt der Vorlauf, der später
-    /// abgeschnitten wird.
+    /// Assigns a gap reported during the recording. In the music it lies when it begins
+    /// between the received start and the received end of the running track; in front of it
+    /// lies the lead, which is later cut off.
     #[cfg(target_os = "windows")]
     fn note_live_gap(
         live_gaps: &mut Option<LiveGaps>,
@@ -5760,7 +6290,8 @@ impl AudioLibraryApp {
                 in_music.then(|| {
                     (
                         observation.track.title.clone(),
-                        observation.start + (gap.start - start) as f64 / f64::from(rate),
+                        observation.start
+                            + numeric::f64_from_u64(gap.start - start) / f64::from(rate),
                     )
                 })
             });
@@ -5792,10 +6323,9 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Setzt eine Aufgabe auf „Vorgemerkt“ zurück: Ausgabestatus, Hinweis
-    /// und Fehleranzeige verfallen, vorhandene Dateien bleiben erhalten. Das
-    /// geht auch während einer automatischen Aufnahme, nur nicht für den
-    /// Titel, der gerade aufgenommen wird.
+    /// Resets a task to “Remarked”: Output status, note and error display expire, existing
+    /// files are retained. This is also possible during an automatic recording, but not for
+    /// the track that is currently being recorded.
     #[cfg(target_os = "windows")]
     fn reset_task(&mut self, id: &str) {
         if self
@@ -5804,8 +6334,11 @@ impl AudioLibraryApp {
             .as_ref()
             .is_some_and(|run| run.track().id == id)
         {
-            self.track_status =
-                "Der Titel wird gerade aufgenommen und kann nicht zurückgesetzt werden.".into();
+            self.track_status = tr!(
+                "Der Titel wird gerade aufgenommen und kann nicht zurückgesetzt werden.",
+                "The track is being recorded and cannot be reset."
+            )
+            .into();
             app_log::info(app_log::Area::Tasks, &self.track_status);
             return;
         }
@@ -5816,15 +6349,21 @@ impl AudioLibraryApp {
             .map_or_else(|| id.to_owned(), |track| track.title.clone());
         if self.task_outputs.contains_key(id) {
             let Some(path) = &self.task_outputs_path else {
-                self.track_status = "Aufgabenausgaben sind nicht verfügbar.".into();
+                self.track_status = tr!(
+                    "Aufgabenausgaben sind nicht verfügbar.",
+                    "Task outputs are not available."
+                )
+                .into();
                 app_log::info(app_log::Area::Tasks, &self.track_status);
                 return;
             };
             let mut outputs = self.task_outputs.clone();
             outputs.remove(id);
             if let Err(error) = task_store::save_outputs(path, &outputs) {
-                self.track_status =
-                    format!("Aufgabenstatus konnte nicht gespeichert werden: {error}");
+                self.track_status = trf!(
+                    "Aufgabenstatus konnte nicht gespeichert werden: {error}",
+                    "Task status could not be saved: {error}"
+                );
                 app_log::info(app_log::Area::Tasks, &self.track_status);
                 return;
             }
@@ -5837,26 +6376,27 @@ impl AudioLibraryApp {
         if self.task_output_notes.remove(id).is_some() {
             self.save_task_output_notes();
         }
-        // Ein in dieser Sitzung abgebrochener Titel ist danach wieder offen.
+        // A track cancelled in this session is open again afterwards.
         self.session_skipped.remove(id);
-        self.track_status =
-            format!("„{title}“ zurückgesetzt; vorhandene Dateien bleiben erhalten.");
+        self.track_status = trf!(
+            "„{title}“ zurückgesetzt; vorhandene Dateien bleiben erhalten.",
+            "“{title}” reset; existing files are kept."
+        );
         app_log::info(app_log::Area::Tasks, &self.track_status);
     }
 
-    /// Die automatische Aufnahme läuft oder wartet auf den nächsten Titel.
+    /// The automatic recording is running or waiting for the next track.
     #[cfg(target_os = "windows")]
     fn automatic_active(&self) -> bool {
         self.automatic_session || self.slot.automatic_recording.is_some()
     }
 
-    /// Nächster offene Titel, der nicht gerade läuft und in dieser Sitzung
-    /// nicht abgebrochen wurde.
+    /// Next open track, which is not running straight and has not been canceled in this
+    /// session.
     #[cfg(target_os = "windows")]
     fn next_unclaimed_task(&self) -> Option<tracks::Track> {
-        // Der Titel lief schon, also zählen weder eine vorhandene Ausgabe
-        // (Wiederholung nach einer Lücke) noch eine Pause: „Aufnehmen“
-        // startet auch pausierte Titel.
+        // The track was already running, so neither an existing output (repetition after a
+        // gap) nor a pause count: “Record” also starts paused track.
         let restart = self
             .restart_next
             .as_ref()
@@ -5884,8 +6424,8 @@ impl AudioLibraryApp {
             .cloned()
     }
 
-    /// Nimmt die offenen Titel einer Gruppe nacheinander auf; `group` ist der
-    /// Name des Albums oder der Playlist, `None` für Titel ohne Gruppe.
+    /// Records the open track of a group one by one; `group` is the name of the album or
+    /// playlist, `None` for track without a group.
     #[cfg(target_os = "windows")]
     fn start_group_recording(&mut self, group: Option<String>) {
         app_log::info(
@@ -5902,8 +6442,8 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Beginnt einen wartenden Start, sobald der Webplayer bereit ist, oder
-    /// gibt ihn nach `PAUSE_BEFORE_START` mit einer Meldung auf.
+    /// Starts a waiting start as soon as the web player is ready, or gives it up after
+    /// `PAUSE_BEFORE_START` with a message.
     #[cfg(target_os = "windows")]
     fn drive_pending_start(&mut self, ctx: &egui::Context) {
         let Some(pending) = &self.pending_start else {
@@ -5919,8 +6459,8 @@ impl AudioLibraryApp {
         } else if std::time::Instant::now() >= pending.until {
             self.pending_start = None;
             self.session_group = None;
-            self.track_status = format!(
-                "Automatische Aufnahme nicht gestartet: Der Webplayer hat nicht innerhalb von {} s angehalten.",
+            self.track_status = trf!(
+                "Automatische Aufnahme nicht gestartet: Der Webplayer hat nicht innerhalb von {} s angehalten.", "Automatic recording not started: the web player did not pause within {} s.",
                 PAUSE_BEFORE_START.as_secs()
             );
             app_log::info(app_log::Area::Tasks, &self.track_status);
@@ -5929,20 +6469,29 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Grund, warum gerade kein Titel beginnen kann.
+    /// Reason why no track can start right now.
     #[cfg(target_os = "windows")]
     #[must_use]
     fn slot_not_ready(&self) -> Option<&'static str> {
         if self.slot.automatic_recording.is_some() {
-            Some(SLOT_BUSY)
+            Some(slot_busy())
         } else if self.audio_output_blocks() {
-            Some(NO_AUDIO_OUTPUT)
+            Some(no_audio_output())
         } else if !self.webplayer_recording_can_start() || self.output_folder.is_none() {
-            Some("Webplayer, Ausgabeordner und WAV oder FLAC werden benötigt.")
+            Some(tr!(
+                "Webplayer, Ausgabeordner und WAV oder FLAC werden benötigt.",
+                "Web player, output folder and WAV or FLAC are required."
+            ))
         } else if !self.recognition_enabled {
-            Some("Die Titelerkennung muss eingeschaltet sein.")
+            Some(tr!(
+                "Die Titelerkennung muss eingeschaltet sein.",
+                "Track recognition must be switched on."
+            ))
         } else if self.slot.webview.is_none() {
-            Some("Der Webplayer ist noch nicht geladen.")
+            Some(tr!(
+                "Der Webplayer ist noch nicht geladen.",
+                "The web player is not loaded yet."
+            ))
         } else if !matches!(
             self.slot.playback_state,
             Some(
@@ -5951,47 +6500,76 @@ impl AudioLibraryApp {
                     | tracks::PlaybackState::NoMedia
             )
         ) {
-            Some(PLAYBACK_NOT_PAUSED)
+            Some(playback_not_paused())
         } else {
             None
         }
     }
 
-    /// Startet die automatische Aufnahme der offenen Aufgaben. Mit
-    /// `preferred` beginnt sie mit diesem Titel, danach folgen die übrigen
-    /// offenen Titel nacheinander.
+    /// Why the automatic recording cannot start now, or `None` if it can.
     #[cfg(target_os = "windows")]
-    fn start_automatic_recording(&mut self, preferred: Option<&str>) {
-        let error = if self.audio_output_blocks() {
-            Some(NO_AUDIO_OUTPUT)
+    fn automatic_start_blocker(&self) -> Option<&'static str> {
+        if self.audio_output_blocks() {
+            Some(no_audio_output())
         } else if self.convert_page.running() {
-            Some("Eine Konvertierung läuft; bitte warten oder sie abbrechen.")
+            Some(tr!(
+                "Eine Konvertierung läuft; bitte warten oder sie abbrechen.",
+                "A conversion is running; please wait or cancel it."
+            ))
         } else if self.tasks_load_error.is_some() {
-            Some("Die Aufgabenliste konnte nicht geladen werden.")
+            Some(tr!(
+                "Die Aufgabenliste konnte nicht geladen werden.",
+                "The task list could not be loaded."
+            ))
         } else if self.task_outputs_error.is_some() || self.task_outputs_path.is_none() {
-            Some("Der Status der Aufgabenausgaben konnte nicht geladen werden.")
+            Some(tr!(
+                "Der Status der Aufgabenausgaben konnte nicht geladen werden.",
+                "The status of the task outputs could not be loaded."
+            ))
         } else if self.output_folder.is_none()
             || !matches!(
                 self.output_format,
                 Some(output_folder::OutputFormat::Wav | output_folder::OutputFormat::Flac)
             )
         {
-            Some("Ausgabeordner und WAV oder FLAC werden benötigt.")
+            Some(tr!(
+                "Ausgabeordner und WAV oder FLAC werden benötigt.",
+                "Output folder and WAV or FLAC are required."
+            ))
         } else if !self.recognition_enabled {
-            Some("Die Titelerkennung muss eingeschaltet sein.")
+            Some(tr!(
+                "Die Titelerkennung muss eingeschaltet sein.",
+                "Track recognition must be switched on."
+            ))
         } else if self.tasks.is_empty() {
-            Some("Es sind keine Titel vorgemerkt.")
+            Some(tr!(
+                "Es sind keine Titel vorgemerkt.",
+                "No tracks are queued."
+            ))
         } else if self
             .tasks
             .iter()
             .all(|track| self.task_outputs.contains_key(&track.id))
         {
-            Some("Keine offenen Aufgaben; aufgenommene Titel können erneut vorgemerkt werden.")
+            Some(tr!(
+                "Keine offenen Aufgaben; aufgenommene Titel können erneut vorgemerkt werden.",
+                "No open tasks; recorded tracks can be queued again."
+            ))
         } else {
             None
-        };
+        }
+    }
+
+    /// Starts the automatic recording of open tasks. With `preferred`, she starts with this
+    /// track, then the remaining open tracks follow one after the other.
+    #[cfg(target_os = "windows")]
+    fn start_automatic_recording(&mut self, preferred: Option<&str>) {
+        let error = self.automatic_start_blocker();
         if let Some(error) = error {
-            self.track_status = format!("Automatische Aufnahme nicht gestartet: {error}");
+            self.track_status = trf!(
+                "Automatische Aufnahme nicht gestartet: {error}",
+                "Automatic recording not started: {error}"
+            );
             app_log::info(app_log::Area::Tasks, &self.track_status);
             return;
         }
@@ -6003,7 +6581,7 @@ impl AudioLibraryApp {
                     .find(|track| track.id == id && !self.task_outputs.contains_key(id))
                     .cloned()
                 else {
-                    self.track_status = "Für diesen Titel liegt bereits eine Aufnahme vor; bitte zuerst erneut vormerken.".into();
+                    self.track_status = tr!("Für diesen Titel liegt bereits eine Aufnahme vor; bitte zuerst erneut vormerken.", "This track has already been recorded; please queue it again first.").into();
                     app_log::info(app_log::Area::Tasks, &self.track_status);
                     return;
                 };
@@ -6012,9 +6590,9 @@ impl AudioLibraryApp {
             None => None,
         };
         if let Some(reason) = self.slot_not_ready() {
-            // Läuft der Webplayer nur noch, hält die App ihn selbst an und
-            // beginnt, sobald er pausiert meldet.
-            if reason == PLAYBACK_NOT_PAUSED
+            // If the web player only runs, the app stops it itself and starts as soon as it
+            // reports paused.
+            if reason == playback_not_paused()
                 && self.slot.playback_state == Some(tracks::PlaybackState::Playing)
             {
                 match self.pause_webplayer() {
@@ -6023,19 +6601,26 @@ impl AudioLibraryApp {
                             preferred: preferred.map(|track| track.id),
                             until: std::time::Instant::now() + PAUSE_BEFORE_START,
                         });
-                        self.track_status =
-                            "Webplayer wird angehalten; die automatische Aufnahme beginnt danach."
-                                .into();
+                        self.track_status = tr!(
+                            "Webplayer wird angehalten; die automatische Aufnahme beginnt danach.",
+                            "Pausing the web player; automatic recording starts afterwards."
+                        )
+                        .into();
                     }
                     Err(error) => {
-                        self.track_status =
-                            format!("Automatische Aufnahme nicht gestartet: {error}");
+                        self.track_status = trf!(
+                            "Automatische Aufnahme nicht gestartet: {error}",
+                            "Automatic recording not started: {error}"
+                        );
                     }
                 }
                 app_log::info(app_log::Area::Tasks, &self.track_status);
                 return;
             }
-            self.track_status = format!("Automatische Aufnahme nicht gestartet: {reason}");
+            self.track_status = trf!(
+                "Automatische Aufnahme nicht gestartet: {reason}",
+                "Automatic recording not started: {reason}"
+            );
             app_log::info(app_log::Area::Tasks, &self.track_status);
             return;
         }
@@ -6049,8 +6634,11 @@ impl AudioLibraryApp {
             self.browse_error = None;
         }
         let Some(track) = preferred.or_else(|| self.next_unclaimed_task()) else {
-            self.track_status =
-                "Automatische Aufnahme nicht gestartet: Alle offenen Titel sind pausiert.".into();
+            self.track_status = tr!(
+                "Automatische Aufnahme nicht gestartet: Alle offenen Titel sind pausiert.",
+                "Automatic recording not started: all open tracks are paused."
+            )
+            .into();
             app_log::info(app_log::Area::Tasks, &self.track_status);
             return;
         };
@@ -6059,16 +6647,24 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Startet auf `self.slot` den automatischen Lauf für `track`.
-    /// `false`, wenn die Aufnahme nicht beginnen konnte.
+    /// Starts the automatic run for `track` on `self.slot`. `false` if the recording could
+    /// not begin.
     #[cfg(target_os = "windows")]
     fn start_slot_run(&mut self, track: tracks::Track) -> bool {
         let Some(run) = automatic_recording::Run::new(vec![track]) else {
-            self.track_status = "Automatische Aufnahme: ungültige Aufgabenliste.".into();
+            self.track_status = tr!(
+                "Automatische Aufnahme: ungültige Aufgabenliste.",
+                "Automatic recording: invalid task list."
+            )
+            .into();
             app_log::info(app_log::Area::Tasks, &self.track_status);
             return false;
         };
-        self.track_status = format!("Automatische Aufnahme startet: {}", run.track().title);
+        self.track_status = trf!(
+            "Automatische Aufnahme startet: {}",
+            "Automatic recording starting: {}",
+            run.track().title
+        );
         app_log::info(app_log::Area::Tasks, &self.track_status);
         let run_track_id = run.track().id.clone();
         self.restart_next = None;
@@ -6089,32 +6685,60 @@ impl AudioLibraryApp {
         true
     }
 
-    /// Der Webplayer ist gerade auf dem Bildschirm. Die
-    /// Webansicht ist ein eigenes Fenster über der Oberfläche; solange ein
-    /// Dialog darüber liegen muss, wird sie geparkt.
+    /// The web player is currently on the screen. The web view is its own window above the
+    /// surface; as long as a dialog has to lie above it, it is parked.
     #[cfg(target_os = "windows")]
     fn slot_shown(&self) -> bool {
         self.music_shown() && self.browse.is_none()
     }
 
-    /// Die Musikseite ist offen, und kein Dialog muss über ihr liegen.
+    /// The music side is open, and no dialogue has to be above it.
     #[cfg(target_os = "windows")]
+    /// Moves the keyboard focus from the web views back to the main window.
+    ///
+    /// A parked web view keeps the Win32 keyboard focus, so key presses would still go to
+    /// the web page. Clicking into the app does not take the focus back: winit handles
+    /// `WM_LBUTTONDOWN` without `SetFocus` (winit 0.30.13,
+    /// `platform_impl/windows/event_loop.rs`), and key messages go to the window with the
+    /// focus (Win32 documentation, "About Keyboard Input"). `WebView::focus_parent` calls
+    /// `SetFocus` on the parent window (wry 0.58.2, `webview2/mod.rs`).
+    #[cfg(target_os = "windows")]
+    fn return_keyboard_focus(&self) {
+        for (name, view) in [
+            ("Webplayer", self.slot.webview.as_ref()),
+            ("Ansicht zum Stöbern", self.browse.as_ref()),
+        ] {
+            let Some(view) = view else {
+                continue;
+            };
+            match view.focus_parent() {
+                Ok(()) => app_log::debug(
+                    app_log::Area::Webplayer,
+                    format!("Tastaturfokus von {name} an das Hauptfenster zurückgegeben"),
+                ),
+                Err(error) => app_log::info(
+                    app_log::Area::Webplayer,
+                    format!("Tastaturfokus von {name} nicht zurückgegeben: {error}"),
+                ),
+            }
+        }
+    }
+
     fn music_shown(&self) -> bool {
         self.page == Page::Music && !self.selection_open && !self.close_prompt
     }
 
-    /// Die Seite, die der Nutzer bedient: die Ansicht zum Stöbern oder der
-    /// Webplayer selbst.
+    /// The page that the user serves: the view to browse or the web player itself.
     #[cfg(target_os = "windows")]
     fn used_view(&self) -> Option<&wry::WebView> {
         self.browse.as_ref().or(self.slot.webview.as_ref())
     }
 
-    /// Lautsprecher-Knopf zum Mithören, auch zwischen den Titeln und ohne
-    /// Lauf; dann gilt er ab der nächsten Aufnahme. Durchgestrichen,
-    /// solange stumm aufgenommen wird, mit Schallwellen beim Mithören. Die
-    /// Prozessaufnahme greift den Ton vor der Gerätestummschaltung ab
-    /// (Messung in `output_mute.rs`); Mithören ändert die Aufnahme nicht.
+    /// Loudspeaker button for listening, also between the tracks and without running; then
+    /// it applies from the next recording. Striked out, as long as silent recording is
+    /// carried out, with sound waves while listening. The process recording taps the sound
+    /// before the device is silenced (measurement in `output_mute.rs`); listening does not
+    /// change the recording.
     #[cfg(target_os = "windows")]
     fn render_listen_button(&mut self, ui: &mut egui::Ui) {
         let title = self.slot.automatic_recording.as_ref().map_or_else(
@@ -6122,9 +6746,15 @@ impl AudioLibraryApp {
             |run| format!("laufender Titel „{}“", run.track().title),
         );
         let hint = if self.listening {
-            "Mithören beenden: wieder stumm aufnehmen"
+            tr!(
+                "Mithören beenden: wieder stumm aufnehmen",
+                "Stop listening: record muted again"
+            )
         } else {
-            "Mithören: Stummschaltung aufheben, bis du das Mithören wieder ausschaltest"
+            tr!(
+                "Mithören: Stummschaltung aufheben, bis du das Mithören wieder ausschaltest",
+                "Listen: unmute until you switch listening off again"
+            )
         };
         if !Self::speaker_button(ui, self.listening)
             .on_hover_text(hint)
@@ -6141,11 +6771,9 @@ impl AudioLibraryApp {
         app_log::info(app_log::Area::Recording, message);
     }
 
-    /// Ob das Mithören gerade die Stummschaltung aufhebt: nur, solange der
-    /// Lauf seinen eigenen Titel startet oder spielt. Zwischen den Titeln,
-    /// am Titelende und nach dem Lauf bleibt es stumm, denn nach dem
-    /// Titelende startet der Webplayer von sich aus einen weiteren Titel
-    /// (gemessen 67 ms danach), und vor dem Start wartet der Lauf auf Stille.
+    /// Enable monitoring only while the run starts or plays its own track. Stay muted
+    /// between tracks and after the run. The player can start another track automatically
+    /// (observed after 67 ms), and each run waits for silence before starting.
     #[cfg(target_os = "windows")]
     fn listening_now(&self) -> bool {
         self.listening
@@ -6158,8 +6786,8 @@ impl AudioLibraryApp {
             })
     }
 
-    /// Knopf mit gezeichnetem Lautsprecher: mit `sounding` grün mit
-    /// Schallwellen, sonst grau und durchgestrichen.
+    /// Button with drawn loudspeaker: with `sounding` green with sound waves, otherwise grey
+    /// and crossed out.
     #[cfg(target_os = "windows")]
     fn speaker_button(ui: &mut egui::Ui, sounding: bool) -> egui::Response {
         let size = egui::vec2(32.0, ui.spacing().interact_size.y.max(22.0));
@@ -6190,7 +6818,7 @@ impl AudioLibraryApp {
             MUTED
         };
         let c = rect.center() - egui::vec2(4.0, 0.0);
-        // Gehäuse und Trichter.
+        // Housing and funnel.
         painter.add(egui::Shape::convex_polygon(
             vec![
                 c + egui::vec2(-6.0, -3.0),
@@ -6208,14 +6836,14 @@ impl AudioLibraryApp {
             for radius in [5.0_f32, 9.0] {
                 let points: Vec<egui::Pos2> = (0..=8)
                     .map(|step| {
-                        let angle = -0.8 + 1.6 * step as f32 / 8.0;
+                        let angle = -0.8 + 1.6 * numeric::f32_from_i32(step) / 8.0;
                         c + egui::vec2(4.0 + radius * angle.cos(), radius * angle.sin())
                     })
                     .collect();
                 painter.add(egui::Shape::line(points, stroke));
             }
         } else {
-            // Schräger Strich über den ganzen Lautsprecher.
+            // An oblique stroke across the entire speaker.
             painter.line_segment(
                 [c + egui::vec2(-8.0, 8.0), c + egui::vec2(10.0, -8.0)],
                 egui::Stroke::new(2.0, color),
@@ -6224,18 +6852,18 @@ impl AudioLibraryApp {
         response
     }
 
-    /// Ob das Ausgabegerät gerade stumm sein soll: während einer Aufnahme,
-    /// außer das Mithören ist gerade wirksam (`listening_now`).
+    /// Whether the output device should be muted right now: during a recording, unless
+    /// listening is currently effective (`listening_now`).
     #[cfg(target_os = "windows")]
     fn mute_wanted(&self) -> bool {
         (self.slot.automatic_recording.is_some() || self.slot.process_recording.is_some())
             && !self.listening_now()
     }
 
-    /// Schaltet das Ausgabegerät stumm, solange eine Aufnahme oder eine
-    /// automatische Aufnahme läuft, und stellt danach den vorherigen Zustand
-    /// her. Gelingt das Stummschalten nicht oder wechselt das Standardgerät,
-    /// endet die automatische Aufnahme, damit nichts hörbar weiterläuft.
+    /// Mutes the output device as long as a recording or automatic recording is running, and
+    /// then restores the previous state. If the mute does not succeed or changes the
+    /// standard device, the automatic recording ends, so that nothing continues to run
+    /// audibly.
     #[cfg(target_os = "windows")]
     fn update_output_mute(&mut self, ctx: &egui::Context) {
         let wanted = self.mute_wanted();
@@ -6252,15 +6880,16 @@ impl AudioLibraryApp {
         }
         if !wanted {
             self.output_mute_failed = false;
-            // Beim Mithören sofort laut; sonst erst, wenn der Webplayer steht.
+            // When listening immediately loud; otherwise only when the web player is
+            // standing.
             if self.output_mute.is_some() && !self.listening_now() {
                 let now = std::time::Instant::now();
-                let waited = self.unmute_hold.is_some();
+                let was_holding = self.unmute_hold.is_some();
                 if !may_unmute(self.slot.playback_state, &mut self.unmute_hold, now) {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                     return;
                 }
-                if waited && self.slot.playback_state != Some(tracks::PlaybackState::Paused) {
+                if was_holding && self.slot.playback_state != Some(tracks::PlaybackState::Paused) {
                     app_log::info(
                         app_log::Area::Recording,
                         format!(
@@ -6277,8 +6906,8 @@ impl AudioLibraryApp {
                         "Ausgabegerät nach der Aufnahme wieder auf den vorherigen Zustand gesetzt",
                     ),
                     Err(error) => {
-                        self.track_status = format!(
-                            "Stummschaltung des Ausgabegeräts nicht aufgehoben: {error}. Die App versucht es beim nächsten Start erneut."
+                        self.track_status = trf!(
+                            "Stummschaltung des Ausgabegeräts nicht aufgehoben: {error}. Die App versucht es beim nächsten Start erneut.", "Output device not unmuted: {error}. The app tries again at the next start."
                         );
                         app_log::info(app_log::Area::Recording, &self.track_status);
                     }
@@ -6302,9 +6931,10 @@ impl AudioLibraryApp {
                 }
             };
             if changed {
-                self.abort_all_automatic(
+                self.abort_all_automatic(tr!(
                     "Das Standard-Ausgabegerät hat gewechselt; die Wiedergabe wäre hörbar",
-                );
+                    "The default output device changed; playback would be audible"
+                ));
             }
             return;
         }
@@ -6325,19 +6955,21 @@ impl AudioLibraryApp {
             }
             Err(error) => {
                 self.output_mute_failed = true;
-                let reason = format!("Ausgabegerät nicht stummgeschaltet ({error})");
+                let reason = trf!(
+                    "Ausgabegerät nicht stummgeschaltet ({error})",
+                    "Output device not muted ({error})"
+                );
                 self.abort_all_automatic(&reason);
-                self.track_status = format!(
-                    "Automatische Aufnahme abgebrochen: {reason}. Eine von Hand gestartete Aufnahme ist hörbar."
+                self.track_status = trf!(
+                    "Automatische Aufnahme abgebrochen: {reason}. Eine von Hand gestartete Aufnahme ist hörbar.", "Automatic recording cancelled: {reason}. A recording started by hand is audible."
                 );
                 app_log::info(app_log::Area::Recording, &self.track_status);
             }
         }
     }
 
-    /// Beginnt während der automatischen Aufnahme den nächsten offenen Titel,
-    /// sobald der Webplayer frei ist, und beendet die Sitzung, wenn nichts
-    /// mehr zu tun ist.
+    /// During automatic recording, starts the next open track as soon as the web player is
+    /// free, and ends the session when there is nothing more to do.
     #[cfg(target_os = "windows")]
     fn distribute_tasks(&mut self) {
         if !self.automatic_session {
@@ -6361,13 +6993,12 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Wartezeit vor Ruhezustand oder Herunterfahren; so lange lässt sich die
-    /// Aktion abbrechen.
+    /// Waiting before sleep or shutdown; this is how long the action can be canceled.
     #[cfg(target_os = "windows")]
     const POWER_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
 
-    /// Startet nach der abgearbeiteten Liste den Countdown der gewählten
-    /// Aktion. Die Wahl gilt einmal und steht danach wieder auf „Nichts tun“.
+    /// After the completed list, starts the countdown of the selected action. The choice is
+    /// valid once and is then back to “do nothing”.
     #[cfg(target_os = "windows")]
     fn start_power_countdown(&mut self) {
         let action = std::mem::take(&mut self.after_run);
@@ -6410,8 +7041,7 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Countdown vor Ruhezustand oder Herunterfahren mit „Abbrechen“ und
-    /// „Jetzt“.
+    /// Countdown before sleep or shutdown with "Cancel" and "Now".
     #[cfg(target_os = "windows")]
     fn render_power_dialog(&mut self, ctx: &egui::Context) {
         let Some((action, due)) = self.power_countdown else {
@@ -6428,17 +7058,23 @@ impl AudioLibraryApp {
         let mut now = false;
         egui::Modal::new(egui::Id::unique("power_dialog")).show(ctx, |ui| {
             ui.set_max_width(420.0);
-            ui.heading("Liste abgearbeitet");
+            ui.heading(tr!("Liste abgearbeitet", "List finished"));
             ui.label(match action {
                 power_action::AfterRun::Hibernate => {
-                    format!("Der PC geht in {seconds} s in den Ruhezustand.")
+                    trf!(
+                        "Der PC geht in {seconds} s in den Ruhezustand.",
+                        "The PC hibernates in {seconds} s."
+                    )
                 }
-                _ => format!("Der PC wird in {seconds} s heruntergefahren."),
+                _ => trf!(
+                    "Der PC wird in {seconds} s heruntergefahren.",
+                    "The PC shuts down in {seconds} s."
+                ),
             });
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                cancel = ui.button("Abbrechen").clicked();
-                now = ui.button("Jetzt").clicked();
+                cancel = ui.button(tr!("Abbrechen", "Cancel")).clicked();
+                now = ui.button(tr!("Jetzt", "Now")).clicked();
             });
         });
         if cancel {
@@ -6448,9 +7084,9 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Prüft alle `AUDIO_OUTPUT_CHECK`, ob Windows ein Standard-Ausgabegerät
-    /// meldet, solange nichts aufgenommen wird. Während einer Aufnahme
-    /// wacht `update_output_mute` über das Gerät.
+    /// Check all `AUDIO_OUTPUT_CHECK` to see if Windows reports a default output device as
+    /// long as nothing is recorded. During a recording, `update_output_mute` watches over
+    /// the device.
     #[cfg(target_os = "windows")]
     fn update_audio_output(&mut self) {
         if self.slot.process_recording.is_some()
@@ -6466,7 +7102,7 @@ impl AudioLibraryApp {
         match &error {
             Some(reason) => app_log::info(
                 app_log::Area::Recording,
-                format!("{NO_AUDIO_OUTPUT} ({reason})"),
+                format!("{} ({reason})", no_audio_output()),
             ),
             None => app_log::info(
                 app_log::Area::Recording,
@@ -6476,16 +7112,16 @@ impl AudioLibraryApp {
         self.audio_output_error = error;
     }
 
-    /// `true`, wenn das fehlende Ausgabegerät eine Aufnahme verhindert. Mit
-    /// dem Diagnoseschalter ist die Aufnahme trotzdem erlaubt.
+    /// `true` if the missing output device prevents recording. Recording is nevertheless
+    /// permitted with the diagnostic switch.
     #[cfg(target_os = "windows")]
     fn audio_output_blocks(&self) -> bool {
         self.audio_output_error.is_some() && !self.record_without_output
     }
 
-    /// Diagnose ohne Ausgabegerät: Es gibt nichts stummzuschalten. Erscheint
-    /// während der Aufnahme ein Gerät, wäre die Wiedergabe hörbar; dann endet
-    /// die automatische Aufnahme wie bei einem Gerätewechsel.
+    /// Diagnosis without an output device: There is nothing to mute. If a device appears
+    /// during the recording, the playback would be audible; then the automatic recording
+    /// ends as if it were a device change.
     #[cfg(target_os = "windows")]
     fn watch_for_new_output_device(&mut self) {
         let due = self
@@ -6501,21 +7137,24 @@ impl AudioLibraryApp {
                 app_log::Area::Recording,
                 "Während der Diagnoseaufnahme ist ein Ausgabegerät erschienen",
             );
-            self.abort_all_automatic("Ein Ausgabegerät ist erschienen; die Wiedergabe wäre hörbar");
+            self.abort_all_automatic(tr!(
+                "Ein Ausgabegerät ist erschienen; die Wiedergabe wäre hörbar",
+                "An output device appeared; playback would be audible"
+            ));
         }
     }
 
-    /// Roter Hinweis, solange kein Ausgabegerät da ist, mit dem
-    /// Diagnoseschalter für eine Aufnahme ohne Gerät.
+    /// Red note, as long as there is no output device, with the diagnostic switch for a
+    /// recording without device.
     #[cfg(target_os = "windows")]
     fn render_audio_output_warning(&mut self, ui: &mut egui::Ui) {
         let Some(error) = &self.audio_output_error else {
             return;
         };
         let text = if self.record_without_output {
-            "Kein Audio-Ausgabegerät vorhanden – Diagnose: Aufnahme ohne Stummschaltung erlaubt."
+            tr!("Kein Audio-Ausgabegerät vorhanden – Diagnose: Aufnahme ohne Stummschaltung erlaubt.", "No audio output device – diagnosis: recording without muting allowed.")
         } else {
-            NO_AUDIO_OUTPUT
+            no_audio_output()
         };
         ui.label(egui::RichText::new(text).color(egui::Color32::LIGHT_RED))
             .on_hover_text(error.as_str());
@@ -6524,7 +7163,13 @@ impl AudioLibraryApp {
         let changed = ui
             .add_enabled(
                 idle,
-                egui::Checkbox::new(&mut wanted, "Diagnose: ohne Ausgabegerät aufnehmen"),
+                egui::Checkbox::new(
+                    &mut wanted,
+                    tr!(
+                        "Diagnose: ohne Ausgabegerät aufnehmen",
+                        "Diagnosis: record without output device"
+                    ),
+                ),
             )
             .on_hover_text(
                 "Ungeprüft: Ob Windows ohne Ausgabegerät Ton aus dem Webplayer liefert, \
@@ -6544,9 +7189,9 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Hält PC und Bildschirm wach, solange die Option an ist und eine
-    /// Aufnahme oder automatische Aufnahme läuft. Läuft im Thread der
-    /// Oberfläche, an den Windows die Anforderung bindet.
+    /// Keeps the PC and screen awake as long as the option is on and a recording or
+    /// automatic recording is running. Runs in the thread of the interface to which Windows
+    /// binds the request.
     #[cfg(target_os = "windows")]
     fn update_keep_awake(&mut self) {
         let wanted =
@@ -6567,27 +7212,35 @@ impl AudioLibraryApp {
                 );
             }
             Err(error) => {
-                // Nicht bei jedem Bild erneut versuchen: als erledigt merken
-                // und den Fehler zeigen.
+                // Do not try again with every picture: remember as done and show the error.
                 self.keep_awake_active = wanted;
-                let message = format!("Wach halten nicht möglich: {error}");
+                let message = trf!(
+                    "Wach halten nicht möglich: {error}",
+                    "Keeping awake not possible: {error}"
+                );
                 app_log::info(app_log::Area::App, &message);
                 self.show_notice(&message, NoticeKind::Failure);
             }
         }
     }
 
-    /// Kontrollkästchen „Wach halten“ in der Leiste der Aufgaben.
+    /// Check boxes “Keep awake” in the bar of tasks.
     #[cfg(target_os = "windows")]
     fn render_keep_awake_choice(&mut self, ui: &mut egui::Ui) {
         let mut wanted = self.keep_awake;
         let changed = ui
-            .checkbox(&mut wanted, "PC und Bildschirm wach halten")
-            .on_hover_text(
-                "Während einer Aufnahme schalten sich PC und Bildschirm nicht ab. \
-                 Der Bildschirm muss an bleiben, weil sonst ein Audioausgang am \
-                 Monitor verschwinden kann und die Aufnahme abbricht.",
+            .checkbox(
+                &mut wanted,
+                tr!("PC und Bildschirm wach halten", "Keep PC and screen awake"),
             )
+            .on_hover_text(tr!(
+                "Während einer Aufnahme schalten sich PC und Bildschirm nicht ab. \
+                     Der Bildschirm muss an bleiben, weil sonst ein Audioausgang am \
+                     Monitor verschwinden kann und die Aufnahme abbricht.",
+                "During a recording the PC and screen do not switch off. \
+                     The screen must stay on, otherwise an audio output on the \
+                     monitor can disappear and the recording stops."
+            ))
             .changed();
         if !changed {
             return;
@@ -6601,17 +7254,20 @@ impl AudioLibraryApp {
                 );
             }
             Err(error) => {
-                let message = format!("Einstellung „wach halten“ nicht gespeichert: {error}");
+                let message = trf!(
+                    "Einstellung „wach halten“ nicht gespeichert: {error}",
+                    "Setting “keep awake” not saved: {error}"
+                );
                 app_log::info(app_log::Area::App, &message);
                 self.show_notice(&message, NoticeKind::Failure);
             }
         }
     }
 
-    /// Auswahl, was nach dem letzten Titel geschehen soll.
+    /// Select what to do after the last track.
     #[cfg(target_os = "windows")]
     fn render_after_run_choice(&mut self, ui: &mut egui::Ui) {
-        ui.label("Danach:");
+        ui.label(tr!("Danach:", "Afterwards:"));
         egui::ComboBox::from_id_salt("after_run")
             .selected_text(self.after_run.label())
             .show_ui(ui, |ui| {
@@ -6626,7 +7282,7 @@ impl AudioLibraryApp {
                         power_action::AfterRun::Hibernate,
                         power_action::AfterRun::Hibernate.label(),
                     )
-                    .on_disabled_hover_text("Windows erlaubt den Ruhezustand auf diesem PC nicht.");
+                    .on_disabled_hover_text(tr!("Windows erlaubt den Ruhezustand auf diesem PC nicht.", "Windows does not allow hibernation on this PC."));
                 });
                 ui.selectable_value(
                     &mut self.after_run,
@@ -6635,7 +7291,7 @@ impl AudioLibraryApp {
                 );
             })
             .response
-            .on_hover_text("Gilt einmal, nachdem die Liste abgearbeitet ist; vorher läuft ein Countdown von 60 s.");
+            .on_hover_text(tr!("Gilt einmal, nachdem die Liste abgearbeitet ist; vorher läuft ein Countdown von 60 s.", "Applies once after the list is finished; a 60 s countdown runs first."));
     }
 
     #[cfg(target_os = "windows")]
@@ -6652,7 +7308,7 @@ impl AudioLibraryApp {
         );
     }
 
-    /// Bricht die automatische Aufnahme ab und beendet die Sitzung.
+    /// Break off the automatic recording and end the session.
     #[cfg(target_os = "windows")]
     fn abort_all_automatic(&mut self, reason: &str) {
         self.automatic_session = false;
@@ -6685,15 +7341,17 @@ impl AudioLibraryApp {
         if self.gap_retries.contains_key(id) {
             self.gap_log.settle_first(
                 id,
-                gap_log::Outcome::Unrepaired(format!("Wiederholung abgebrochen: {reason}")),
+                gap_log::Outcome::Unrepaired(trf!(
+                    "Wiederholung abgebrochen: {reason}",
+                    "Repeat cancelled: {reason}"
+                )),
             );
         }
-        // Ein abgebrochener Titel wird in dieser Sitzung nicht erneut
-        // begonnen; die Sitzung fährt mit dem nächsten offenen Titel fort.
-        // Nur nach `ClockMismatch` bleibt er einmal offen: Gemessen stockt
-        // die Wiedergabe dabei kurz (07-12-2026 20:05:46 und 22:10:20,
-        // 08-12-2026 18:46:17), der Titel selbst ist abspielbar. Liegt schon
-        // eine Ausgabe vor, gilt er als aufgenommen und käme nicht dran.
+        // A broken track will not start again in this session; the session will continue
+        // with the next open track. Only after `ClockMismatch`, it remains open once:
+        // Measured, the playback stops briefly (07-12-2026 20:05:46 and 22:10:20, 08-12-2026
+        // 18:46:17), the track itself is playable. If there is already an issue, it is
+        // considered to have been received and would not come to it.
         let retry = self.automatic_session
             && media.is_some_and(|(media_reason, _)| {
                 media_reason == Some(tracks::InterruptionReason::ClockMismatch)
@@ -6731,13 +7389,19 @@ impl AudioLibraryApp {
         };
         let pause_error = self.pause_webplayer().err();
         let again = if retry {
-            "; der Titel wird einmal neu aufgenommen"
+            tr!(
+                "; der Titel wird einmal neu aufgenommen",
+                "; the track is recorded once more"
+            )
         } else {
             ""
         };
-        self.track_status = format!("Automatische Aufnahme abgebrochen: {reason}{again}");
+        self.track_status = trf!(
+            "Automatische Aufnahme abgebrochen: {reason}{again}",
+            "Automatic recording cancelled: {reason}{again}"
+        );
         if let Some(error) = pause_error {
-            self.track_status.push_str(&format!("; {error}"));
+            self.track_status = format!("{}; {error}", self.track_status);
         }
         app_log::info(app_log::Area::Tasks, &self.track_status);
         self.warn_recording(&format!("Aufnahme abgebrochen: {reason}{again}"));
@@ -6751,11 +7415,9 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Merkt sich Laufzeiten vorgemerkter Titel und speichert sie, wenn sich
-    /// etwas geändert hat. Titel außerhalb der Aufgabenliste und ungültige
-    /// Werte werden übergangen.
-    /// Länge in Sekunden, die der Webplayer von `self.slot` für `id` beim
-    /// letzten oder vorletzten Titelstart gemeldet hat.
+    /// Remembers durations of queued tracks and saves them if something has changed. Track
+    /// outside the task list and invalid values are passed over. Length in seconds reported
+    /// by the web player of `self.slot` for `id` at the last or penultimate track start.
     #[cfg(target_os = "windows")]
     fn played_duration(&self, id: &str) -> Option<f64> {
         [
@@ -6768,13 +7430,12 @@ impl AudioLibraryApp {
         .map(|observation| observation.duration)
     }
 
-    /// Abbruchgrund, wenn der Webplayer für `id` beim Start nur das
-    /// Hörbeispiel meldet (`duration` in Sekunden). Gemessen: Ein nicht
-    /// angemeldeter Webplayer meldete `Dauer 30.000 s` und endete dort
-    /// (Nutzertests v0.1.85 und v0.1.90). Volle Titel weichen von der Länge
-    /// auf der Seite ab: `300.327 s` bei 5:00 (v0.1.90) und `518.322 s` bei
-    /// 8:42 für B00F467MWO (v0.2.5, 07-12-2026). Eine kürzere Länge allein ist
-    /// deshalb kein Ausschnitt.
+    /// Reason for cancellation if the web player for `id` only reports the audio sample at
+    /// start (`duration` in seconds). Measured: An unregistered web player reported `Dauer
+    /// 30.000 s` and ended up there (user tests v0.1.85 and v0.1.90). Full track deviates
+    /// from the length on the side: `300.327 s` at 5:00 (v0.1.90) and `518.322 s` at 8:42
+    /// for B00F467MWO (v0.2.5, 07-12-2026). A shorter length alone is therefore not a
+    /// cutout.
     #[cfg(target_os = "windows")]
     fn shortened_playback(&self, id: &str, duration: f64) -> Option<String> {
         const PREVIEW_SECONDS: f64 = 30.0;
@@ -6782,8 +7443,8 @@ impl AudioLibraryApp {
         let known = *self.task_durations.get(id)?;
         let preview = (duration - PREVIEW_SECONDS).abs() < 0.5;
         (preview && duration + TOLERANCE_SECONDS < known).then(|| {
-            format!(
-                "Der Webplayer liefert nur einen Ausschnitt ({} statt {}); ist der Webplayer angemeldet?",
+            trf!(
+                "Der Webplayer liefert nur einen Ausschnitt ({} statt {}); ist der Webplayer angemeldet?", "The web player only delivers a preview ({} instead of {}); is the web player signed in?",
                 clock_text(duration),
                 clock_text(known)
             )
@@ -6810,7 +7471,7 @@ impl AudioLibraryApp {
         self.save_task_durations(changed);
     }
 
-    /// Merkt sich `playlist` für die vorgemerkten Titel `ids`.
+    /// Remember `playlist` for the queued Track `ids`.
     #[cfg(target_os = "windows")]
     fn remember_playlist(
         &mut self,
@@ -6852,11 +7513,11 @@ impl AudioLibraryApp {
         self.save_task_playlists(true);
     }
 
-    /// Übernimmt Künstler, Album und Jahr für die Aufgabe `id`; wahr, wenn
-    /// sich etwas geändert hat. Gespeichert wird erst durch den Aufrufer.
+    /// Takes over artist, album and year for task `id`; true if something has changed. It is
+    /// only saved by the caller.
     #[cfg(target_os = "windows")]
     fn store_tags(&mut self, id: &str, details: &tracks::TrackDetails) -> bool {
-        // Was dieser Weg nicht nennt, bleibt von einem früheren erhalten.
+        // What this way does not call is preserved by an earlier one.
         let known = self.task_tags.get(id).cloned().unwrap_or_default();
         let tags = task_store::TrackTags {
             artist: details.artist.clone().or(known.artist),
@@ -6870,17 +7531,16 @@ impl AudioLibraryApp {
         true
     }
 
-    /// Wie [`Self::store_tags`] und speichert gleich.
+    /// Like [`Self::store_tags`] and stores the same.
     #[cfg(target_os = "windows")]
     fn remember_tags(&mut self, id: &str, details: &tracks::TrackDetails) {
         let changed = self.store_tags(id, details);
         self.save_task_tags(changed);
     }
 
-    /// Speichert ein Coverbild für die Aufgabe `id`, wenn sie noch keins oder
-    /// nur ein kleineres hat: Das Bild aus der Titelzeile ist für die
-    /// Audiodatei zu grob.
-    /// `source` nennt im Protokoll die Herkunft.
+    /// Saves a cover image for the `id` task if it does not yet have one or only a smaller
+    /// one: The image from the track line is too coarse for the audio file. `source`
+    /// indicates the origin in the log.
     #[cfg(target_os = "windows")]
     fn remember_cover(&mut self, id: &str, jpeg: &[u8], source: &str) {
         let Some(folder) = self.task_covers_dir.clone() else {
@@ -6898,7 +7558,7 @@ impl AudioLibraryApp {
                 if let Ok(file) = task_store::cover_file(&folder, id) {
                     self.history_covers.refresh(&file);
                 }
-                // Die Karte zeigt vielleicht noch das kleinere Bild.
+                // The map may show the smaller picture.
                 if self.take_cover.key == id {
                     self.take_cover = TakeCover::default();
                 }
@@ -6916,10 +7576,10 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Ergänzt fehlende Angaben zum laufenden Titel aus den Medien-Metadaten
-    /// des Webplayers, egal wie der Titel in die Liste kam. Übernommen wird
-    /// nur, wenn Webplayer-Leiste (ID) und Metadaten (Titeltext) genau den
-    /// Titel des Laufs zeigen; vorhandene Angaben bleiben.
+    /// Adds missing information about the running track from the media metadata of the web
+    /// player, no matter how the track came into the list. It is only taken over if web
+    /// player bar (ID) and metadata (track text) show exactly the track of the run; existing
+    /// information remains.
     #[cfg(target_os = "windows")]
     fn fill_tags_from_player(&mut self) {
         let Some(track) = self
@@ -6938,7 +7598,7 @@ impl AudioLibraryApp {
         if !same_id || self.slot.playing_title.as_deref() != Some(track.title.as_str()) {
             return;
         }
-        // Das Bild wird nur einmal geprüft und gespeichert.
+        // The image is checked and stored only once.
         if self
             .slot
             .playing_cover
@@ -6976,8 +7636,8 @@ impl AudioLibraryApp {
         self.save_task_tags(true);
     }
 
-    /// Fehlt zu `id` noch Künstler, Album, Jahr oder ein Cover, das für die
-    /// Audiodatei groß genug ist?
+    /// Is `id` still missing artists, album, year or a cover large enough for the audio
+    /// file?
     #[cfg(target_os = "windows")]
     fn details_missing(&self, id: &str) -> bool {
         const COVER_WIDTH: u32 = 500;
@@ -6991,8 +7651,8 @@ impl AudioLibraryApp {
         !complete || cover_width().is_none_or(|width| width < COVER_WIDTH)
     }
 
-    /// Übernimmt, was die Titelseite nennt und bisher fehlt. Schon bekannte
-    /// Angaben bleiben.
+    /// Take over what the track page calls and is missing so far. Already known information
+    /// remains.
     #[cfg(target_os = "windows")]
     fn take_page_details(&mut self, details: tracks::TrackDetails) {
         let Some(details) = details.checked() else {
@@ -7034,8 +7694,8 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Lädt nacheinander die Titelseiten der Aufgaben, zu denen Angaben
-    /// fehlen, und schließt die Ansicht danach.
+    /// Loads the track pages of tasks for which information is missing one after the other
+    /// and closes the view afterwards.
     #[cfg(target_os = "windows")]
     fn update_details_view(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         if self.details_failed || self.slot.webview.is_none() {
@@ -7048,7 +7708,7 @@ impl AudioLibraryApp {
                 format!("Titelseite zu {id} hat nicht geantwortet"),
             );
         }
-        // Der laufende Titel zuerst: Seine Datei wird als nächste fertig.
+        // The running track first: Its file will be finished next.
         let running = self.running_task_id().map(str::to_owned);
         let mut queue = std::mem::take(&mut self.details_queue);
         let ids = running
@@ -7098,8 +7758,8 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Merkt sich Künstler, Album und Cover der Auswahl für die vorgemerkten
-    /// Titel `ids`, soweit die Seitenanalyse sie geliefert hat.
+    /// Remember the artist, album and cover of the selection for the queued track `ids`, as
+    /// far as the page analysis has provided it.
     #[cfg(target_os = "windows")]
     fn remember_selection_tags(&mut self, ids: &[String]) {
         let mut changed = false;
@@ -7110,7 +7770,7 @@ impl AudioLibraryApp {
             if let Some(details) = self.selection_details.get(id).cloned() {
                 changed |= self.store_tags(id, &details);
             }
-            // Ein vorhandenes Bild ist nie kleiner als das aus der Zeile.
+            // An existing image is never smaller than the one from the line.
             let cover = self.selection_cover_bytes.get(id).filter(|_| {
                 self.task_covers_dir.as_deref().is_some_and(|folder| {
                     !matches!(task_store::load_cover(folder, id), Ok(Some(_)))
@@ -7144,8 +7804,8 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Tags für die Aufnahme von `track`: Titel, dazu Künstler, Album und
-    /// Cover, soweit bekannt.
+    /// Tags for the recording of `track`: track, plus artists, album and cover, as far as
+    /// known.
     #[cfg(target_os = "windows")]
     fn tags_for(&self, track: &tracks::Track) -> audio_tags::Tags {
         let known = self.task_tags.get(&track.id).cloned().unwrap_or_default();
@@ -7164,6 +7824,7 @@ impl AudioLibraryApp {
             album: known.album,
             year: known.year,
             cover,
+            ..audio_tags::Tags::default()
         }
     }
 
@@ -7180,16 +7841,15 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Pausiert einen offenen Titel oder setzt ihn fort.
+    /// Pause an open track or continue it.
     #[cfg(target_os = "windows")]
     fn toggle_pause(&mut self, id: &str) {
         let pausing = !self.task_paused.contains(id);
         self.set_paused(&[id.to_owned()], pausing);
     }
 
-    /// Titel aus `ids` in der Reihenfolge der Liste, deren Zustand sich beim
-    /// Pausieren oder Fortsetzen ändert. Der laufende Titel und bereits
-    /// aufgenommene lassen sich nicht pausieren.
+    /// Track from `ids` in the order of the list, the state of which changes when paused or
+    /// continued. The running track and already recorded tracks cannot be paused.
     #[cfg(target_os = "windows")]
     fn pause_changes(&self, ids: &std::collections::HashSet<String>, pausing: bool) -> Vec<String> {
         self.tasks
@@ -7203,8 +7863,8 @@ impl AudioLibraryApp {
             .collect()
     }
 
-    /// Pausiert die Titel oder setzt sie fort. Gespeichert wird einmal für
-    /// alle; scheitert das, bleibt jeder Titel, wie er war.
+    /// Pause the track or continue it. Saved once for everyone; if this fails, each track
+    /// remains as it was.
     #[cfg(target_os = "windows")]
     fn set_paused(&mut self, ids: &[String], pausing: bool) {
         let ids = self.pause_changes(&ids.iter().cloned().collect(), pausing);
@@ -7221,7 +7881,10 @@ impl AudioLibraryApp {
         }
         if let Some(path) = &self.task_paused_path {
             if let Err(error) = task_store::save_paused(path, &paused) {
-                self.track_status = format!("Pause konnte nicht gespeichert werden: {error}");
+                self.track_status = trf!(
+                    "Pause konnte nicht gespeichert werden: {error}",
+                    "Pause could not be saved: {error}"
+                );
                 app_log::info(app_log::Area::Tasks, &self.track_status);
                 return;
             }
@@ -7247,27 +7910,39 @@ impl AudioLibraryApp {
                 .iter()
                 .find(|track| &track.id == first)
                 .map_or("", |track| track.title.as_str());
-            format!("„{title}“")
+            trf!("„{title}“", "“{title}”")
         } else {
-            format!("{} Titel", ids.len())
+            trf!("{} Titel", "{} tracks", ids.len())
         };
-        self.track_status = if pausing && ids.len() > 1 {
-            format!("{what} pausiert")
+        // When pausing, the status names all paused tracks of the list, not only those of
+        // this click, so that pausing one by one still shows how many are waiting.
+        let paused_in_list = self
+            .tasks
+            .iter()
+            .filter(|track| self.task_paused.contains(&track.id))
+            .count();
+        self.track_status = if pausing && paused_in_list > 1 {
+            trf!(
+                "{paused_in_list} Titel pausiert; die automatische Aufnahme überspringt sie.",
+                "{paused_in_list} tracks paused; automatic recording skips them."
+            )
         } else if pausing {
-            format!("{what} pausiert; die automatische Aufnahme überspringt ihn.")
+            trf!(
+                "{what} pausiert; die automatische Aufnahme überspringt ihn.",
+                "{what} paused; automatic recording skips it."
+            )
         } else if self.automatic_active() {
-            format!("{what} wieder vorgemerkt.")
+            trf!("{what} wieder vorgemerkt.", "{what} queued again.")
         } else {
-            format!(
-                "{what} wieder vorgemerkt. Es läuft keine Aufnahme; „Liste abarbeiten“ startet sie."
+            trf!(
+                "{what} wieder vorgemerkt. Es läuft keine Aufnahme; „Liste abarbeiten“ startet sie.", "{what} queued again. No recording is running; “Work through list” starts it."
             )
         };
         app_log::info(app_log::Area::Tasks, &self.track_status);
     }
 
-    /// Legt den Verlaufseintrag einer fertigen Aufgabe an und nimmt sie aus
-    /// der Aufgabenliste. Scheitert der Eintrag, bleibt die Aufgabe als
-    /// „Aufgenommen“ in der Liste.
+    /// Creates the history entry of a finished task and removes it from the task list. If
+    /// the entry fails, the task remains in the list as “Recorded”.
     #[cfg(target_os = "windows")]
     fn archive_finished_task(&mut self, id: &str, entry: std::io::Result<history_store::Entry>) {
         let saved = entry.and_then(|entry| history_store::save(&entry).map(|()| entry));
@@ -7297,9 +7972,8 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Merkt den Titel eines Verlaufseintrags wieder als Aufgabe vor, mit
-    /// Künstler und Album, und nimmt den Eintrag aus dem Verlauf. Die
-    /// Audiodatei bleibt erhalten.
+    /// Note the track of a history entry again as a task, with artist and album, and take
+    /// the entry from the history. The audio file is retained.
     #[cfg(target_os = "windows")]
     fn restore_from_history(&mut self, file: &std::path::Path) {
         let Some(entry) = self
@@ -7311,13 +7985,19 @@ impl AudioLibraryApp {
             return;
         };
         let (Some(id), Some(title)) = (entry.track_id.clone(), entry.title.clone()) else {
-            self.history_status =
-                "Dieser Eintrag hat keine Titel-ID und lässt sich nicht zurücksetzen.".into();
+            self.history_status = tr!(
+                "Dieser Eintrag hat keine Titel-ID und lässt sich nicht zurücksetzen.",
+                "This entry has no track ID and cannot be reset."
+            )
+            .into();
             app_log::info(app_log::Area::History, &self.history_status);
             return;
         };
         if self.tasks.iter().any(|track| track.id == id) {
-            self.history_status = format!("„{title}“ steht schon in der Aufgabenliste.");
+            self.history_status = trf!(
+                "„{title}“ steht schon in der Aufgabenliste.",
+                "“{title}” is already in the task list."
+            );
             app_log::info(app_log::Area::History, &self.history_status);
             return;
         }
@@ -7327,8 +8007,10 @@ impl AudioLibraryApp {
             title: title.clone(),
         }]);
         if self.tasks.len() == before {
-            self.history_status =
-                format!("„{title}“ konnte nicht wieder vorgemerkt werden; siehe Protokoll.");
+            self.history_status = trf!(
+                "„{title}“ konnte nicht wieder vorgemerkt werden; siehe Protokoll.",
+                "“{title}” could not be queued again; see log."
+            );
             app_log::info(app_log::Area::History, &self.history_status);
             return;
         }
@@ -7350,12 +8032,14 @@ impl AudioLibraryApp {
             );
         }
         self.refresh_history();
-        self.history_status =
-            format!("„{title}“ ist wieder vorgemerkt; die Audiodatei bleibt erhalten.");
+        self.history_status = trf!(
+            "„{title}“ ist wieder vorgemerkt; die Audiodatei bleibt erhalten.",
+            "“{title}” is queued again; the audio file is kept."
+        );
         app_log::info(app_log::Area::History, &self.history_status);
     }
 
-    /// Titel-ID der laufenden automatischen Aufnahme.
+    /// Track ID of the ongoing automatic recording.
     #[cfg(target_os = "windows")]
     fn running_task_id(&self) -> Option<&str> {
         self.slot
@@ -7386,15 +8070,16 @@ impl AudioLibraryApp {
             task_store::save_aborts(path, &self.task_aborts)
                 .err()
                 .map(|error| {
-                    let message =
-                        format!("Abbruchdiagnosen konnten nicht gespeichert werden: {error}");
+                    let message = trf!(
+                        "Abbruchdiagnosen konnten nicht gespeichert werden: {error}",
+                        "Abort diagnoses could not be saved: {error}"
+                    );
                     app_log::info(app_log::Area::Tasks, &message);
                     message
                 });
     }
 
-    /// Speichert die Hinweise zu Ausgaben; Hinweise zu Titeln ohne Ausgabe
-    /// fallen dabei weg.
+    /// Saves the notes on outputs; notes on tracks without output are omitted.
     #[cfg(target_os = "windows")]
     fn save_task_output_notes(&mut self) {
         let outputs = &self.task_outputs;
@@ -7413,8 +8098,8 @@ impl AudioLibraryApp {
     #[cfg(target_os = "windows")]
     fn drive_automatic_recording(&mut self, ctx: &egui::Context) {
         let now = std::time::Instant::now();
-        // Nicht gezeigte Webansichten sind geparkt, nicht verborgen (siehe
-        // `update_webview`); der Start braucht nur eine erzeugte Webansicht.
+        // Web views that are not shown are parked, not hidden (see `update_webview`); the
+        // start only needs a generated Web view.
         let loaded = self.slot.webview.is_some();
         let paused = matches!(
             self.slot.playback_state,
@@ -7429,22 +8114,35 @@ impl AudioLibraryApp {
         };
         match run.ready_for_capture(now, paused) {
             Ok(true) => {
-                self.track_status = format!("Automatische Aufnahme startet: {}", run.track().title);
+                self.track_status = trf!(
+                    "Automatische Aufnahme startet: {}",
+                    "Automatic recording starting: {}",
+                    run.track().title
+                );
                 app_log::info(app_log::Area::Tasks, &self.track_status);
                 self.start_process_recording(false);
                 if self.slot.process_recording.is_none() {
-                    self.abort_automatic_recording("Aufnahme konnte nicht gestartet werden");
+                    self.abort_automatic_recording(tr!(
+                        "Aufnahme konnte nicht gestartet werden",
+                        "Recording could not be started"
+                    ));
                 }
                 return;
             }
             Err(()) => {
-                self.abort_automatic_recording("Wiedergabe wurde nicht angehalten");
+                self.abort_automatic_recording(tr!(
+                    "Wiedergabe wurde nicht angehalten",
+                    "Playback was not paused"
+                ));
                 return;
             }
             Ok(false) => {}
         }
         if run.playback_timed_out(now) {
-            self.abort_automatic_recording("Wiedergabestart oder Titelende wurde nicht bestätigt");
+            self.abort_automatic_recording(tr!(
+                "Wiedergabestart oder Titelende wurde nicht bestätigt",
+                "Playback start or track end was not confirmed"
+            ));
             return;
         }
         if !loaded && matches!(run.phase(), automatic_recording::Phase::Preroll(_)) {
@@ -7469,31 +8167,44 @@ impl AudioLibraryApp {
                 .slot
                 .webview
                 .as_ref()
-                .ok_or_else(|| "Webplayer ist nicht verfügbar".to_owned())
+                .ok_or_else(|| {
+                    tr!(
+                        "Webplayer ist nicht verfügbar",
+                        "Web player is not available"
+                    )
+                    .to_owned()
+                })
                 .and_then(|view| {
                     view.evaluate_script(&script)
                         .map_err(|error| error.to_string())
                 });
             if let Err(error) = result {
-                self.abort_automatic_recording(&format!("Wiedergabestart fehlgeschlagen: {error}"));
+                self.abort_automatic_recording(&trf!(
+                    "Wiedergabestart fehlgeschlagen: {error}",
+                    "Playback start failed: {error}"
+                ));
                 return;
             }
-            self.track_status = format!("Wiedergabestart angefordert: {}", track.title);
+            self.track_status = trf!(
+                "Wiedergabestart angefordert: {}",
+                "Playback start requested: {}",
+                track.title
+            );
             app_log::info(app_log::Area::Tasks, &self.track_status);
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 
-    /// `true`, solange eine Aufnahme läuft.
+    /// `true` as long as a recording is running.
     #[cfg(target_os = "windows")]
     #[must_use]
     fn any_slot_recording(&self) -> bool {
         self.slot.process_recording.is_some()
     }
 
-    /// Rote Leuchte mit „REC“ als Hinweis auf eine laufende Aufnahme. Sie
-    /// blinkt ruhig im Zwei-Sekunden-Takt; in der dunklen Hälfte bleibt sie schwach
-    /// sichtbar, damit die Kopfzeile nicht springt.
+    /// Red luminaire with “REC” as an indication of an ongoing recording. It blinks quietly
+    /// in two-second time; in the dark half it remains faintly visible so that the header
+    /// does not jump.
     #[cfg(target_os = "windows")]
     fn render_rec_led(ui: &mut egui::Ui) -> egui::Response {
         let time = ui.input(|input| input.time);
@@ -7502,7 +8213,7 @@ impl AudioLibraryApp {
         } else {
             ALERT_RED.gamma_multiply(0.25)
         };
-        // Neu zeichnen, sobald die Hälfte wechselt.
+        // Redraw as soon as the half changes.
         let to_next_half = REC_BLINK_HALF - time.rem_euclid(REC_BLINK_HALF);
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs_f64(to_next_half));
@@ -7512,7 +8223,7 @@ impl AudioLibraryApp {
             ui.label(egui::RichText::new("REC").strong().color(color));
         })
         .response
-        .on_hover_text("Aufnahme läuft")
+        .on_hover_text(tr!("Aufnahme läuft", "Recording"))
     }
 
     #[cfg(target_os = "windows")]
@@ -7526,13 +8237,13 @@ impl AudioLibraryApp {
                     self.webplayer_recording_can_start()
                 },
                 egui::Button::new(if recording {
-                    "Webplayer-Aufnahme stoppen"
+                    tr!("Webplayer-Aufnahme stoppen", "Stop web player recording")
                 } else {
-                    "Webplayer-Aufnahme starten"
+                    tr!("Webplayer-Aufnahme starten", "Start web player recording")
                 }),
             )
             .on_hover_text(
-                "Aufnahme starten, Titel abspielen und selbst stoppen. Benötigt den Webplayer und einen Ausgabeordner; alle Medien dieses Profils werden mitgeschnitten.",
+                tr!("Aufnahme starten, Titel abspielen und selbst stoppen. Benötigt den Webplayer und einen Ausgabeordner; alle Medien dieses Profils werden mitgeschnitten.", "Start recording, play a track and stop yourself. Needs the web player and an output folder; all media of this profile are captured."),
             );
         if response.clicked() {
             if recording {
@@ -7544,12 +8255,47 @@ impl AudioLibraryApp {
         response
     }
 
+    /// Where a web player recording in `format` is written: the task's folder and name
+    /// during the automatic recording, otherwise a unique name in `folder`.
+    #[cfg(target_os = "windows")]
+    fn recording_target(
+        &self,
+        folder: &std::path::Path,
+        format: output_folder::OutputFormat,
+    ) -> Result<PathBuf, String> {
+        let path = if let Some(run) = &self.slot.automatic_recording {
+            let day = output_folder::local_day().map_err(|error| error.to_string())?;
+            let playlist = self.task_playlists.get(&run.track().id).map(String::as_str);
+            let target =
+                output_folder::recording_folder(folder, self.output_subfolders, &day, playlist)
+                    .map_err(|error| {
+                        trf!(
+                            "Unterordner nicht angelegt: {error}",
+                            "Subfolder not created: {error}"
+                        )
+                    })?;
+            output_folder::recording_path(&target, &run.track().title, format)
+                .map_err(|error| error.to_string())?
+        } else {
+            let time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|error| error.to_string())?;
+            folder.join(trf!(
+                "Webplayer-Aufnahme-{}-{}.wav",
+                "Web-player-recording-{}-{}.wav",
+                time.as_nanos(),
+                std::process::id()
+            ))
+        };
+        Ok(path)
+    }
+
     #[cfg(target_os = "windows")]
     fn start_process_recording(&mut self, diagnostic: bool) {
         let result = (|| {
             if let Some(error) = &self.audio_output_error {
                 if !self.record_without_output {
-                    return Err(format!("{NO_AUDIO_OUTPUT} ({error})"));
+                    return Err(format!("{} ({error})", no_audio_output()));
                 }
                 app_log::info(
                     app_log::Area::Recording,
@@ -7557,47 +8303,42 @@ impl AudioLibraryApp {
                 );
             }
             if self.convert_page.running() {
-                return Err("Eine Konvertierung läuft; bitte warten oder sie abbrechen".to_owned());
+                return Err(tr!(
+                    "Eine Konvertierung läuft; bitte warten oder sie abbrechen",
+                    "A conversion is running; please wait or cancel it"
+                )
+                .to_owned());
             }
-            let webview = self
-                .slot
-                .webview
-                .as_ref()
-                .ok_or("Webplayer ist nicht verfügbar")?;
+            let webview = self.slot.webview.as_ref().ok_or(tr!(
+                "Webplayer ist nicht verfügbar",
+                "Web player is not available"
+            ))?;
             if self.slot.recording_profile.is_none() {
-                return Err("Webplayer-Profil ist nicht geöffnet".to_owned());
+                return Err(tr!(
+                    "Webplayer-Profil ist nicht geöffnet",
+                    "Web player profile is not open"
+                )
+                .to_owned());
             }
-            let folder = self
-                .output_folder
-                .as_ref()
-                .ok_or("Bitte zuerst einen Ausgabeordner auswählen")?;
-            let format = self
-                .output_format
-                .ok_or("Ausgabeformat ist nicht verfügbar")?;
+            let folder = self.output_folder.as_ref().ok_or(tr!(
+                "Bitte zuerst einen Ausgabeordner auswählen",
+                "Please choose an output folder first"
+            ))?;
+            let format = self.output_format.ok_or(tr!(
+                "Ausgabeformat ist nicht verfügbar",
+                "Output format is not available"
+            ))?;
             if !matches!(
                 format,
                 output_folder::OutputFormat::Wav | output_folder::OutputFormat::Flac
             ) {
-                return Err("Für Webplayer-Aufnahmen WAV oder FLAC wählen".to_owned());
+                return Err(tr!(
+                    "Für Webplayer-Aufnahmen WAV oder FLAC wählen",
+                    "Choose WAV or FLAC for web player recordings"
+                )
+                .to_owned());
             }
-            let path = if let Some(run) = &self.slot.automatic_recording {
-                let day = output_folder::local_day().map_err(|error| error.to_string())?;
-                let playlist = self.task_playlists.get(&run.track().id).map(String::as_str);
-                let target =
-                    output_folder::recording_folder(folder, self.output_subfolders, &day, playlist)
-                        .map_err(|error| format!("Unterordner nicht angelegt: {error}"))?;
-                output_folder::recording_path(&target, &run.track().title, format)
-                    .map_err(|error| error.to_string())?
-            } else {
-                let time = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|error| error.to_string())?;
-                folder.join(format!(
-                    "Webplayer-Aufnahme-{}-{}.wav",
-                    time.as_nanos(),
-                    std::process::id()
-                ))
-            };
+            let path = self.recording_target(folder, format)?;
             let pid = process_loopback::browser_process_id(webview)?;
             app_log::debug(
                 app_log::Area::Recording,
@@ -7629,15 +8370,21 @@ impl AudioLibraryApp {
                     format!("{kind}: Ziel {}; Format {}", path.display(), format.label()),
                 );
                 self.slot.process_recording = Some(recording);
-                self.slot.process_recording_path = Some(path);
+                self.slot.output_target = Some(path);
                 self.slot.retitled = false;
                 self.slot.process_diagnostic = diagnostic;
                 self.slot.recording_format = Some(format);
-                self.slot.recording_status = "Webplayer-Aufnahme wird gestartet …".into();
+                self.slot.recording_status = tr!(
+                    "Webplayer-Aufnahme wird gestartet …",
+                    "Starting web player recording …"
+                )
+                .into();
             }
             Err(error) => {
-                self.slot.recording_status =
-                    format!("Webplayer-Aufnahme konnte nicht gestartet werden: {error}");
+                self.slot.recording_status = trf!(
+                    "Webplayer-Aufnahme konnte nicht gestartet werden: {error}",
+                    "Web player recording could not be started: {error}"
+                );
                 app_log::info(app_log::Area::Recording, &self.slot.recording_status);
             }
         }
@@ -7680,8 +8427,10 @@ impl AudioLibraryApp {
                             );
                         }
                         Err(error) => {
-                            self.output_format_status =
-                                format!("Ausgabeformat konnte nicht gespeichert werden: {error}");
+                            self.output_format_status = trf!(
+                                "Ausgabeformat konnte nicht gespeichert werden: {error}",
+                                "Output format could not be saved: {error}"
+                            );
                             app_log::info(app_log::Area::Output, &self.output_format_status);
                         }
                     }
@@ -7689,12 +8438,15 @@ impl AudioLibraryApp {
                 if self.output_format == Some(output_folder::OutputFormat::Mp3) {
                     settings_hint(
                         ui,
-                        "MP3 ist noch nicht integriert; für eine Aufnahme WAV oder FLAC wählen.",
+                        tr!("MP3 ist noch nicht integriert; für eine Aufnahme WAV oder FLAC wählen.", "MP3 is not integrated yet; choose WAV or FLAC for a recording."),
                     );
                 } else if self.output_format == Some(output_folder::OutputFormat::Flac) {
                     settings_hint(
                         ui,
-                        "Die WAV-Aufnahme bleibt nach der FLAC-Konvertierung erhalten.",
+                        tr!(
+                            "Die WAV-Aufnahme bleibt nach der FLAC-Konvertierung erhalten.",
+                            "The WAV recording is kept after the FLAC conversion."
+                        ),
                     );
                 }
             }
@@ -7702,17 +8454,17 @@ impl AudioLibraryApp {
         });
     }
 
-    /// Schalter für Unterordner pro Tag und pro Playlist.
+    /// Switch for subfolders per day and per playlist.
     #[cfg(target_os = "windows")]
     fn render_output_subfolders(&mut self, ui: &mut egui::Ui) {
         let mut wanted = self.output_subfolders;
-        settings_row(ui, "Unterordner", |ui| {
+        settings_row(ui, tr!("Unterordner", "Subfolders"), |ui| {
             ui.horizontal(|ui| {
-                ui.checkbox(&mut wanted.by_day, "pro Tag")
-                    .on_hover_text("Ein Ordner je Aufnahmetag, z. B. 06-12-2026");
+                ui.checkbox(&mut wanted.by_day, tr!("pro Tag", "per day"))
+                    .on_hover_text(tr!("Ein Ordner je Aufnahmetag, z. B. 06-12-2026", "One folder per recording day, e.g. 06-12-2026"));
                 ui.add_space(12.0);
-                ui.checkbox(&mut wanted.by_playlist, "pro Playlist/Album").on_hover_text(
-                    "Ein Ordner je Playlist oder Album, aus dem der Titel vorgemerkt wurde; andere Titel ohne Unterordner",
+                ui.checkbox(&mut wanted.by_playlist, tr!("pro Playlist/Album", "per playlist/album")).on_hover_text(
+                    tr!("Ein Ordner je Playlist oder Album, aus dem der Titel vorgemerkt wurde; andere Titel ohne Unterordner", "One folder per playlist or album the track was queued from; other tracks without subfolder"),
                 );
             });
         });
@@ -7731,8 +8483,10 @@ impl AudioLibraryApp {
                     );
                 }
                 Err(error) => {
-                    self.output_subfolders_status =
-                        format!("Unterordner-Einstellung konnte nicht gespeichert werden: {error}");
+                    self.output_subfolders_status = trf!(
+                        "Unterordner-Einstellung konnte nicht gespeichert werden: {error}",
+                        "Subfolder setting could not be saved: {error}"
+                    );
                     app_log::info(app_log::Area::Output, &self.output_subfolders_status);
                 }
             }
@@ -7740,26 +8494,36 @@ impl AudioLibraryApp {
         settings_error(ui, &self.output_subfolders_status);
     }
 
-    /// Wahl des Log-Ordners; ohne eigene Wahl `<Ausgabeordner>\log`.
+    /// Log folder selection. The default is `<output folder>\log`.
     #[cfg(target_os = "windows")]
     fn render_log_folder(&mut self, ui: &mut egui::Ui) {
-        settings_row(ui, "Log-Ordner", |ui| {
+        settings_row(ui, tr!("Log-Ordner", "Log folder"), |ui| {
             match (
                 &self.log_folder,
                 output_folder::log_dir(None, self.output_folder.as_deref()),
             ) {
                 (Some(folder), _) => path_field(ui, &folder.display().to_string(), None),
                 (None, Some(default)) => {
-                    path_field(ui, &default.display().to_string(), Some("Vorgabe"))
+                    path_field(
+                        ui,
+                        &default.display().to_string(),
+                        Some(tr!("Vorgabe", "Default")),
+                    );
                 }
                 (None, None) => path_field(
                     ui,
-                    "Unterordner „log“ im Ausgabeordner (noch nicht festgelegt)",
-                    Some("Vorgabe"),
+                    tr!(
+                        "Unterordner „log“ im Ausgabeordner (noch nicht festgelegt)",
+                        "Subfolder “log” in the output folder (not set yet)"
+                    ),
+                    Some(tr!("Vorgabe", "Default")),
                 ),
             }
             ui.horizontal(|ui| {
-                if ui.button("Ordner auswählen …").clicked() {
+                if ui
+                    .button(tr!("Ordner auswählen …", "Choose folder …"))
+                    .clicked()
+                {
                     match output_folder::choose() {
                         Ok(Some(folder)) => match output_folder::save_log_folder(&folder) {
                             Ok(()) => {
@@ -7772,8 +8536,10 @@ impl AudioLibraryApp {
                                 self.apply_log_dir();
                             }
                             Err(error) => {
-                                self.log_folder_status =
-                                    format!("Log-Ordner konnte nicht gespeichert werden: {error}");
+                                self.log_folder_status = trf!(
+                                    "Log-Ordner konnte nicht gespeichert werden: {error}",
+                                    "Log folder could not be saved: {error}"
+                                );
                                 app_log::info(app_log::Area::App, &self.log_folder_status);
                             }
                         },
@@ -7784,15 +8550,23 @@ impl AudioLibraryApp {
                             );
                         }
                         Err(error) => {
-                            self.log_folder_status =
-                                format!("Ordnerdialog konnte nicht geöffnet werden: {error}");
+                            self.log_folder_status = trf!(
+                                "Ordnerdialog konnte nicht geöffnet werden: {error}",
+                                "Folder dialog could not be opened: {error}"
+                            );
                             app_log::info(app_log::Area::App, &self.log_folder_status);
                         }
                     }
                 }
                 if ui
-                    .add_enabled(self.log_folder.is_some(), egui::Button::new("Zurücksetzen"))
-                    .on_hover_text("Wieder den Unterordner „log“ im Ausgabeordner verwenden")
+                    .add_enabled(
+                        self.log_folder.is_some(),
+                        egui::Button::new(tr!("Zurücksetzen", "Reset")),
+                    )
+                    .on_hover_text(tr!(
+                        "Wieder den Unterordner „log“ im Ausgabeordner verwenden",
+                        "Use the subfolder “log” in the output folder again"
+                    ))
                     .clicked()
                 {
                     match output_folder::reset_log_folder() {
@@ -7803,8 +8577,10 @@ impl AudioLibraryApp {
                             self.apply_log_dir();
                         }
                         Err(error) => {
-                            self.log_folder_status =
-                                format!("Log-Ordner konnte nicht zurückgesetzt werden: {error}");
+                            self.log_folder_status = trf!(
+                                "Log-Ordner konnte nicht zurückgesetzt werden: {error}",
+                                "Log folder could not be reset: {error}"
+                            );
                             app_log::info(app_log::Area::App, &self.log_folder_status);
                         }
                     }
@@ -7812,15 +8588,15 @@ impl AudioLibraryApp {
             });
             settings_hint(
                 ui,
-                "Je App-Start eine Datei; es bleiben die fünf neuesten. Ein Wechsel beginnt sofort eine neue Datei im gewählten Ordner.",
+                tr!("Je App-Start eine Datei; es bleiben die fünf neuesten. Ein Wechsel beginnt sofort eine neue Datei im gewählten Ordner.", "One file per app start; the five newest are kept. A change starts a new file in the chosen folder at once."),
             );
             settings_error(ui, &self.log_folder_status);
         });
     }
 
-    /// Beginnt die Protokolldatei im eingestellten Ordner, wenn sie dort noch
-    /// nicht läuft. Ohne Ausgabeordner und ohne eigenen Log-Ordner gibt es
-    /// keine Datei; die Meldungen warten dann im Speicher.
+    /// Starts the log file in the set folder if it does not run there yet. Without an output
+    /// folder and without its own log folder, there is no file; the messages then wait in
+    /// memory.
     #[cfg(target_os = "windows")]
     fn apply_log_dir(&mut self) {
         let Some(dir) =
@@ -7834,8 +8610,9 @@ impl AudioLibraryApp {
         match app_log::open_file(&dir) {
             Ok(_) => self.active_log_dir = Some(dir),
             Err(error) => {
-                self.log_folder_status = format!(
+                self.log_folder_status = trf!(
                     "Protokolldatei in {} konnte nicht angelegt werden: {error}",
+                    "Log file in {} could not be created: {error}",
                     dir.display()
                 );
                 app_log::info(app_log::Area::App, &self.log_folder_status);
@@ -7845,15 +8622,15 @@ impl AudioLibraryApp {
 
     #[cfg(target_os = "windows")]
     fn render_output_folder(&mut self, ui: &mut egui::Ui) {
-        settings_row(ui, "Ordner", |ui| {
+        settings_row(ui, tr!("Ordner", "Folder"), |ui| {
             match &self.output_folder {
                 Some(folder) => path_field(ui, &folder.display().to_string(), None),
-                None => path_field(ui, "Nicht festgelegt", None),
+                None => path_field(ui, tr!("Nicht festgelegt", "Not set"), None),
             }
             if ui
                 .add_enabled(
                     self.slot.process_recording.is_none() && self.slot.conversion.is_none(),
-                    egui::Button::new("Ordner auswählen …"),
+                    egui::Button::new(tr!("Ordner auswählen …", "Choose folder …")),
                 )
                 .clicked()
             {
@@ -7869,8 +8646,10 @@ impl AudioLibraryApp {
                             self.apply_log_dir();
                         }
                         Err(error) => {
-                            self.output_folder_status =
-                                format!("Ausgabeordner konnte nicht gespeichert werden: {error}");
+                            self.output_folder_status = trf!(
+                                "Ausgabeordner konnte nicht gespeichert werden: {error}",
+                                "Output folder could not be saved: {error}"
+                            );
                             app_log::info(app_log::Area::Output, &self.output_folder_status);
                         }
                     },
@@ -7878,8 +8657,10 @@ impl AudioLibraryApp {
                         app_log::debug(app_log::Area::Output, "Ordnerauswahl abgebrochen");
                     }
                     Err(error) => {
-                        self.output_folder_status =
-                            format!("Ordnerdialog konnte nicht geöffnet werden: {error}");
+                        self.output_folder_status = trf!(
+                            "Ordnerdialog konnte nicht geöffnet werden: {error}",
+                            "Folder dialog could not be opened: {error}"
+                        );
                         app_log::info(app_log::Area::Output, &self.output_folder_status);
                     }
                 }
@@ -7899,11 +8680,13 @@ impl AudioLibraryApp {
             match result {
                 Ok(()) => {
                     self.slot.recording_stopping = true;
-                    self.slot.recording_status = "Aufnahme wird abgeschlossen …".into();
+                    self.slot.recording_status =
+                        tr!("Aufnahme wird abgeschlossen …", "Finishing recording …").into();
                     app_log::info(app_log::Area::Recording, "Stopp der Aufnahme angefordert");
                 }
                 Err(error) => {
-                    self.slot.recording_status = format!("Stop fehlgeschlagen: {error}");
+                    self.slot.recording_status =
+                        trf!("Stop fehlgeschlagen: {error}", "Stop failed: {error}");
                     app_log::info(app_log::Area::Recording, &self.slot.recording_status);
                 }
             }
@@ -7911,10 +8694,9 @@ impl AudioLibraryApp {
     }
 
     #[cfg(target_os = "windows")]
-    /// Gibt eine geprüfte Aufnahme aus. `trim`: Frames, die vor dem ersten
-    /// Signal entfernt werden sollen. Die Datei liegt bis zur
-    /// Veröffentlichung unter ihrem temporären Namen; scheitert die Ausgabe,
-    /// wird sie entfernt.
+    /// Outputs a tested recording. `trim`: Frames to be removed before the first signal. The
+    /// file is under its temporary name until publication; if the output fails, it is
+    /// removed.
     fn finish_capture(
         &mut self,
         ctx: &egui::Context,
@@ -7931,11 +8713,12 @@ impl AudioLibraryApp {
         let format = self.slot.recording_format.take();
         self.slot.recording_stopping = false;
         let tags = self.recording_tags();
-        // Hat der Webplayer einen anderen Titeltext gemeldet, bekommt die
-        // Datei den Namen dazu; vorhandene Dateien bleiben unberührt.
+        // If the web player has reported another track text, the file gets the name;
+        // existing files remain unaffected.
         let result = result.map(|(summary, mut wav)| {
             if std::mem::take(&mut self.slot.retitled) {
                 self.retarget_output(&mut wav, format);
+                self.slot.output_target = Some(wav.destination().to_path_buf());
             }
             (summary, wav)
         });
@@ -7946,7 +8729,7 @@ impl AudioLibraryApp {
                 });
                 if trim.is_some() && range.is_none() {
                     self.add_conversion_warning(
-                        "Stille am Anfang nicht entfernt: Die Aufnahme ist für den Framebereich zu lang.",
+                        tr!("Stille am Anfang nicht entfernt: Die Aufnahme ist für den Framebereich zu lang.", "Silence at the start not removed: the recording is too long for the frame range."),
                     );
                 }
                 if let Err(error) = self.start_flac_conversion(ctx, summary, wav, range, repair) {
@@ -7964,15 +8747,18 @@ impl AudioLibraryApp {
                 }
             }
             Ok((_, wav)) => {
-                let message = process_loopback::rejected("Unbekanntes Aufnahmeformat".into(), wav);
+                let message = process_loopback::rejected(
+                    tr!("Unbekanntes Aufnahmeformat", "Unknown recording format"),
+                    wav,
+                );
                 self.finish_recording(Err(message));
             }
             Err(error) => self.finish_recording(Err(error)),
         }
     }
 
-    /// Bildet den Zielnamen aus dem aktuellen Titel des Laufs neu, im selben
-    /// Ordner. Scheitert das, bleibt der bisherige Name.
+    /// Re-forms the target name from the current track of the run, in the same folder. If
+    /// this fails, the previous name remains.
     #[cfg(target_os = "windows")]
     fn retarget_output(
         &self,
@@ -8001,7 +8787,7 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Tags des Titels, der gerade automatisch aufgenommen wird; sonst leer.
+    /// Tags of the track that is currently being recorded automatically; otherwise empty.
     #[cfg(target_os = "windows")]
     fn recording_tags(&self) -> audio_tags::Tags {
         self.slot
@@ -8012,6 +8798,10 @@ impl AudioLibraryApp {
     }
 
     #[cfg(target_os = "windows")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Ein Ablauf in fester Reihenfolge; eine Aufteilung nur nach Zeilenzahl trennt zusammengehörende Zustandswechsel"
+    )]
     fn finish_process_capture(
         &mut self,
         ctx: &egui::Context,
@@ -8024,10 +8814,14 @@ impl AudioLibraryApp {
             self.slot.recording_stopping = false;
             self.leave_for_settings_after_failure();
             self.slot.recording_status = match result {
-                Ok(capture) => {
-                    process_loopback::rejected("Aufnahme abgebrochen".into(), capture.wav)
-                }
-                Err(error) => format!("Aufnahme abgebrochen: {error}"),
+                Ok(capture) => process_loopback::rejected(
+                    tr!("Aufnahme abgebrochen", "Recording cancelled"),
+                    capture.wav,
+                ),
+                Err(error) => trf!(
+                    "Aufnahme abgebrochen: {error}",
+                    "Recording cancelled: {error}"
+                ),
             };
             app_log::info(app_log::Area::Recording, &self.slot.recording_status);
             if started.is_some() {
@@ -8035,15 +8829,21 @@ impl AudioLibraryApp {
                     self.slot.take.end = take::End::Cancelled;
                 }
                 self.log_lost_gaps(if self.restart_next.is_some() {
-                    "Die Aufnahme wurde verworfen, der Titel von vorne begonnen"
+                    tr!(
+                        "Die Aufnahme wurde verworfen, der Titel von vorne begonnen",
+                        "The recording was discarded, the track started over"
+                    )
                 } else {
-                    "Die Aufnahme wurde abgebrochen und verworfen"
+                    tr!(
+                        "Die Aufnahme wurde abgebrochen und verworfen",
+                        "The recording was cancelled and discarded"
+                    )
                 });
             }
             return;
         }
-        // Ohne gemeldeten Beginn zeigt die Pegelanzeige noch die vorige
-        // Aufnahme; deren Ergebnis bleibt unverändert.
+        // Without a reported start, the signal level indicator still shows the previous
+        // recording; its result remains unchanged.
         if started.is_some() {
             match &result {
                 Ok(_) if self.slot.take.end == take::End::Recording => {
@@ -8052,7 +8852,10 @@ impl AudioLibraryApp {
                 Ok(_) => {}
                 Err(error) => {
                     self.slot.take.break_off(error);
-                    self.log_lost_gaps("Die Aufnahme ist gescheitert, es gibt keine Datei");
+                    self.log_lost_gaps(tr!(
+                        "Die Aufnahme ist gescheitert, es gibt keine Datei",
+                        "The recording failed, there is no file"
+                    ));
                 }
             }
         }
@@ -8061,17 +8864,17 @@ impl AudioLibraryApp {
             match result {
                 Ok(result) => {
                     report.frames = Some(result.summary.frames);
-                    // Zugeschnitten wird nur ein vollständig aufgenommener
-                    // Titel; abgebrochene Läufe sind hier schon beendet.
+                    // Only a fully recorded track is cut; aborted runs are already finished
+                    // here.
                     let trim = if self.slot.automatic_recording.is_some() {
                         Self::leading_silence(&result.summary.info.path, &mut report)
                     } else {
                         None
                     };
-                    // Liegen alle Lücken in der Stille, die vor dem Titel
-                    // abgeschnitten wird, enthält die Ausgabe keine davon. Die
-                    // Diagnose steht dann nur im Aufnahmeprotokoll und als
-                    // DEBUG-Meldung, nicht in der Oberfläche oder im Verlauf.
+                    // If all the gaps are in the silence that is cut off before the track,
+                    // the output does not contain any of them. The diagnosis is then only in
+                    // the recording log and as a DEBUG message, not in the surface or in the
+                    // history.
                     let only_cut_off = result
                         .gaps_end
                         .is_some_and(|end| trim.is_some_and(|skip| end <= skip));
@@ -8094,19 +8897,15 @@ impl AudioLibraryApp {
                     if let Some(last) = silences.last() {
                         let problem = silence_warning(&silences, trim);
                         let end = last.start + last.frames;
-                        match &mut warning {
-                            Some(reported) => {
-                                reported.push(' ');
-                                reported.push_str(&problem);
-                                // Nach einer Discontinuity bleibt die Lage
-                                // unbekannt.
-                                gaps_end = gaps_end.map(|known| known.max(end));
-                            }
-                            None => {
-                                // Gemeldete Lücken lagen nur im Vorlauf.
-                                (gaps, gap_frames, gaps_end) = (0, 0, Some(end));
-                                warning = Some(problem);
-                            }
+                        if let Some(reported) = &mut warning {
+                            reported.push(' ');
+                            reported.push_str(&problem);
+                            // After a discontinuity, the situation remains unknown.
+                            gaps_end = gaps_end.map(|known| known.max(end));
+                        } else {
+                            // Reported gaps were only in advance.
+                            (gaps, gap_frames, gaps_end) = (0, 0, Some(end));
+                            warning = Some(problem);
                         }
                         gaps += u32::try_from(silences.len()).unwrap_or(u32::MAX);
                         gap_frames += silences.iter().map(|gap| gap.frames).sum::<u64>();
@@ -8130,8 +8929,8 @@ impl AudioLibraryApp {
                     });
                     self.slot.pending_report = Some(report);
                     self.slot.capture_problem = warning.is_some();
-                    // Hat auch die Wiederholung eine Lücke, entscheidet das
-                    // Füllen aus der ersten Aufnahme, ob eine Warnung bleibt.
+                    // If the repetition also has a gap, the filling from the first recording
+                    // decides whether a warning remains.
                     let repair = warning
                         .as_ref()
                         .and(self.slot.automatic_recording.as_ref())
@@ -8163,15 +8962,19 @@ impl AudioLibraryApp {
         self.slot.recording_format = None;
         self.slot.recording_stopping = false;
         self.leave_for_settings_after_failure();
-        // Eine Diagnoseaufnahme hat der Benutzer selbst begonnen und beendet;
-        // sie wird als WAV ausgegeben, auch mit Unterbrechung.
+        // The user himself has started and finished a diagnosis recording; it is output as
+        // WAV, even with interruption.
         self.slot.recording_status = match result {
             Ok(result) => {
                 let frames = result.summary.frames;
                 if result.warning.is_some() {
                     self.open_gap_report(result.gap_list.as_deref(), &[], None);
                     self.gap_log.settle(gap_log::Outcome::Unrepaired(
-                        "Eine Diagnoseaufnahme wird nicht wiederholt".into(),
+                        tr!(
+                            "Eine Diagnoseaufnahme wird nicht wiederholt",
+                            "A diagnostic recording is not repeated"
+                        )
+                        .into(),
                     ));
                     self.gap_log.close(0);
                 }
@@ -8182,29 +8985,36 @@ impl AudioLibraryApp {
                 };
                 match published {
                     Ok(path) => match result.warning {
-                        Some(warning) => format!(
-                            "Diagnose fehlgeschlagen: {warning}; WAV zur Prüfung: {}",
+                        Some(warning) => trf!(
+                            "Diagnose fehlgeschlagen: {warning}; WAV zur Prüfung: {}", "Diagnosis failed: {warning}; WAV for checking: {}",
                             path.display()
                         ),
-                        None => format!(
-                            "Diagnose beendet; WAV zur Prüfung: {} ({frames} Frames). Keine FLAC, kein Verlauf, kein Aufgabenabschluss.",
+                        None => trf!(
+                            "Diagnose beendet; WAV zur Prüfung: {} ({frames} Frames). Keine FLAC, kein Verlauf, kein Aufgabenabschluss.", "Diagnosis finished; WAV for checking: {} ({frames} frames). No FLAC, no history, no task completion.",
                             path.display()
                         ),
                     },
                     Err(error) => {
-                        format!("Diagnose-WAV konnte nicht gespeichert werden: {error}")
+                        trf!("Diagnose-WAV konnte nicht gespeichert werden: {error}", "Diagnostic WAV could not be saved: {error}")
                     }
                 }
             }
-            Err(error) => format!("Diagnose fehlgeschlagen: {error}"),
+            Err(error) => trf!(
+                "Diagnose fehlgeschlagen: {error}",
+                "Diagnosis failed: {error}"
+            ),
         };
         app_log::info(app_log::Area::Recording, &self.slot.recording_status);
     }
 
     #[cfg(target_os = "windows")]
-    /// Trägt eine veröffentlichte Ausgabe oder einen Fehler ein. Die Tags hat
-    /// die Ausgabe zu diesem Zeitpunkt schon.
+    /// Includes a published edition or error. The tags already have the output at this time.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Ein Ablauf in fester Reihenfolge; eine Aufteilung nur nach Zeilenzahl trennt zusammengehörende Zustandswechsel"
+    )]
     fn finish_recording(&mut self, result: Result<process_loopback::RecordingSummary, String>) {
+        self.slot.output_target = None;
         let output_path = result
             .as_ref()
             .ok()
@@ -8218,8 +9028,8 @@ impl AudioLibraryApp {
         let warning = self.slot.conversion_warning.take();
         let report_warning = warning.clone();
         let failed = result.as_ref().err().cloned();
-        // Eine fertige Aufgabe wandert mit Titel und Hinweis in den Verlauf,
-        // sobald ihre Ausgabe vermerkt ist (siehe unten).
+        // A finished task wanders with track and hint into the history once its output is
+        // noted (see below).
         let clean = !std::mem::take(&mut self.slot.capture_problem);
         let mut task_entry = match (&result, &self.slot.automatic_recording) {
             (Ok(summary), Some(run)) if clean => Some(
@@ -8241,21 +9051,23 @@ impl AudioLibraryApp {
         let (success, status) = match (result, warning) {
             (Ok(summary), Some(warning)) => (
                 false,
-                format!(
+                trf!(
                     "Ausgabe: {} ({} Frames). {warning}{}",
+                    "Output: {} ({} frames). {warning}{}",
                     summary.info.path.display(),
                     summary.frames,
                     if archived {
                         ""
                     } else {
-                        " Kein Verlaufseintrag."
+                        tr!(" Kein Verlaufseintrag.", " No history entry.")
                     }
                 ),
             ),
             (Err(error), Some(warning)) => (false, format!("{error}. {warning}")),
             (Ok(summary), None) => {
-                let saved = format!(
+                let saved = trf!(
                     "Gespeichert: {} ({} Frames)",
+                    "Saved: {} ({} frames)",
                     summary.info.path.display(),
                     summary.frames
                 );
@@ -8275,7 +9087,10 @@ impl AudioLibraryApp {
                         }
                         Err(error) => (
                             false,
-                            format!("{saved}; Verlauf konnte nicht gespeichert werden: {error}"),
+                            trf!(
+                                "{saved}; Verlauf konnte nicht gespeichert werden: {error}",
+                                "{saved}; history could not be saved: {error}"
+                            ),
                         ),
                     }
                 }
@@ -8302,14 +9117,17 @@ impl AudioLibraryApp {
         if let Some(mut report) = self.slot.pending_report.take() {
             report.outcome.clone_from(&status);
             report.output.clone_from(&output_path);
-            // Eine schon eingetragene Vorlauf-Diagnose bleibt stehen.
+            // An already entered preliminary diagnosis remains.
             if report_warning.is_some() {
                 report.warning = report_warning;
             }
             Self::save_report(report);
         }
         if let Some(error) = failed.as_deref() {
-            let outcome = gap_log::Outcome::Unrepaired(format!("Datei nicht gespeichert: {error}"));
+            let outcome = gap_log::Outcome::Unrepaired(trf!(
+                "Datei nicht gespeichert: {error}",
+                "File not saved: {error}"
+            ));
             self.gap_log.settle(outcome.clone());
             if let Some(run) = &self.slot.automatic_recording {
                 if self.gap_retries.contains_key(&run.track().id) {
@@ -8325,7 +9143,13 @@ impl AudioLibraryApp {
                     .automatic_recording
                     .as_ref()
                     .zip(self.task_outputs_path.as_ref())
-                    .ok_or_else(|| "Aufgabenstatus ist nicht verfügbar".to_owned())
+                    .ok_or_else(|| {
+                        tr!(
+                            "Aufgabenstatus ist nicht verfügbar",
+                            "Task status is not available"
+                        )
+                        .to_owned()
+                    })
                     .and_then(|(run, path)| {
                         let mut outputs = self.task_outputs.clone();
                         outputs.insert(run.track().id.clone(), output);
@@ -8340,16 +9164,19 @@ impl AudioLibraryApp {
                         let mut repeat = false;
                         if let Some(run) = &self.slot.automatic_recording {
                             let id = run.track().id.clone();
-                            // Eine Lücke in der Musik bekommt einen zweiten
-                            // Versuch. Die Datei des ersten bleibt liegen; der
-                            // neue bekommt einen eigenen Namen.
+                            // A gap in the music gets a second attempt. The file of the
+                            // first one remains; the new one gets its own name.
                             let first = self.gap_retries.remove(&id);
                             if first.is_some() {
                                 self.gap_log.settle_first(
                                     &id,
                                     match &note {
                                         Some(_) => gap_log::Outcome::Unrepaired(
-                                            "Auch die Wiederholung hat eine Lücke".into(),
+                                            tr!(
+                                                "Auch die Wiederholung hat eine Lücke",
+                                                "The repeat has a gap too"
+                                            )
+                                            .into(),
                                         ),
                                         None if silence_belongs => gap_log::Outcome::PartOfTitle,
                                         None => gap_log::Outcome::Repeated,
@@ -8358,10 +9185,12 @@ impl AudioLibraryApp {
                             }
                             match first {
                                 Some(first) => match &mut note {
-                                    Some(text) => text.push_str(&format!(
-                                        " Auch die automatische Wiederholung hatte eine Lücke; die erste Aufnahme liegt unter {}.",
-                                        first.path.display()
-                                    )),
+                                    Some(text) => {
+                                        *text = trf!(
+                                            "{text} Auch die automatische Wiederholung hatte eine Lücke; die erste Aufnahme liegt unter {}.", "{text} The automatic repeat had a gap too; the first recording is at {}.",
+                                            first.path.display()
+                                        );
+                                    }
                                     None => app_log::info(
                                         app_log::Area::Tasks,
                                         format!(
@@ -8411,9 +9240,8 @@ impl AudioLibraryApp {
                                 run.repeat_current();
                             }
                         }
-                        // Der nächste Titel wird erst jetzt bestimmt, damit
-                        // auch Titel drankommen, die während des Laufs
-                        // vorgemerkt wurden.
+                        // The next track will only be determined now, so that tracks that
+                        // were recorded during the run can also be added.
                         let next = if self.automatic_session {
                             self.next_unclaimed_task()
                         } else {
@@ -8431,9 +9259,13 @@ impl AudioLibraryApp {
                             .is_some_and(|run| run.advance(std::time::Instant::now()));
                         if advanced {
                             self.track_status = if repeat {
-                                "Lücke in der Aufnahme; der Titel wird einmal neu aufgenommen, die erste Datei bleibt erhalten.".into()
+                                tr!("Lücke in der Aufnahme; der Titel wird einmal neu aufgenommen, die erste Datei bleibt erhalten.", "Gap in the recording; the track is recorded once more, the first file is kept.").into()
                             } else {
-                                "Ausgabe gespeichert; nächster Titel wird vorbereitet.".into()
+                                tr!(
+                                    "Ausgabe gespeichert; nächster Titel wird vorbereitet.",
+                                    "Output saved; preparing next track."
+                                )
+                                .into()
                             };
                             if self.slot.playback_state == Some(tracks::PlaybackState::Playing) {
                                 if let Err(error) = self.pause_webplayer() {
@@ -8442,46 +9274,50 @@ impl AudioLibraryApp {
                             }
                         } else {
                             self.slot.automatic_recording = None;
-                            self.track_status = "Aufgaben bearbeitet.".into();
-                            // Nach dem letzten Titel spielt der Webplayer von
-                            // sich aus den nächsten seiner Liste (gemessen am
-                            // 07-12-2026: „Insomnia (Radio Edit)“ startete 67 ms
-                            // nach dem Ende und lief nach dem Aufheben der
-                            // Stummschaltung hörbar weiter). Deshalb wird hier
-                            // immer angehalten; ein pausiertes Element bleibt
-                            // unverändert.
+                            self.track_status = tr!("Aufgaben bearbeitet.", "Tasks done.").into();
+                            // After the last track, the web player plays on his own from the
+                            // next of his list (measured on 07-12-2026: “Insomnia (Radio
+                            // Edit)” started 67 ms after the end and ran audibly after the
+                            // silence switch). Therefore, it is always stopped here; a
+                            // paused element remains unchanged.
                             if let Err(error) = self.pause_webplayer() {
-                                self.track_status.push_str(&format!(" {error}"));
+                                self.track_status = format!("{} {error}", self.track_status);
                             }
                         }
                         app_log::info(app_log::Area::Tasks, &self.track_status);
                     }
                     Err(error) => {
-                        self.slot.recording_status.push_str(&format!(
-                            " Aufgabenstatus konnte nicht gespeichert werden: {error}"
-                        ));
-                        self.abort_automatic_recording(
-                            "Aufgabenstatus konnte nicht gespeichert werden",
+                        self.slot.recording_status = trf!(
+                            "{} Aufgabenstatus konnte nicht gespeichert werden: {error}",
+                            "{} Task status could not be saved: {error}",
+                            self.slot.recording_status
                         );
+                        self.abort_automatic_recording(tr!(
+                            "Aufgabenstatus konnte nicht gespeichert werden",
+                            "Task status could not be saved"
+                        ));
                     }
                 }
             } else {
-                self.abort_automatic_recording("Ausgabe konnte nicht erstellt werden");
+                self.abort_automatic_recording(tr!(
+                    "Ausgabe konnte nicht erstellt werden",
+                    "Output could not be created"
+                ));
             }
         }
         if let Some(error) = failed {
             self.warn_recording(&error);
         }
-        // Läuft die automatische Aufnahme weiter, bleibt die Seite stehen.
+        // If the automatic recording continues, the page remains standing.
         if !success && !self.automatic_active() {
             self.leave_for_settings_after_failure();
         }
         self.gap_log.close(trimmed);
     }
 
-    /// Kodiert die geprüfte Aufnahme in einem eigenen Thread als FLAC. Nach
-    /// bestandener Prüfung wird die WAV verworfen, sonst als WAV gespeichert.
-    /// `frames` begrenzt die FLAC auf diesen Framebereich (Ende exklusiv).
+    /// Encode the verified recording as FLAC on a worker thread. Discard the WAV if
+    /// verification succeeds, otherwise save it. `frames` limits FLAC output to a half-open
+    /// frame range.
     #[cfg(target_os = "windows")]
     fn start_flac_conversion(
         &mut self,
@@ -8514,14 +9350,14 @@ impl AudioLibraryApp {
                 finish_flac(wav, summary, frames, &tags)
             })
         })?;
-        self.slot.recording_status = "FLAC-Konvertierung läuft …".into();
+        self.slot.recording_status =
+            tr!("FLAC-Konvertierung läuft …", "FLAC conversion running …").into();
         Ok(())
     }
 
-    /// Füllt in einem eigenen Thread Lücken nach `repair`, entfernt die
-    /// ersten `skip` Frames der geprüften Aufnahme und veröffentlicht sie
-    /// danach. Scheitert der Zuschnitt, wird die ungeschnittene Aufnahme
-    /// veröffentlicht.
+    /// On a worker thread, fill gaps according to `repair`, trim the first `skip` frames of
+    /// the verified recording and publish it. If trimming fails, publish the original
+    /// recording.
     #[cfg(target_os = "windows")]
     fn start_wav_output(
         &mut self,
@@ -8546,14 +9382,14 @@ impl AudioLibraryApp {
                 finish_wav(wav, summary, skip, &tags)
             })
         })?;
-        self.slot.recording_status = "Aufnahme wird gespeichert …".into();
+        self.slot.recording_status =
+            tr!("Aufnahme wird gespeichert …", "Saving recording …").into();
         Ok(())
     }
 
-    /// Startet `job` in einem eigenen Thread; das Ergebnis kommt über
-    /// `slot.conversion`. Die Aufnahme wird erst nach dem Start übergeben,
-    /// damit sie bei einem Startfehler nicht verloren geht: Sie wird dann
-    /// ohne Zuschnitt und Konvertierung als WAV veröffentlicht.
+    /// Start `job` on a worker thread and return the result through `slot.conversion`.
+    /// Transfer the recording only after the thread starts so a failed start can still
+    /// publish the untrimmed WAV.
     #[cfg(target_os = "windows")]
     fn spawn_output(
         &mut self,
@@ -8570,7 +9406,11 @@ impl AudioLibraryApp {
             .spawn(move || {
                 let result = match wav_receiver.recv() {
                     Ok(wav) => job(wav),
-                    Err(_) => Err("Ausgabe-Arbeiter hat keine Aufnahme erhalten".to_owned()),
+                    Err(_) => Err(tr!(
+                        "Ausgabe-Arbeiter hat keine Aufnahme erhalten",
+                        "Output worker received no recording"
+                    )
+                    .to_owned()),
                 };
                 if sender.send(result).is_ok() {
                     repaint.request_repaint();
@@ -8582,31 +9422,36 @@ impl AudioLibraryApp {
                     self.slot.conversion = Some(receiver);
                     return Ok(());
                 }
-                Err(std::sync::mpsc::SendError(wav)) => {
-                    ("Ausgabe-Arbeiter ist beendet".to_owned(), wav)
-                }
+                Err(std::sync::mpsc::SendError(wav)) => (
+                    tr!("Ausgabe-Arbeiter ist beendet", "Output worker has ended").to_owned(),
+                    wav,
+                ),
             },
             Err(error) => (
-                format!("Ausgabe-Arbeiter konnte nicht gestartet werden: {error}"),
+                trf!(
+                    "Ausgabe-Arbeiter konnte nicht gestartet werden: {error}",
+                    "Output worker could not be started: {error}"
+                ),
                 wav,
             ),
         };
         let (error, wav) = failure;
         app_log::info(app_log::Area::Output, &error);
         match wav.publish() {
-            Ok(path) => Err(format!(
+            Ok(path) => Err(trf!(
                 "{error}. WAV-Aufnahme gespeichert: {}",
+                "{error}. WAV recording saved: {}",
                 path.display()
             )),
-            Err(publish) => Err(format!(
-                "{error}. WAV-Aufnahme nicht gespeichert: {publish}"
+            Err(publish) => Err(trf!(
+                "{error}. WAV-Aufnahme nicht gespeichert: {publish}",
+                "{error}. WAV recording not saved: {publish}"
             )),
         }
     }
 
-    /// Übernimmt das Ergebnis des Füllens: Gefüllte Lücken sind keine
-    /// Störung mehr und stehen nur noch im Aufnahmeprotokoll, sonst kommt der
-    /// Grund zum Hinweis in der Aufgabenzeile.
+    /// Takes over the result of the filling: Filled gaps are no longer a disturbance and are
+    /// only in the recording log, otherwise the reason for the note comes in the task row.
     #[cfg(target_os = "windows")]
     fn note_repair(&mut self, outcome: gap_repair::Outcome) {
         match outcome {
@@ -8627,7 +9472,10 @@ impl AudioLibraryApp {
                 self.gap_log.settle(gap_log::Outcome::Filled);
             }
             gap_repair::Outcome::Refused(reason) | gap_repair::Outcome::Damaged(reason) => {
-                let text = format!("Lücken nicht aus der ersten Aufnahme gefüllt: {reason}.");
+                let text = trf!(
+                    "Lücken nicht aus der ersten Aufnahme gefüllt: {reason}.",
+                    "Gaps not filled from the first recording: {reason}."
+                );
                 app_log::info(app_log::Area::Output, &text);
                 self.gap_log.settle(gap_log::Outcome::Unrepaired(reason));
                 if let Some(note) = &mut self.slot.output_note {
@@ -8653,9 +9501,9 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Abrupte Stille, die als Fehler gilt. Ausgenommen sind Stellen hinter
-    /// dem gemeldeten Titelende und solche, die schon die erste Aufnahme an
-    /// derselben Stelle hatte: Sie gehören zum Titel.
+    /// Abrupt silence, which is considered a mistake. Excluded are places behind the
+    /// reported track end and those that already had the first recording in the same place:
+    /// They belong to the track.
     #[cfg(target_os = "windows")]
     fn unexpected_silences(
         &self,
@@ -8696,9 +9544,8 @@ impl AudioLibraryApp {
         (silences, belongs)
     }
 
-    /// Beginnt den Diagnosebericht einer Aufnahme mit Lücken in der Musik.
-    /// Ohne vollständige Liste `gaps` zählen die während der Aufnahme
-    /// gemeldeten Stellen.
+    /// Begins the diagnostic report of a recording with gaps in the music. Without a
+    /// complete list `gaps`, the digits reported during the recording count.
     #[cfg(target_os = "windows")]
     fn open_gap_report(
         &mut self,
@@ -8711,7 +9558,7 @@ impl AudioLibraryApp {
             .slot
             .automatic_recording
             .as_ref()
-            .map(|run| run.track());
+            .map(automatic_recording::Run::track);
         let track_id = track.map(|track| track.id.clone());
         self.gap_log.open(gap_log::Report {
             title: track.map_or_else(|| take.title.clone(), |track| track.title.clone()),
@@ -8732,8 +9579,8 @@ impl AudioLibraryApp {
         });
     }
 
-    /// Erster Frame mit Signal in der Aufnahme; trägt ihn ins Protokoll ein
-    /// und liefert die Anzahl der Frames davor, wenn es welche gibt.
+    /// First frame with signal in the recording; enters it in the log and provides the
+    /// number of frames in front of it, if there are any.
     #[cfg(target_os = "windows")]
     fn leading_silence(
         path: &std::path::Path,
@@ -8765,8 +9612,8 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Protokollgrundlage aus der Titelbeobachtung, die zu der Aufnahme mit
-    /// Beginn `started` (QPC, 100 ns) gehört.
+    /// log basis from the track observation, which belongs to the recording with the
+    /// beginning `started` (QPC, 100 ns).
     #[cfg(target_os = "windows")]
     fn capture_report(&self, started: Option<u64>) -> recording_report::Report {
         let mut report = recording_report::Report::default();
@@ -8774,11 +9621,23 @@ impl AudioLibraryApp {
             report.track_id = Some(run.track().id.clone());
             report.title = Some(run.track().title.clone());
         }
-        let observation = self
-            .slot
-            .track_boundary
-            .as_ref()
-            .filter(|observation| started.is_some() && observation.capture_started == started);
+        // The web player often starts the next track before the result of the recording is
+        // there (measured on 11-12-2026: 82 ms before). In automatic running, therefore,
+        // only the observation of the recorded track counts.
+        let observation = [
+            &self.slot.track_boundary,
+            &self.slot.previous_track_boundary,
+        ]
+        .into_iter()
+        .flatten()
+        .find(|observation| {
+            started.is_some()
+                && observation.capture_started == started
+                && report
+                    .track_id
+                    .as_ref()
+                    .is_none_or(|id| *id == observation.track.id)
+        });
         let Some(observation) = observation else {
             return report;
         };
@@ -8818,7 +9677,7 @@ impl AudioLibraryApp {
         report
     }
 
-    /// Speichert ein Aufnahmeprotokoll im Datenordner der App.
+    /// Saves a recording log in the app’s data folder.
     #[cfg(target_os = "windows")]
     fn save_report(mut report: recording_report::Report) {
         let now = std::time::SystemTime::now()
@@ -8855,6 +9714,10 @@ impl AudioLibraryApp {
     }
 
     #[cfg(target_os = "windows")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Ein Ablauf in fester Reihenfolge; eine Aufteilung nur nach Zeilenzahl trennt zusammengehörende Zustandswechsel"
+    )]
     fn poll_recording(&mut self, ctx: &egui::Context) {
         use std::sync::mpsc::TryRecvError;
 
@@ -8877,7 +9740,9 @@ impl AudioLibraryApp {
                             run.capture_started(std::time::Instant::now());
                         }
                         if !self.slot.recording_stopping {
-                            self.slot.recording_status = "Webplayer-Aufnahme läuft.".into();
+                            self.slot.recording_status =
+                                tr!("Webplayer-Aufnahme läuft.", "Web player recording running.")
+                                    .into();
                         }
                     }
                     Ok(process_loopback::Event::Gap(gap)) => {
@@ -8911,7 +9776,10 @@ impl AudioLibraryApp {
                             }
                             Err(error) => app_log::info(
                                 app_log::Area::Recording,
-                                format!("Webplayer-Aufnahme fehlgeschlagen: {error}"),
+                                trf!(
+                                    "Webplayer-Aufnahme fehlgeschlagen: {error}",
+                                    "Web player recording failed: {error}"
+                                ),
                             ),
                         }
                         let interrupted_automatic =
@@ -8920,13 +9788,12 @@ impl AudioLibraryApp {
                                     || result.is_err()
                             });
                         self.slot.process_recording = None;
-                        // Ein Titel, dessen Ende nicht bestätigt ist, ist
-                        // unvollständig und wird nicht ausgegeben.
+                        // A track whose end is not confirmed is incomplete and will not be
+                        // spent.
                         let result = match result {
                             Ok(capture) if interrupted_automatic => {
                                 let message = process_loopback::rejected(
-                                    "Automatische Aufnahme vor dem bestätigten Titelende beendet"
-                                        .into(),
+                                    tr!("Automatische Aufnahme vor dem bestätigten Titelende beendet", "Automatic recording ended before the confirmed end of the track"),
                                     capture.wav,
                                 );
                                 app_log::info(app_log::Area::Recording, &message);
@@ -8935,31 +9802,41 @@ impl AudioLibraryApp {
                             other => other,
                         };
                         if interrupted_automatic {
-                            self.abort_automatic_recording("Aufnahme wurde vorzeitig beendet");
+                            self.abort_automatic_recording(tr!(
+                                "Aufnahme wurde vorzeitig beendet",
+                                "Recording ended early"
+                            ));
                         }
-                        self.slot.process_recording_path = None;
                         let started = self.slot.process_recording_started.take();
-                        let result = result
-                            .map_err(|error| format!("Webplayer-Aufnahme fehlgeschlagen: {error}"));
+                        let result = result.map_err(|error| {
+                            trf!(
+                                "Webplayer-Aufnahme fehlgeschlagen: {error}",
+                                "Web player recording failed: {error}"
+                            )
+                        });
                         self.finish_process_capture(ctx, result, started);
                         break;
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        self.abort_automatic_recording("Aufnahmearbeiter unerwartet beendet");
-                        self.slot
-                            .take
-                            .break_off("Aufnahmearbeiter unerwartet beendet");
+                        self.abort_automatic_recording(tr!(
+                            "Aufnahmearbeiter unerwartet beendet",
+                            "Recording worker ended unexpectedly"
+                        ));
+                        self.slot.take.break_off(tr!(
+                            "Aufnahmearbeiter unerwartet beendet",
+                            "Recording worker ended unexpectedly"
+                        ));
                         self.slot.process_recording = None;
                         self.slot.process_recording_started = None;
                         self.slot.process_diagnostic = false;
                         self.slot.process_aborted = false;
-                        let path = self.slot.process_recording_path.take();
+                        let path = self.slot.output_target.take();
                         self.slot.recording_format = None;
                         self.slot.recording_stopping = false;
-                        self.slot.recording_status = format!(
-                            "Webplayer-Aufnahmearbeiter unerwartet beendet; eine Teildatei (.part) kann verbleiben{}.",
-                            path.map(|path| format!(" neben {}", path.display())).unwrap_or_default()
+                        self.slot.recording_status = trf!(
+                            "Webplayer-Aufnahmearbeiter unerwartet beendet; eine Teildatei (.part) kann verbleiben{}.", "Web player recording worker ended unexpectedly; a partial file (.part) may remain{}.",
+                            path.map(|path| trf!(" neben {}", " next to {}", path.display())).unwrap_or_default()
                         );
                         app_log::info(app_log::Area::Recording, &self.slot.recording_status);
                         let status = self.slot.recording_status.clone();
@@ -8989,9 +9866,11 @@ impl AudioLibraryApp {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.slot.conversion = None;
-                    self.finish_recording(Err(
-                        "Ausgabe-Arbeiter unerwartet beendet; die Aufnahme wurde verworfen.".into(),
-                    ));
+                    self.finish_recording(Err(tr!(
+                        "Ausgabe-Arbeiter unerwartet beendet; die Aufnahme wurde verworfen.",
+                        "Output worker ended unexpectedly; the recording was discarded."
+                    )
+                    .into()));
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -9012,7 +9891,10 @@ impl AudioLibraryApp {
                     app_log::debug(app_log::Area::Webplayer, "Webplayer-Profil gesperrt");
                 }
                 Err(error) => {
-                    let message = format!("Webplayer-Profil konnte nicht geöffnet werden: {error}");
+                    let message = trf!(
+                        "Webplayer-Profil konnte nicht geöffnet werden: {error}",
+                        "Web player profile could not be opened: {error}"
+                    );
                     app_log::info(app_log::Area::Webplayer, &message);
                     self.slot.webview_error = Some(message);
                     return false;
@@ -9025,7 +9907,11 @@ impl AudioLibraryApp {
         if self.slot.pending_recording_environment.is_none() {
             let started = std::time::Instant::now();
             let Some(profile) = &self.slot.recording_profile else {
-                let message = "Webplayer-Profil ist nicht verfügbar.".to_owned();
+                let message = tr!(
+                    "Webplayer-Profil ist nicht verfügbar.",
+                    "Web player profile is not available."
+                )
+                .to_owned();
                 app_log::info(app_log::Area::Webplayer, &message);
                 self.slot.webview_error = Some(message);
                 return false;
@@ -9040,7 +9926,10 @@ impl AudioLibraryApp {
                     );
                 }
                 Err(error) => {
-                    let message = format!("Webplayer-Profil konnte nicht geöffnet werden: {error}");
+                    let message = trf!(
+                        "Webplayer-Profil konnte nicht geöffnet werden: {error}",
+                        "Web player profile could not be opened: {error}"
+                    );
                     app_log::info(app_log::Area::Webplayer, &message);
                     self.slot.webview_error = Some(message);
                     ctx.request_repaint();
@@ -9067,7 +9956,10 @@ impl AudioLibraryApp {
             }
             Err(error) => {
                 self.slot.pending_recording_environment = None;
-                let message = format!("Webplayer-Profil konnte nicht geöffnet werden: {error}");
+                let message = trf!(
+                    "Webplayer-Profil konnte nicht geöffnet werden: {error}",
+                    "Web player profile could not be opened: {error}"
+                );
                 app_log::info(app_log::Area::Webplayer, &message);
                 self.slot.webview_error = Some(message);
                 ctx.request_repaint();
@@ -9076,7 +9968,7 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Wahr, wenn die Ansicht zum Stöbern fehlt und gebraucht wird.
+    /// True, if the view is missing and needed for browsing.
     #[cfg(target_os = "windows")]
     fn browse_wanted(&self) -> bool {
         self.browse.is_none()
@@ -9085,14 +9977,14 @@ impl AudioLibraryApp {
             && self.music_shown()
     }
 
-    /// Öffnet, zeigt und schließt die Ansicht zum Stöbern. Scheitert sie,
-    /// bleibt der gesperrte Webplayer zu sehen.
+    /// Opens, shows and closes the view to browse. If it fails, the blocked web player
+    /// remains to be seen.
     #[cfg(target_os = "windows")]
     fn update_browse_view(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         if !self.automatic_active() && self.page != Page::Music {
             self.close_browse_view();
         }
-        let Some(rect) = self.slot.webview_rect.filter(|rect| rect.is_positive()) else {
+        let Some(rect) = self.slot.webview_rect.filter(egui::Rect::is_positive) else {
             return;
         };
         let bounds = webview_bounds(rect, ctx.pixels_per_point(), false);
@@ -9122,8 +10014,7 @@ impl AudioLibraryApp {
                 }
             }
         }
-        // Anders als der Webplayer spielt diese Ansicht nichts und darf
-        // verborgen werden.
+        // Unlike the web player, this view plays nothing and may be hidden.
         let shown = self.music_shown();
         if let Some(view) = &self.browse {
             if let Err(error) = view
@@ -9142,23 +10033,24 @@ impl AudioLibraryApp {
     }
 
     #[cfg(target_os = "windows")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Ein Ablauf in fester Reihenfolge; eine Aufteilung nur nach Zeilenzahl trennt zusammengehörende Zustandswechsel"
+    )]
     fn update_webview(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         use wry::WebViewBuilderExtWindows;
 
-        // Nicht gezeigte Webansichten werden geparkt statt verborgen: gleiche
-        // Größe, außerhalb des Client-Bereichs, `IsVisible` bleibt an.
-        // Gemessen: Ein Medienelement in einer verborgenen WebView2
-        // (`IsVisible = false`) startet nach einer Navigation auf ein neues
-        // Dokument nicht; geparkt startet es, auch im minimierten Fenster
-        // (Messung zum verborgenen Start nach Navigation in
-        // `investigation.cany/investigation/handoff-archiv-bis-07-12-2026.md`).
+        // Web views not shown are parked instead of hidden: same size, outside the client
+        // area, `IsVisible` remains on. Measured: A media element in a hidden WebView2
+        // (`IsVisible = false`) does not start after a navigation on a new document; parked
+        // it starts, even in the minimized window.
         let parked = !self.slot_shown();
         if self.screenshot_path.is_some() || self.slot.webview_error.is_some() {
             return;
         }
 
         let result = {
-            if let Some(rect) = self.slot.webview_rect.filter(|rect| rect.is_positive()) {
+            if let Some(rect) = self.slot.webview_rect.filter(egui::Rect::is_positive) {
                 let bounds = webview_bounds(rect, ctx.pixels_per_point(), parked);
                 if self.slot.parked != Some(parked) {
                     self.slot.parked = Some(parked);
@@ -9169,6 +10061,9 @@ impl AudioLibraryApp {
                             if parked { "geparkt" } else { "angezeigt" }
                         ),
                     );
+                    if parked {
+                        self.return_keyboard_focus();
+                    }
                 }
                 if let Some(webview) = &self.slot.webview {
                     webview
@@ -9180,7 +10075,11 @@ impl AudioLibraryApp {
                     }
                     if self.slot.webview_context.is_none() {
                         let Some(profile) = &self.slot.recording_profile else {
-                            let message = "Webplayer-Profil ist nicht verfügbar.".to_owned();
+                            let message = tr!(
+                                "Webplayer-Profil ist nicht verfügbar.",
+                                "Web player profile is not available."
+                            )
+                            .to_owned();
                             app_log::info(app_log::Area::Webplayer, &message);
                             self.slot.webview_error = Some(message);
                             return;
@@ -9190,8 +10089,13 @@ impl AudioLibraryApp {
                     }
 
                     let Some(context) = self.slot.webview_context.as_mut() else {
-                        self.slot.webview_error =
-                            Some("Webplayer-Profil ist nicht verfügbar.".into());
+                        self.slot.webview_error = Some(
+                            tr!(
+                                "Webplayer-Profil ist nicht verfügbar.",
+                                "Web player profile is not available."
+                            )
+                            .into(),
+                        );
                         ctx.request_repaint();
                         return;
                     };
@@ -9201,8 +10105,11 @@ impl AudioLibraryApp {
                     let navigation_repaint = ctx.clone();
                     app_log::info(app_log::Area::Webplayer, "Webansicht wird erzeugt");
                     let Some(environment) = &self.slot.recording_environment else {
-                        let message =
-                            "Exklusive Webplayer-Umgebung ist nicht verfügbar.".to_owned();
+                        let message = tr!(
+                            "Exklusive Webplayer-Umgebung ist nicht verfügbar.",
+                            "Exclusive web player environment is not available."
+                        )
+                        .to_owned();
                         app_log::info(app_log::Area::Webplayer, &message);
                         self.slot.webview_error = Some(message);
                         return;
@@ -9212,7 +10119,7 @@ impl AudioLibraryApp {
                         .with_url(browse_view::HOME)
                         .with_bounds(bounds)
                         .with_navigation_handler(move |_| {
-                            // Die Adresse bleibt draußen, sie kann Parameter enthalten.
+                            // The address remains outside, it can contain parameters.
                             app_log::debug(app_log::Area::Webplayer, "Seitennavigation");
                             let title_reset =
                                 navigation_sender.send(Ok(tracks::Message::NowPlaying {
@@ -9231,6 +10138,7 @@ impl AudioLibraryApp {
                             }
                             true
                         })
+                        .with_initialization_script(i18n::webplayer_script())
                         .with_initialization_script(include_str!("webplayer_tracks.js"))
                         .with_ipc_handler(move |request| {
                             if !tracks::from_webplayer(
@@ -9244,12 +10152,12 @@ impl AudioLibraryApp {
                                 return;
                             }
                             let mut message = tracks::parse(request.body());
-                            match &mut message {
-                                Ok(tracks::Message::TrackBoundary { received_at, .. })
-                                | Ok(tracks::Message::MediaPosition { received_at, .. }) => {
-                                    *received_at = Some(process_capture::clock_now());
-                                }
-                                _ => {}
+                            if let Ok(
+                                tracks::Message::TrackBoundary { received_at, .. }
+                                | tracks::Message::MediaPosition { received_at, .. },
+                            ) = &mut message
+                            {
+                                *received_at = Some(process_capture::clock_now());
                             }
                             if sender.send(message).is_ok() {
                                 repaint.request_repaint();
@@ -9265,8 +10173,9 @@ impl AudioLibraryApp {
 
         if let Err(error) = result {
             self.slot.webview = None;
-            let message = format!(
-                "Webplayer konnte nicht gestartet werden: {error}. WebView2 Runtime prüfen."
+            let message = trf!(
+                "Webplayer konnte nicht gestartet werden: {error}. WebView2 Runtime prüfen.",
+                "Web player could not be started: {error}. Check the WebView2 Runtime."
             );
             app_log::info(app_log::Area::Webplayer, &message);
             self.slot.webview_error = Some(message);
@@ -9274,8 +10183,10 @@ impl AudioLibraryApp {
         }
         if self.slot.recognition_needs_sync {
             if let Some(webview) = &self.slot.webview {
+                // The language goes along so that a reloaded page uses the current one.
                 let script = format!(
-                    "if (window.__audioLibrarySetRecognition) window.__audioLibrarySetRecognition({});",
+                    "{} if (window.__audioLibrarySetRecognition) window.__audioLibrarySetRecognition({});",
+                    i18n::webplayer_script(),
                     self.recognition_enabled
                 );
                 match webview.evaluate_script(&script) {
@@ -9295,8 +10206,10 @@ impl AudioLibraryApp {
                     }
                     Err(error) => {
                         self.slot.recognition_needs_sync = false;
-                        self.track_status =
-                            format!("Erkennung konnte nicht umgeschaltet werden: {error}");
+                        self.track_status = trf!(
+                            "Erkennung konnte nicht umgeschaltet werden: {error}",
+                            "Recognition could not be switched: {error}"
+                        );
                         app_log::info(app_log::Area::Recognition, &self.track_status);
                     }
                 }
@@ -9304,8 +10217,7 @@ impl AudioLibraryApp {
         }
         if let Some((locked, script)) = self.page_lock_change() {
             if let Some(webview) = &self.slot.webview {
-                // Auch bei einem Fehler gilt der Stand als gesendet, sonst
-                // würde jedes Bild es erneut versuchen.
+                // Treat the state as sent even on failure to avoid retrying every frame.
                 self.slot.page_lock_sent = Some(locked);
                 match webview.evaluate_script(&script) {
                     Ok(()) => app_log::debug(
@@ -9325,9 +10237,8 @@ impl AudioLibraryApp {
         }
     }
 
-    /// Gesperrt ist die Seite, solange eine automatische Aufnahme läuft.
-    /// Liefert den neuen Stand und das Skript, wenn die Seite ihn noch nicht
-    /// kennt.
+    /// Lock the page during automatic recording. Return the new state and script if the page
+    /// needs an update.
     #[cfg(target_os = "windows")]
     fn page_lock_change(&self) -> Option<(bool, String)> {
         let locked = self.slot.automatic_recording.is_some();
@@ -9368,34 +10279,93 @@ impl AudioLibraryApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_max_width(SETTINGS_WIDTH);
+                settings_card(
+                    ui,
+                    tr!("Sprache", "Language"),
+                    tr!(
+                        "Sprache der Oberfläche und der Namen neuer Dateien.",
+                        "Language of the interface and of the names of new files."
+                    ),
+                    |ui| self.render_language(ui),
+                );
                 #[cfg(target_os = "windows")]
                 {
-                    settings_card(ui, "Ausgabe", "Format und Ablage der Aufnahmen.", |ui| {
-                        self.render_output_format(ui);
-                        self.render_output_folder(ui);
-                        self.render_output_subfolders(ui);
-                    });
                     settings_card(
                         ui,
-                        "Protokoll",
-                        "Protokolldateien für die Fehlersuche.",
+                        tr!("Ausgabe", "Output"),
+                        tr!(
+                            "Format und Ablage der Aufnahmen.",
+                            "Format and location of recordings."
+                        ),
+                        |ui| {
+                            self.render_output_format(ui);
+                            self.render_output_folder(ui);
+                            self.render_output_subfolders(ui);
+                        },
+                    );
+                    settings_card(
+                        ui,
+                        tr!("Protokoll", "Log"),
+                        tr!(
+                            "Protokolldateien für die Fehlersuche.",
+                            "Log files for troubleshooting."
+                        ),
                         |ui| self.render_log_folder(ui),
                     );
                     settings_card(
                         ui,
-                        "Manuelle Aufnahme",
-                        "Aufnahme ohne Aufgabenliste; Start und Ende von Hand.",
+                        tr!("Manuelle Aufnahme", "Manual recording"),
+                        tr!(
+                            "Aufnahme ohne Aufgabenliste; Start und Ende von Hand.",
+                            "Recording without task list; start and end by hand."
+                        ),
                         |ui| self.render_recording(ui),
                     );
                 }
                 #[cfg(not(target_os = "windows"))]
-                ui.label("Die Auswahl des Ausgabeordners ist nur unter Windows verfügbar.");
+                ui.label(tr!(
+                    "Die Auswahl des Ausgabeordners ist nur unter Windows verfügbar.",
+                    "Choosing the output folder is only available on Windows."
+                ));
             });
     }
 
-    /// Eigenes Betriebssystemfenster, damit das Protokoll neben der
-    /// eingebetteten Webansicht sichtbar bleibt; ein egui-Fenster läge
-    /// dahinter.
+    /// Choice of the interface language; takes effect with the next frame and is saved.
+    fn render_language(&mut self, ui: &mut egui::Ui) {
+        settings_row(ui, tr!("Sprache", "Language"), |ui| {
+            let current = i18n::current();
+            let mut selected = current;
+            egui::ComboBox::from_id_salt("language")
+                .width(160.0)
+                .selected_text(current.native_name())
+                .show_ui(ui, |ui| {
+                    for language in i18n::Language::ALL {
+                        ui.selectable_value(&mut selected, language, language.native_name());
+                    }
+                });
+            if selected != current {
+                // Relabels the controls the web player script shows.
+                #[cfg(target_os = "windows")]
+                {
+                    self.slot.recognition_needs_sync = true;
+                }
+                self.language_error = i18n::set(selected).err().map(|error| {
+                    let message = trf!(
+                        "Sprache gilt nur bis zum Beenden; Einstellung nicht gespeichert: {error}",
+                        "Language applies until the app is closed; setting not saved: {error}"
+                    );
+                    app_log::info(app_log::Area::App, &message);
+                    message
+                });
+            }
+            if let Some(error) = &self.language_error {
+                ui.label(egui::RichText::new(error).color(egui::Color32::LIGHT_RED));
+            }
+        });
+    }
+
+    /// Own operating system window so that the log remains visible next to the embedded web
+    /// view; an egui window would lie behind it.
     fn render_log_window(&mut self, ctx: &egui::Context) {
         let book = &mut self.logbook;
         let level = |pinned| {
@@ -9408,7 +10378,7 @@ impl AudioLibraryApp {
         let close = ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("protokoll"),
             egui::ViewportBuilder::default()
-                .with_title("Protokoll")
+                .with_title(tr!("Protokoll", "Log"))
                 .with_inner_size([980.0, 560.0])
                 .with_min_inner_size([320.0, 180.0])
                 .with_decorations(false)
@@ -9439,7 +10409,9 @@ impl AudioLibraryApp {
     }
 
     fn render_log_resize_border(ui: &egui::Ui) {
-        use egui::viewport::ResizeDirection::*;
+        use egui::viewport::ResizeDirection::{
+            East, North, NorthEast, NorthWest, South, SouthEast, SouthWest, West,
+        };
         use egui::CursorIcon::{ResizeHorizontal, ResizeNeSw, ResizeNwSe, ResizeVertical};
 
         let rect = ui.ctx().viewport_rect();
@@ -9502,7 +10474,7 @@ impl AudioLibraryApp {
                 .on_hover_cursor(cursor)
                 .drag_started_by(egui::PointerButton::Primary)
             {
-                // egui-winit reicht BeginResize an Window::drag_resize_window weiter.
+                // egui-winit passes on BeginResize to Window::drag_resize_window.
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
                 app_log::debug(
@@ -9527,29 +10499,43 @@ impl AudioLibraryApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let send = |command| ctx.send_viewport_cmd(command);
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    // Glyphen: Microsoft Learn, Segoe Fluent Icons, Abschnitt Chrome.
-                    if Self::log_caption_button(ui, "\u{e8bb}", "×", "Schließen", None, true)
-                        .clicked()
+                    // Glyphs: Microsoft Learn, Segoe Fluent Icons, Chrome section.
+                    if Self::log_caption_button(
+                        ui,
+                        "\u{e8bb}",
+                        "×",
+                        tr!("Schließen", "Close"),
+                        None,
+                        true,
+                    )
+                    .clicked()
                     {
                         send(egui::ViewportCommand::Close);
                     }
                     let (symbol, fallback, hint) = if maximized {
-                        ("\u{e923}", "❐", "Wiederherstellen")
+                        ("\u{e923}", "❐", tr!("Wiederherstellen", "Restore"))
                     } else {
-                        ("\u{e922}", "□", "Maximieren")
+                        ("\u{e922}", "□", tr!("Maximieren", "Maximise"))
                     };
                     if Self::log_caption_button(ui, symbol, fallback, hint, None, false).clicked() {
                         send(egui::ViewportCommand::Maximized(!maximized));
                     }
-                    if Self::log_caption_button(ui, "\u{e921}", "−", "Minimieren", None, false)
-                        .clicked()
+                    if Self::log_caption_button(
+                        ui,
+                        "\u{e921}",
+                        "−",
+                        tr!("Minimieren", "Minimise"),
+                        None,
+                        false,
+                    )
+                    .clicked()
                     {
                         send(egui::ViewportCommand::Minimized(true));
                     }
                     let hint = if *pinned {
-                        "Anheften lösen"
+                        tr!("Anheften lösen", "Unpin")
                     } else {
-                        "Immer im Vordergrund"
+                        tr!("Immer im Vordergrund", "Always on top")
                     };
                     let symbol = if *pinned { "\u{e77a}" } else { "\u{e718}" };
                     if Self::log_caption_button(ui, symbol, "•", hint, Some(*pinned), false)
@@ -9563,7 +10549,7 @@ impl AudioLibraryApp {
                     ui.painter().text(
                         title.rect.left_center() + egui::vec2(12.0, 0.0),
                         egui::Align2::LEFT_CENTER,
-                        "Protokoll",
+                        tr!("Protokoll", "Log"),
                         egui::TextStyle::Body.resolve(ui.style()),
                         ui.visuals().text_color(),
                     );
@@ -9621,8 +10607,12 @@ impl AudioLibraryApp {
         response.on_hover_text(label)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Baut eine zusammenhängende egui-Ansicht von oben nach unten; Teilfunktionen müssten nur Zustand durchreichen"
+    )]
     fn render_log(ui: &mut egui::Ui, book: &mut app_log::Logbook) {
-        // Vor der ScrollArea lesen: sie verbraucht die Mausradbewegung.
+        // Read before the ScrollArea: it consumes the mouse wheel movement.
         let (now, operated) = ui.input(|input| {
             (
                 input.time,
@@ -9652,21 +10642,30 @@ impl AudioLibraryApp {
             ui.checkbox(&mut book.show_debug, "DEBUG");
             ui.add_space(8.0);
             egui::ComboBox::from_id_salt("log_area")
-                .selected_text(book.area.map_or("Alle Bereiche", app_log::Area::label))
+                .selected_text(
+                    book.area
+                        .map_or(tr!("Alle Bereiche", "All areas"), app_log::Area::label),
+                )
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut book.area, None, "Alle Bereiche");
+                    ui.selectable_value(&mut book.area, None, tr!("Alle Bereiche", "All areas"));
                     for area in app_log::Area::ALL {
                         ui.selectable_value(&mut book.area, Some(area), area.label());
                     }
                 });
             ui.add_space(8.0);
-            if ui.checkbox(&mut book.follow, "Mitlaufen").changed() {
-                // Von Hand geschaltet: keine Rückkehr nach Ablauf der Wartezeit.
+            if ui
+                .checkbox(&mut book.follow, tr!("Mitlaufen", "Follow"))
+                .changed()
+            {
+                // Hand switched: no return after the waiting period has expired.
                 book.follow_paused_at = None;
             }
             if ui
-                .button("Kopieren")
-                .on_hover_text("Kopiert die angezeigten Meldungen in die Zwischenablage.")
+                .button(tr!("Kopieren", "Copy"))
+                .on_hover_text(tr!(
+                    "Kopiert die angezeigten Meldungen in die Zwischenablage.",
+                    "Copies the shown messages to the clipboard."
+                ))
                 .clicked()
             {
                 ui.ctx().copy_text(book.visible_text(app_log::local_clock));
@@ -9697,10 +10696,10 @@ impl AudioLibraryApp {
                 egui::TextFormat::simple(font.clone(), color),
             );
         }
-        // Lange Meldungen brechen an der Fensterbreite um; deshalb wird nur
-        // senkrecht gescrollt.
+        // Long messages change at the window width; therefore, it is only scrolled
+        // vertically.
         let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
-        // Die neueste Meldung steht oben; Mitlaufen hält die Ansicht dort.
+        // The latest message is at the top; running keeps the view there.
         if book.follow {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
@@ -9711,8 +10710,8 @@ impl AudioLibraryApp {
                 .and_then(|state| state.cursor.char_range())
                 .filter(|range| !range.is_empty());
             let selecting = selection.is_some();
-            // Neue Meldungen stehen oben. Solange Text markiert ist, muss
-            // die Auswahl auf dieselbe Textfassung zeigen.
+            // New messages are listed above. As long as text is marked, the selection must
+            // point to the same text version.
             let layout = if selecting {
                 ui.data_mut(|data| {
                     data.get_temp::<std::sync::Arc<egui::text::LayoutJob>>(layout_id)
@@ -9737,11 +10736,10 @@ impl AudioLibraryApp {
                 .desired_width(f32::INFINITY)
                 .layouter(&mut layouter)
                 .show(ui);
-            // egui 0.38 setzt die Auswahl bei jedem Tastendruck der Maus auf die
-            // Zeigerposition (`TextCursorState::pointer_interaction` prüft
-            // `any_pressed`), also auch beim Drücken der rechten Taste. Der
-            // Rechtsklick zählt aber erst beim Loslassen, deshalb wird die
-            // Auswahl hier wiederhergestellt.
+            // egui 0.38 sets the selection to the pointer position
+            // (`TextCursorState::pointer_interaction` checks `any_pressed`) at the press of
+            // the mouse, i.e. also when pressing the right button. However, the right click
+            // counts only when letting go, so the selection is restored here.
             let secondary_press =
                 ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Secondary));
             if let Some(range) = selection.filter(|_| secondary_press && output.response.hovered())
@@ -9768,10 +10766,10 @@ impl AudioLibraryApp {
                 ui.ctx().request_repaint();
             }
         });
-        // Die feste Lage gilt nur zu Beginn des Bildes; Mausrad und Rollbalken
-        // verschieben sie erst beim Abschluss der ScrollArea (egui 0.38,
-        // `Prepared::end`). Ohne Abschalten spränge die Ansicht im nächsten
-        // Bild zurück an den Anfang.
+        // The fixed position is valid only at the beginning of the picture; the mouse wheel
+        // and rolling beams move it only at the end of the ScrollArea (egui 0.38,
+        // `Prepared::end`). Without switching off, the view in the next image jumps back to
+        // the beginning.
         if book.follow && scrolled.state.clamped_offset().y > 0.5 {
             book.follow = false;
             book.follow_paused_at = Some(now);
@@ -9792,11 +10790,11 @@ impl AudioLibraryApp {
         let pixels: Vec<u8> = image
             .pixels()
             .iter()
-            .flat_map(|pixel| pixel.to_array())
+            .flat_map(egui::Color32::to_array)
             .collect();
         let buffer = image::RgbaImage::from_raw(
-            image.resolution()[0] as u32,
-            image.resolution()[1] as u32,
+            u32::try_from(image.resolution()[0]).map_err(|error| error.to_string())?,
+            u32::try_from(image.resolution()[1]).map_err(|error| error.to_string())?,
             pixels,
         )
         .ok_or_else(|| "Screenshot-Dimensionen sind ungültig".to_owned())?;
@@ -9805,7 +10803,7 @@ impl AudioLibraryApp {
 }
 
 impl eframe::App for AudioLibraryApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
         #[cfg(target_os = "windows")]
         {
@@ -9826,7 +10824,11 @@ impl eframe::App for AudioLibraryApp {
         if let Some(started) = self.analysis_started {
             if started.elapsed() > std::time::Duration::from_secs(10) {
                 self.analysis_started = None;
-                self.analysis_error = "Die Seitenanalyse hat nicht geantwortet.".into();
+                self.analysis_error = tr!(
+                    "Die Seitenanalyse hat nicht geantwortet.",
+                    "The page analysis did not respond."
+                )
+                .into();
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
@@ -9841,19 +10843,19 @@ impl eframe::App for AudioLibraryApp {
         #[cfg(target_os = "windows")]
         self.render_power_dialog(ctx);
         #[cfg(target_os = "windows")]
-        self.update_browse_view(ctx, _frame);
-        self.update_webview(ctx, _frame);
+        self.update_browse_view(ctx, frame);
+        self.update_webview(ctx, frame);
         #[cfg(target_os = "windows")]
-        self.update_details_view(ctx, _frame);
+        self.update_details_view(ctx, frame);
 
-        // Jede neue Meldung fordert über `app_log::connect` ein Neuzeichnen
-        // an, auch wenn sie aus einem anderen Thread stammt.
+        // Every new message requests a redrawing via `app_log::connect`, even if it comes
+        // from a different thread.
         self.logbook.pull();
         if self.logbook.open {
             self.render_log_window(ctx);
         }
 
-        // Das Bild zeigt auch die zuletzt gespeicherte Aufnahme.
+        // The picture also shows the last stored recording.
         #[cfg(target_os = "windows")]
         let ready = self.last_take.is_none();
         #[cfg(not(target_os = "windows"))]
@@ -9864,9 +10866,9 @@ impl eframe::App for AudioLibraryApp {
                 let callback_ctx = ctx.clone();
                 ctx.request_screenshot(move |image| {
                     if let Err(error) = Self::save_screenshot(&path, &image) {
-                        // Das Fenster schließt gleich danach, das Protokoll im
-                        // Speicher geht verloren. Wer `--screenshot` aufruft,
-                        // kann die Fehlerausgabe umleiten.
+                        // The window closes immediately afterwards, the log in the memory is
+                        // lost. If you call `--screenshot`, you can redirect the error
+                        // output.
                         eprintln!("Screenshot konnte nicht gespeichert werden: {error}");
                     }
                     callback_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -9876,18 +10878,23 @@ impl eframe::App for AudioLibraryApp {
     }
 }
 
-/// Sperre gegen eine zweite Instanz. `None`, wenn schon eine läuft;
-/// `Err` mit Grund, wenn sich die Sperre nicht einrichten ließ – dann
-/// startet die App trotzdem.
+/// Lock against a second instance. `None`, if one is already running; `Err` with reason, if
+/// the lock could not be set up – then the app starts anyway.
 #[cfg(target_os = "windows")]
 fn claim_single_instance() -> Option<Result<single_instance::InstanceLock, String>> {
     let folder = match output_folder::app_data_dir() {
         Ok(folder) => folder,
-        Err(error) => return Some(Err(format!("Datenordner unbekannt: {error}"))),
+        Err(error) => {
+            return Some(Err(trf!(
+                "Datenordner unbekannt: {error}",
+                "Data folder unknown: {error}"
+            )))
+        }
     };
     if let Err(error) = std::fs::create_dir_all(&folder) {
-        return Some(Err(format!(
-            "Datenordner kann nicht angelegt werden: {error}"
+        return Some(Err(trf!(
+            "Datenordner kann nicht angelegt werden: {error}",
+            "Data folder cannot be created: {error}"
         )));
     }
     match single_instance::claim(&folder.join("instance.lock")) {
@@ -9897,7 +10904,7 @@ fn claim_single_instance() -> Option<Result<single_instance::InstanceLock, Strin
     }
 }
 
-/// Karte der Einstellungsseite mit Überschrift und kurzer Beschreibung.
+/// Settings card with a heading and short description.
 fn settings_card(
     ui: &mut egui::Ui,
     title: &str,
@@ -9928,8 +10935,8 @@ fn settings_card(
     ui.add_space(16.0);
 }
 
-/// Zeile der Einstellungsseite: Beschriftung in fester Spalte links, Inhalt
-/// rechts untereinander.
+/// Line of the settings page: label in a fixed column on the left, contents on the right of
+/// each other.
 fn settings_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal_top(|ui| {
         let height = ui.spacing().interact_size.y;
@@ -9946,8 +10953,8 @@ fn settings_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui))
     ui.add_space(6.0);
 }
 
-/// Pfad als schreibgeschütztes Feld. Zu lange Pfade werden gekürzt und beim
-/// Überfahren ganz gezeigt; `badge` steht rechts im Feld.
+/// Path as a read-only field. Too long paths are shortened and shown when crossing; `badge`
+/// is on the right in the field.
 fn path_field(ui: &mut egui::Ui, text: &str, badge: Option<&str>) {
     egui::Frame::default()
         .fill(BACKGROUND)
@@ -9979,13 +10986,12 @@ fn path_field(ui: &mut egui::Ui, text: &str, badge: Option<&str>) {
         });
 }
 
-/// Gedämpfter Hinweis unter einem Element der Einstellungsseite.
+/// Attenuated note under an element of the settings page.
 fn settings_hint(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).color(MUTED));
 }
 
-/// Fehlermeldung unter einem Element der Einstellungsseite; leer zeigt
-/// nichts.
+/// Error message under one element of the settings page; blank shows nothing.
 fn settings_error(ui: &mut egui::Ui, text: &str) {
     if !text.is_empty() {
         ui.label(egui::RichText::new(text).color(egui::Color32::LIGHT_RED));
@@ -9993,10 +10999,10 @@ fn settings_error(ui: &mut egui::Ui, text: &str) {
 }
 
 fn main() -> Result<(), eframe::Error> {
+    i18n::init();
     let mut args = std::env::args().skip(1);
-    // `--screenshot <Datei> [einstellungen]` speichert ein Bild des ersten
-    // Fensterinhalts und beendet die App; mit `einstellungen` zeigt das Bild
-    // die Einstellungsseite.
+    // `--screenshot <file> [einstellungen]` captures the initial window and exits.
+    // The optional `einstellungen` argument opens the settings page for the screenshot.
     let (screenshot_path, screenshot_settings) = match args.next().as_deref() {
         Some("--screenshot") => (
             args.next().map(PathBuf::from),
@@ -10005,34 +11011,32 @@ fn main() -> Result<(), eframe::Error> {
         _ => (None, false),
     };
 
-    let icon = image::load_from_memory(include_bytes!("../assets/app-icon.png"))
-        .expect("Das eingebettete App-Icon muss ein gültiges PNG sein")
-        .into_rgba8();
-    let (width, height) = icon.dimensions();
+    // Fixed starting position on the main screen: to the left of the middle, just below the
+    // upper edge. The position refers to the outer window frame.
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1400.0, 908.0])
+        .with_position([201.0, 68.0]);
+    // The icon is embedded; if it is unreadable, the window starts with the default icon.
+    if let Ok(icon) = image::load_from_memory(include_bytes!("../assets/app-icon.png")) {
+        let icon = icon.into_rgba8();
+        let (width, height) = icon.dimensions();
+        viewport = viewport.with_icon(egui::IconData {
+            rgba: icon.into_raw(),
+            width,
+            height,
+        });
+    }
     let options = eframe::NativeOptions {
-        // Feste Startlage auf dem Hauptbildschirm: links neben der Mitte,
-        // knapp unter dem oberen Rand. Die Position bezieht sich auf den
-        // äußeren Fensterrahmen.
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1400.0, 908.0])
-            .with_position([201.0, 68.0])
-            .with_icon(egui::IconData {
-                rgba: icon.into_raw(),
-                width,
-                height,
-            }),
+        viewport,
         ..Default::default()
     };
 
-    // Die Sperre gilt bis zum Ende von `main`; eine zweite Instanz meldet
-    // sich und endet, bevor sie Daten oder Browserprofil anfasst.
+    // The lock is valid until the end of `main`; a second instance logs in and ends before
+    // touching data or browser profile.
     #[cfg(target_os = "windows")]
-    let instance = match claim_single_instance() {
-        Some(instance) => instance,
-        None => {
-            single_instance::show_already_running();
-            return Ok(());
-        }
+    let Some(instance) = claim_single_instance() else {
+        single_instance::show_already_running();
+        return Ok(());
     };
     #[cfg(target_os = "windows")]
     let instance_note: Result<(), String> = instance.as_ref().map(|_| ()).map_err(Clone::clone);
@@ -10043,8 +11047,8 @@ fn main() -> Result<(), eframe::Error> {
         options,
         Box::new(move |creation_context| {
             AudioLibraryApp::configure_style(&creation_context.egui_ctx);
-            // Vor dem Anlegen verbinden, damit Meldungen beim Laden der
-            // gespeicherten Daten schon ankommen.
+            // Connect before creating, so that messages already arrive when loading the
+            // stored data.
             let repaint = creation_context.egui_ctx.clone();
             let log = app_log::connect(move || repaint.request_repaint());
             app_log::info(
@@ -10077,9 +11081,8 @@ fn main() -> Result<(), eframe::Error> {
     )
 }
 
-/// Überschrift mit Pfeil, die per Klick auf- und zuklappt; `true` nach einem
-/// Klick. Der Pfeil wird gezeichnet, weil die Schrift der App keine
-/// Dreieckszeichen enthält.
+/// Heading with arrow that opens and closes by click; `true` after one click. The arrow is
+/// drawn because the font of the app does not contain triangles.
 fn fold_heading(
     ui: &mut egui::Ui,
     text: egui::RichText,
@@ -10100,12 +11103,15 @@ fn fold_heading(
         ui.scope_id().with(id_source),
         egui::Sense::click(),
     )
-    .on_hover_text(if collapsed { "Aufklappen" } else { "Zuklappen" })
+    .on_hover_text(if collapsed {
+        tr!("Aufklappen", "Expand")
+    } else {
+        tr!("Zuklappen", "Collapse")
+    })
     .clicked()
 }
 
-/// Eckpunkte des Pfeils einer Gruppenüberschrift in `rect`: zugeklappt nach
-/// rechts, aufgeklappt nach unten.
+/// Vertices of the arrow of a group heading in `rect`: folded to the right, folded down.
 fn fold_arrow(rect: egui::Rect, collapsed: bool) -> [egui::Pos2; 3] {
     let rect = rect.shrink(2.0);
     if collapsed {
@@ -10115,41 +11121,51 @@ fn fold_arrow(rect: egui::Rect, collapsed: bool) -> [egui::Pos2; 3] {
     }
 }
 
-/// Dauer einer Blinkhälfte der REC-Leuchte in Sekunden.
+/// Duration of one flashing half of the REC lamp in seconds.
 const REC_BLINK_HALF: f64 = 1.0;
 
-/// `true` in der hellen Hälfte des Blinktakts; `time` ist die egui-Zeit in
-/// Sekunden.
+/// `true` in the bright half of the flashing clock; `time` is the egui time in seconds.
 fn rec_led_lit(time: f64) -> bool {
     time.rem_euclid(2.0 * REC_BLINK_HALF) < REC_BLINK_HALF
 }
 
-/// Überschrift eines Tages im Verlauf, etwa „Samstag, 06-12-2026“;
-/// der heutige Tag beginnt mit „Heute“.
+/// Headline of a day in history, such as “Saturday, 06-12-2026”; today begins with “Today”.
 #[cfg(target_os = "windows")]
 fn history_day_heading(
     time: Option<output_folder::LocalTime>,
     today: Option<output_folder::LocalTime>,
 ) -> String {
-    const WEEKDAYS: [&str; 7] = [
-        "Sonntag",
-        "Montag",
-        "Dienstag",
-        "Mittwoch",
-        "Donnerstag",
-        "Freitag",
-        "Samstag",
-    ];
+    let weekdays: [&str; 7] = if crate::i18n::is_english() {
+        [
+            "Sunday",
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+        ]
+    } else {
+        [
+            "Sonntag",
+            "Montag",
+            "Dienstag",
+            "Mittwoch",
+            "Donnerstag",
+            "Freitag",
+            "Samstag",
+        ]
+    };
     let Some(time) = time else {
-        return "Datum unbekannt".into();
+        return tr!("Datum unbekannt", "Date unknown").into();
     };
     let same_day = today.is_some_and(|today| {
         (today.year, today.month, today.day) == (time.year, time.month, time.day)
     });
     let weekday = if same_day {
-        "Heute"
+        tr!("Heute", "Today")
     } else {
-        WEEKDAYS
+        weekdays
             .get(usize::from(time.weekday))
             .copied()
             .unwrap_or("")
@@ -10160,12 +11176,21 @@ fn history_day_heading(
     )
 }
 
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(test)]
+#[cfg(target_os = "windows")]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::items_after_statements,
+    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+)]
 mod ui_tests {
     use super::*;
 
-    // Ohne Renderer werden die Texturänderungen eines Testbilds nie übernommen;
-    // egui verlangt, dass sie dann ausdrücklich verworfen werden.
+    // Without renderers, the texture changes of a test image are never adopted; egui
+    // requires that they be explicitly discarded.
     fn discard_output(mut output: egui::FullOutput) {
         output.textures_delta.clear();
     }
@@ -10223,7 +11248,7 @@ mod ui_tests {
         }
     }
 
-    /// App, deren Aufgabenstatus in `dir` liegt.
+    /// App whose task status is in `dir`.
     fn test_app(dir: &std::path::Path) -> AudioLibraryApp {
         let mut app = AudioLibraryApp::new(Some(PathBuf::from("unused.png")));
         app.task_outputs.clear();
@@ -10233,7 +11258,7 @@ mod ui_tests {
         app
     }
 
-    /// Lauf, der für `track` gerade das Titelende gemeldet bekommen hat.
+    /// Run that just got the end of the track for `track`.
     fn finished_run(track: &tracks::Track) -> automatic_recording::Run {
         let mut run = automatic_recording::Run::new(vec![track.clone()]).unwrap();
         let now = std::time::Instant::now();
@@ -10244,8 +11269,8 @@ mod ui_tests {
         run
     }
 
-    /// Ein Bild mit Schließprüfung und Rückfrage; `close` meldet einen Klick
-    /// auf das Schließen-Kreuz. Liefert die Fensterbefehle und die Texte.
+    /// An image with lock check and query; `close` reports a click on the close cross.
+    /// Deliver the window commands and the texts.
     fn close_frame(
         app: &mut AudioLibraryApp,
         ctx: &egui::Context,
@@ -10291,7 +11316,7 @@ mod ui_tests {
         commands.contains(&egui::ViewportCommand::CancelClose)
     }
 
-    /// Hält einen FLAC-Arbeiter offen, solange der Sender lebt.
+    /// Keeps a FLAC worker open as long as the transmitter is alive.
     fn busy_conversion(
         app: &mut AudioLibraryApp,
     ) -> std::sync::mpsc::Sender<Result<OutputDone, String>> {
@@ -10310,8 +11335,8 @@ mod ui_tests {
         let ctx = egui::Context::default();
         close_frame(&mut app, &ctx, true, Vec::new());
         assert!(app.close_prompt);
-        // Die Webansicht liegt als eigenes Fenster über der Oberfläche und
-        // würde die Rückfrage verdecken.
+        // The web view lies as a separate window above the surface and would conceal the
+        // query.
         assert!(!app.slot_shown());
         app.apply_close_choice(&ctx, CloseChoice::KeepRunning);
         assert!(app.slot_shown());
@@ -10325,13 +11350,13 @@ mod ui_tests {
         assert!(!app.browse_wanted());
         app.automatic_session = true;
         assert!(app.browse_wanted());
-        // Unter einem Dialog und auf anderen Seiten entsteht keine Ansicht.
+        // Under dialogue and on other sides, no view emerges.
         app.selection_open = true;
         assert!(!app.browse_wanted());
         app.selection_open = false;
         app.page = Page::Tasks;
         assert!(!app.browse_wanted());
-        // Nach einem Fehler bleibt es in diesem Lauf beim gesperrten Webplayer.
+        // After an error, it remains in this run with the blocked web player.
         app.page = Page::Music;
         app.browse_error = Some("Testfehler".into());
         assert!(!app.browse_wanted());
@@ -10395,7 +11420,7 @@ mod ui_tests {
         let (commands, _) = close_frame(&mut app, &ctx, false, Vec::new());
         assert!(!closes(&commands));
         assert!(app.close_after_recording);
-        // Ein weiterer Klick auf das Kreuz zeigt die Rückfrage erneut.
+        // Another click on the cross shows the query again.
         let (commands, _) = close_frame(&mut app, &ctx, true, Vec::new());
         assert!(cancels_close(&commands) && app.close_prompt);
         app.close_prompt = false;
@@ -10490,7 +11515,7 @@ mod ui_tests {
         assert_eq!(next(&app), None);
         app.session_group = None;
         assert_eq!(next(&app), Some("B".into()));
-        // Kann die Gruppe nicht beginnen, gilt danach wieder die ganze Liste.
+        // If the group cannot start, the whole list applies again.
         app.start_group_recording(Some("Album X".into()));
         assert!(!app.automatic_active());
         assert_eq!(app.session_group, None);
@@ -10502,11 +11527,11 @@ mod ui_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app(dir.path());
         app.tasks.clear();
-        // Ohne Wahl geschieht nach der Liste nichts.
+        // Without an election, nothing happens according to the list.
         app.automatic_session = true;
         app.distribute_tasks();
         assert!(app.power_countdown.is_none());
-        // Mit Wahl beginnt der Countdown; die Wahl gilt nur einmal.
+        // The countdown begins with election; the election is valid only once.
         app.after_run = power_action::AfterRun::Shutdown;
         app.automatic_session = true;
         app.distribute_tasks();
@@ -10514,11 +11539,11 @@ mod ui_tests {
         assert_eq!(action, power_action::AfterRun::Shutdown);
         assert!(due > std::time::Instant::now() + std::time::Duration::from_secs(50));
         assert_eq!(app.after_run, power_action::AfterRun::Nothing);
-        // Abbrechen führt nichts aus.
+        // Aborting does not do anything.
         app.cancel_power_countdown();
         app.run_power_action();
         assert!(power_action::PERFORMED.with(|performed| performed.borrow().is_empty()));
-        // Abgelaufen: Die Aktion wird ausgeführt.
+        // Expired: The action is executed.
         app.power_countdown = Some((power_action::AfterRun::Hibernate, std::time::Instant::now()));
         app.render_power_dialog(&egui::Context::default());
         assert!(app.power_countdown.is_none());
@@ -10526,8 +11551,7 @@ mod ui_tests {
             power_action::PERFORMED.with(|performed| performed.borrow().clone()),
             [power_action::AfterRun::Hibernate]
         );
-        // Auch mit einem abgebrochenen Titel ist die Liste danach
-        // abgearbeitet; der Countdown beginnt.
+        // Even with a broken track, the list is processed afterwards; the countdown begins.
         app.after_run = power_action::AfterRun::Shutdown;
         app.tasks = vec![track("A")];
         app.automatic_session = true;
@@ -10538,7 +11562,7 @@ mod ui_tests {
         assert!(app
             .power_countdown
             .is_some_and(|(action, _)| action == power_action::AfterRun::Shutdown));
-        // Wer die ganze Aufnahme beendet, bekommt keinen Countdown.
+        // Anyone who finishes the entire recording does not get a countdown.
         app.power_countdown = None;
         app.after_run = power_action::AfterRun::Shutdown;
         app.automatic_session = true;
@@ -10556,20 +11580,22 @@ mod ui_tests {
         app.tasks = vec![track("A")];
         output_mute::MISSING_DEVICE
             .with(|missing| *missing.borrow_mut() = Some("Kein Standard-Ausgabegerät".into()));
-        app.audio_output_checked = std::time::Instant::now() - AUDIO_OUTPUT_CHECK;
+        app.audio_output_checked = std::time::Instant::now()
+            .checked_sub(AUDIO_OUTPUT_CHECK)
+            .unwrap();
         app.update_audio_output();
         assert!(app.audio_output_error.is_some());
         assert!(!app.webplayer_recording_can_start());
-        assert_eq!(app.slot_not_ready(), Some(NO_AUDIO_OUTPUT));
-        // Liste abarbeiten: nicht gestartet, mit Grund.
+        assert_eq!(app.slot_not_ready(), Some(no_audio_output()));
+        // Process list: not started, with reason.
         app.start_automatic_recording(None);
         assert!(!app.automatic_active());
-        assert!(app.track_status.contains(NO_AUDIO_OUTPUT));
-        // Manuelle Aufnahme: gesperrt, keine Aufnahme.
+        assert!(app.track_status.contains(no_audio_output()));
+        // Manual recording: locked, no recording.
         app.start_process_recording(false);
         assert!(app.slot.process_recording.is_none());
-        assert!(app.slot.recording_status.contains(NO_AUDIO_OUTPUT));
-        // Die Aufgabenseite zeigt den Hinweis.
+        assert!(app.slot.recording_status.contains(no_audio_output()));
+        // The task page shows the hint.
         let ctx = egui::Context::default();
         AudioLibraryApp::configure_style(&ctx);
         let output = ctx.run_ui(
@@ -10586,18 +11612,20 @@ mod ui_tests {
         );
         let texts = shown_texts(&output);
         discard_output(output);
-        assert!(texts.iter().any(|text| text == NO_AUDIO_OUTPUT));
-        // Ein Gerät kommt hinzu: nach der nächsten Prüfung wieder frei.
+        assert!(texts.iter().any(|text| text == no_audio_output()));
+        // A device is added: free again after the next test.
         output_mute::MISSING_DEVICE.with(|missing| *missing.borrow_mut() = None);
         app.update_audio_output();
         assert!(
             app.audio_output_error.is_some(),
             "erst nach dem Prüfabstand"
         );
-        app.audio_output_checked = std::time::Instant::now() - AUDIO_OUTPUT_CHECK;
+        app.audio_output_checked = std::time::Instant::now()
+            .checked_sub(AUDIO_OUTPUT_CHECK)
+            .unwrap();
         app.update_audio_output();
         assert!(app.audio_output_error.is_none());
-        assert_ne!(app.slot_not_ready(), Some(NO_AUDIO_OUTPUT));
+        assert_ne!(app.slot_not_ready(), Some(no_audio_output()));
     }
 
     #[test]
@@ -10607,24 +11635,29 @@ mod ui_tests {
         app.tasks = vec![track("A")];
         output_mute::MISSING_DEVICE
             .with(|missing| *missing.borrow_mut() = Some("Kein Standard-Ausgabegerät".into()));
-        app.audio_output_checked = std::time::Instant::now() - AUDIO_OUTPUT_CHECK;
+        app.audio_output_checked = std::time::Instant::now()
+            .checked_sub(AUDIO_OUTPUT_CHECK)
+            .unwrap();
         app.update_audio_output();
         assert!(app.audio_output_blocks());
-        // Mit dem Diagnoseschalter sperrt das fehlende Gerät nicht mehr.
+        // With the diagnostic switch, the missing device no longer locks.
         app.record_without_output = true;
         assert!(!app.audio_output_blocks());
-        assert_ne!(app.slot_not_ready(), Some(NO_AUDIO_OUTPUT));
-        // Während des Laufs wird nichts stummgeschaltet und nichts abgebrochen.
+        assert_ne!(app.slot_not_ready(), Some(no_audio_output()));
+        // During the run, nothing is muted and nothing is aborted.
         app.automatic_session = true;
         app.slot.automatic_recording = automatic_recording::Run::new(vec![track("A")]);
         app.update_output_mute(&egui::Context::default());
         assert!(app.output_mute.is_none());
         assert!(!app.output_mute_failed);
         assert!(app.automatic_active());
-        // Erscheint ein Gerät, endet der Lauf, weil die Wiedergabe hörbar wäre.
+        // If a device appears, the run ends because the playback would be audible.
         output_mute::MISSING_DEVICE.with(|missing| *missing.borrow_mut() = None);
-        app.output_mute_checked =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+        app.output_mute_checked = Some(
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(2))
+                .unwrap(),
+        );
         app.update_output_mute(&egui::Context::default());
         assert!(app.audio_output_error.is_none());
         assert!(!app.automatic_active());
@@ -10637,23 +11670,23 @@ mod ui_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app(dir.path());
         app.keep_awake = false;
-        // Option aus: auch während der Aufnahme wird Windows nicht gefragt.
+        // Option from: Windows is not requested even during recording.
         app.automatic_session = true;
         app.update_keep_awake();
-        assert!(requested().is_empty());
-        // Option an: einmal anfordern, nicht bei jedem Bild erneut.
+        assert_eq!(requested(), Vec::<bool>::new());
+        // Option to: Request once, not again for every image.
         app.keep_awake = true;
         app.update_keep_awake();
         app.update_keep_awake();
         assert_eq!(requested(), [true]);
-        // Ende der Sitzung gibt Windows wieder frei.
+        // End of session releases Windows again.
         app.automatic_session = false;
         app.update_keep_awake();
         assert_eq!(requested(), [true, false]);
-        // Ohne Aufnahme bleibt es frei, auch wenn die Option an ist.
+        // Without recording, it remains free even if the option is on.
         app.update_keep_awake();
         assert_eq!(requested(), [true, false]);
-        // Abschalten der Option während der Aufnahme gibt sofort frei.
+        // Turning off the option while recording audio immediately releases.
         app.automatic_session = true;
         app.update_keep_awake();
         app.keep_awake = false;
@@ -10685,11 +11718,11 @@ mod ui_tests {
             "{}",
             app.track_status
         );
-        // Ohne bereiten Webplayer wartet B; die Sitzung bleibt bestehen.
+        // Without ready web player B waits; the session remains.
         app.distribute_tasks();
         assert!(app.slot.automatic_recording.is_none());
         assert!(app.automatic_active());
-        // Sind alle übrigen Titel ebenfalls abgebrochen, endet sie.
+        // If all the other tracks are also canceled, it ends.
         app.session_skipped.insert("B".into());
         app.distribute_tasks();
         assert!(!app.automatic_active());
@@ -10703,7 +11736,7 @@ mod ui_tests {
         app.automatic_session = true;
         app.page = Page::Tasks;
         app.slot.automatic_recording = automatic_recording::Run::new(vec![track("A")]);
-        // Ein anderer Titel als der laufende wird nicht abgebrochen.
+        // A track other than the current one is not canceled.
         app.cancel_running_task("B");
         assert_eq!(app.running_task_id(), Some("A"));
         assert_eq!(app.tasks.len(), 2);
@@ -10720,11 +11753,11 @@ mod ui_tests {
             "{}",
             app.track_status
         );
-        // Kein Fehler: Der Benutzer hat selbst abgebrochen.
+        // No mistake: The user himself has canceled.
         assert!(app.recording_warning.is_none());
         assert!(app.task_aborts.is_empty());
         assert!(app.page == Page::Tasks);
-        // Eine Anfrage zu einem Titel, der nicht mehr läuft, verfällt.
+        // A request for a track that is no longer running expires.
         app.cancel_request = Some("A".into());
         let ctx = egui::Context::default();
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -10741,7 +11774,7 @@ mod ui_tests {
         app.tasks = ["A", "B", "C"].map(track).to_vec();
         app.automatic_session = true;
         app.slot.automatic_recording = automatic_recording::Run::new(vec![track("B")]);
-        // Ein anderer Titel als der laufende ändert nichts.
+        // A track other than the current one does not change anything.
         app.restart_running_task("A");
         assert_eq!(app.running_task_id(), Some("B"));
         assert!(app.restart_next.is_none());
@@ -10753,17 +11786,17 @@ mod ui_tests {
         assert!(app.track_status.contains("von vorne"));
         assert!(app.recording_warning.is_none());
         assert!(app.task_aborts.is_empty());
-        // Solange der Webplayer nicht bereit ist, bleibt die Sitzung offen.
+        // As long as the web player is not ready, the session remains open.
         app.distribute_tasks();
         assert!(app.automatic_active());
         assert_eq!(app.restart_next.as_deref(), Some("B"));
-        // Pausiert der Benutzer den Titel inzwischen, geht es normal weiter.
+        // If the user pauses the track in the meantime, it continues normally.
         app.set_paused(&["B".into()], true);
         assert_eq!(app.next_unclaimed_task().map(|t| t.id), Some("A".into()));
         app.task_paused.clear();
 
-        // „Aufnehmen“ startet auch einen pausierten Titel; er beginnt dann
-        // ebenfalls von vorne, auch wenn sonst nichts offen ist.
+        // “Recording” also starts a paused track; it also starts over, even if nothing else
+        // is open.
         app.task_paused = ["A", "B", "C"].map(String::from).into();
         app.slot.automatic_recording = automatic_recording::Run::new(vec![track("B")]);
         app.restart_running_task("B");
@@ -10773,7 +11806,7 @@ mod ui_tests {
         app.task_paused.clear();
         app.end_automatic_session("Test");
         assert!(app.restart_next.is_none());
-        // Ohne Sitzung begänne der Titel nicht wieder; er läuft weiter.
+        // Without a session, the track does not start again; it continues.
         app.slot.automatic_recording = automatic_recording::Run::new(vec![track("B")]);
         app.restart_running_task("B");
         assert_eq!(app.running_task_id(), Some("B"));
@@ -10798,7 +11831,7 @@ mod ui_tests {
         );
         app.slot.automatic_recording = automatic_recording::Run::new(vec![track("A")]);
         app.restart_running_task("A");
-        // Die vorhandene Ausgabe beendet die Sitzung nicht.
+        // The existing output does not end the session.
         app.distribute_tasks();
         assert!(app.automatic_active());
         assert_eq!(app.next_unclaimed_task().map(|t| t.id), Some("A".into()));
@@ -10849,7 +11882,7 @@ mod ui_tests {
             "Sonntag, 01-03-2026"
         );
         assert_eq!(history_day_heading(None, None), "Datum unbekannt");
-        // Die Ortszeit von jetzt passt zum Datum der Unterordner.
+        // The local time of now matches the date of the subfolders.
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -10859,6 +11892,58 @@ mod ui_tests {
             format!("{:02}-{:02}-{:04}", local.day, local.month, local.year),
             output_folder::local_day().unwrap()
         );
+    }
+
+    #[test]
+    fn renamed_file_keeps_its_history_entry_after_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+        let audio = dir.path().join("Vogue.flac");
+        std::fs::write(&audio, b"x").unwrap();
+        let other = dir.path().join("Andere.flac");
+        std::fs::write(&other, b"y").unwrap();
+        let entry = |path: &std::path::Path| history_store::Entry {
+            path: path.to_path_buf(),
+            completed_unix_seconds: 1_796_000_000,
+            frames: 48_000,
+            sample_rate: 48_000,
+            channels: 2,
+            title: Some("Vogue".into()),
+            started_unix_seconds: None,
+            track_id: None,
+            artist: None,
+            album: None,
+            year: None,
+            note: None,
+            file: PathBuf::new(),
+        };
+        // Stored in other case, as an older entry could have it.
+        let stored = dir.path().join("VOGUE.flac");
+        history_store::save(&entry(&stored)).unwrap();
+        history_store::save(&entry(&other)).unwrap();
+        app.refresh_history();
+
+        let renamed = dir.path().join("Vogue - Madonna.flac");
+        std::fs::rename(&audio, &renamed).unwrap();
+        let mut fields = tag_editor::fields::Fields::default();
+        fields.set(tag_editor::fields::Field::Title, Some("Vogue".into()));
+        fields.set(tag_editor::fields::Field::Artist, Some("Madonna".into()));
+        app.apply_tag_edit(&tag_editor::page::SavedFile {
+            path: renamed.clone(),
+            fields,
+            previous: Some(audio.clone()),
+        });
+
+        app.refresh_history();
+        let mut paths: Vec<PathBuf> = app.history.iter().map(|entry| entry.path.clone()).collect();
+        paths.sort();
+        assert_eq!(paths, [other, renamed.clone()]);
+        let moved = app
+            .history
+            .iter()
+            .find(|entry| entry.path == renamed)
+            .unwrap();
+        assert_eq!(moved.artist.as_deref(), Some("Madonna"));
     }
 
     #[test]
@@ -10898,7 +11983,7 @@ mod ui_tests {
         );
         assert!(app.history.is_empty());
         assert!(audio.exists(), "die Audiodatei bleibt");
-        // Ein Eintrag ohne Titel-ID bleibt im Verlauf.
+        // An entry without track ID remains in history.
         let mut manual = entry.clone();
         manual.track_id = None;
         history_store::save(&manual).unwrap();
@@ -10907,7 +11992,7 @@ mod ui_tests {
         app.restore_from_history(&file);
         assert_eq!(app.history.len(), 1);
         assert_eq!(app.tasks.len(), 1);
-        // Das Aufnahmeprotokoll derselben Datei liefert die fehlende ID nach.
+        // The recording log of the same file returns the missing ID.
         app.tasks.clear();
         let reports = output_folder::app_data_dir()
             .unwrap()
@@ -10963,7 +12048,7 @@ mod ui_tests {
         };
         let output = ctx.run_ui(input(Vec::new()), |ui| app.render_history(ui));
         let texts = shown_texts(&output);
-        // Nur die vorhandene Datei bekommt den Knopf.
+        // Only the existing file gets the button.
         let play = TaskAction::Play.symbol();
         let symbols: Vec<egui::Pos2> = output
             .shapes
@@ -10981,7 +12066,7 @@ mod ui_tests {
             .iter()
             .any(|text| text == "Faithless · Forever Faithless (2005)"));
         assert!(!texts.iter().any(|text| text.starts_with("Künstler:")));
-        // Klick öffnet die Datei im Standardplayer.
+        // Click opens the file in the standard player.
         play_file::OPENED.with(|opened| opened.borrow_mut().clear());
         for pressed in [true, false] {
             let pos = symbols[0];
@@ -11002,7 +12087,7 @@ mod ui_tests {
             play_file::OPENED.with(|opened| opened.borrow().clone()),
             [dir.path().join("Da.flac")]
         );
-        // Die Suche findet auch Künstler und Album.
+        // The search also finds artists and album.
         app.search = "faithless".into();
         let output = ctx.run_ui(input(Vec::new()), |ui| app.render_history(ui));
         let texts = shown_texts(&output);
@@ -11030,7 +12115,7 @@ mod ui_tests {
             note: None,
             file: PathBuf::new(),
         };
-        // Zwei Einträge 1 Minute auseinander, einer zwei Tage früher.
+        // Two entries 1 minute apart, one two days earlier.
         let base = 1_796_000_000;
         app.history = vec![
             entry(base + 60, "Neu"),
@@ -11064,12 +12149,12 @@ mod ui_tests {
         assert!(position("Neu") < position("Gleicher Tag"));
         assert!(position("Gleicher Tag") < headings[1]);
         assert!(headings[1] < position("Älter"));
-        // Gezeigt wird der Start des Auftrags mit Sekunden.
+        // The start of the order is shown with seconds.
         let time = output_folder::local_time(base + 60 - 300).unwrap();
         let clock = format!("{:02}:{:02}:{:02}", time.hour, time.minute, time.second);
         assert!(texts.contains(&clock), "{texts:?}");
 
-        // Ein zugeklappter Tag zeigt nur seine Überschrift.
+        // A collapsed day shows only its heading.
         let newest = output_folder::local_time(base + 60 - 300).unwrap();
         app.collapsed_history_days
             .insert(Some((newest.year, newest.month, newest.day)));
@@ -11233,8 +12318,8 @@ mod ui_tests {
             texts
         };
         let has = |texts: &[String], wanted: &str| texts.iter().any(|text| text == wanted);
-        // Nummer der Zeile: die letzte Angabe „<n>.“ vor dem Titel; sie steht
-        // vorn in der Zeile, direkt hinter dem Auswahlkästchen.
+        // Line number: the last indication “<n>.” before the track; it is at the front of
+        // the line, just behind the box.
         let number = |texts: &[String], title: &str| {
             let at = texts.iter().position(|text| text == title)?;
             texts[..at]
@@ -11246,7 +12331,7 @@ mod ui_tests {
                 })
                 .cloned()
         };
-        // Jede Gruppe zählt ab 1.
+        // Each group counts from 1.
         let texts = shown(&mut app);
         assert!(has(&texts, "Album X (2)"), "{texts:?}");
         assert!(has(&texts, "Ohne Album oder Playlist (1)"), "{texts:?}");
@@ -11277,8 +12362,7 @@ mod ui_tests {
             Some("1."),
             "{texts:?}"
         );
-        // Ohne jede Zuordnung bleibt die Liste ohne Überschriften und zählt
-        // durch.
+        // Without any assignment, the list remains without headings and counts through.
         app.task_playlists.clear();
         let texts = shown(&mut app);
         assert!(
@@ -11314,13 +12398,13 @@ mod ui_tests {
         app.automatic_session = true;
         app.slot.automatic_recording = automatic_recording::Run::new(vec![track("A")]);
 
-        // Der laufende Titel lässt sich weder pausieren noch entfernen.
+        // The running track cannot be paused or removed.
         app.toggle_pause("A");
         assert!(!app.task_paused.contains("A"));
         app.remove_tasks(&["A".into()], false);
         assert_eq!(app.tasks.len(), 4);
 
-        // Pausieren wird gespeichert und überspringt B.
+        // Pausing is stored and skips B.
         app.toggle_pause("B");
         assert!(app.task_paused.contains("B"));
         assert_eq!(
@@ -11330,7 +12414,7 @@ mod ui_tests {
         let path = app.task_paused_path.clone().unwrap();
         assert!(task_store::load_paused(&path).unwrap().contains("B"));
 
-        // Entfernen während des Laufs: alle außer dem laufenden Titel.
+        // Removal during the run: all except the running track.
         app.remove_tasks(&["A".into(), "C".into(), "D".into()], false);
         let left: Vec<_> = app.tasks.iter().map(|track| track.id.as_str()).collect();
         assert_eq!(left, ["A", "B"]);
@@ -11341,7 +12425,7 @@ mod ui_tests {
             app.track_status
         );
 
-        // Fortsetzen macht B wieder zum nächsten Titel.
+        // Continue making B back to the next track.
         app.toggle_pause("B");
         assert!(!app.task_paused.contains("B"));
         assert_eq!(
@@ -11354,7 +12438,7 @@ mod ui_tests {
     fn page_is_locked_while_an_automatic_run_lasts() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app(dir.path());
-        // Ohne Lauf ist die Seite frei; das wird einmal übergeben.
+        // Without a run, the page is free; this is passed once.
         let (locked, script) = app.page_lock_change().unwrap();
         assert!(!locked && script.ends_with("(false);"), "{script}");
         app.slot.page_lock_sent = Some(false);
@@ -11364,7 +12448,7 @@ mod ui_tests {
         assert!(locked && script.ends_with("(true);"), "{script}");
         app.slot.page_lock_sent = Some(true);
         assert!(app.page_lock_change().is_none());
-        // Ein neues Dokument kennt die Sperre nicht und bekommt sie erneut.
+        // A new document does not know the block and gets it again.
         app.slot
             .track_sender
             .send(Ok(tracks::Message::RecognitionReady))
@@ -11384,7 +12468,7 @@ mod ui_tests {
         app.automatic_session = true;
         let mut run = automatic_recording::Run::new(vec![track("A")]).unwrap();
         let now = std::time::Instant::now();
-        run.capture_started(now - std::time::Duration::from_secs(2));
+        run.capture_started(now.checked_sub(std::time::Duration::from_secs(2)).unwrap());
         assert!(run.start_playback(now));
         assert!(run.playback_started(&track("A"), now, 200.0));
         app.slot.automatic_recording = Some(run);
@@ -11408,7 +12492,7 @@ mod ui_tests {
         app.tasks = vec![track("A")];
         let mut run = automatic_recording::Run::new(vec![track("A")]).unwrap();
         let now = std::time::Instant::now();
-        run.capture_started(now - std::time::Duration::from_secs(2));
+        run.capture_started(now.checked_sub(std::time::Duration::from_secs(2)).unwrap());
         assert!(run.start_playback(now));
         app.slot.automatic_recording = Some(run);
         app.slot
@@ -11424,7 +12508,7 @@ mod ui_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app(dir.path());
         app.tasks = vec![track("A")];
-        // Offener Titel, aber kein Webplayer in Tests: Die Sitzung wartet.
+        // Open track, but not a web player in tests: The session is waiting.
         app.automatic_session = true;
         app.distribute_tasks();
         assert!(app.automatic_session);
@@ -11435,8 +12519,8 @@ mod ui_tests {
         assert!(!app.automatic_session);
     }
 
-    /// 16-Bit-Stereo-WAV wie von der Prozessaufnahme: `lead` stille Frames
-    /// (Werte −1 … 1), danach `signal` Frames mit Signal.
+    /// 16-bit stereo WAV as from the process recording: `lead` silent frames (values −1 ...
+    /// 1), then `signal` frames with signal.
     fn capture_wav(path: &std::path::Path, lead: usize, signal: usize) -> Vec<i16> {
         let mut samples = Vec::new();
         for index in 0..lead {
@@ -11454,7 +12538,7 @@ mod ui_tests {
         samples
     }
 
-    /// Samples des `data`-Chunks; Chunks dahinter (Tags) zählen nicht mit.
+    /// Samples of the `data` chunk; chunks behind it (tags) do not count.
     fn wav_samples(path: &std::path::Path) -> Vec<i16> {
         hound::WavReader::open(path)
             .unwrap()
@@ -11465,8 +12549,7 @@ mod ui_tests {
 
     const CAPTURE_START: u64 = 10_000_000;
 
-    /// Beobachtung eines vollständig gespielten Titels für die Aufnahme mit
-    /// Beginn [`CAPTURE_START`].
+    /// Observation of a fully played track for recording starting with [`CAPTURE_START`].
     fn observed(track: &tracks::Track) -> TrackBoundaryObservation {
         TrackBoundaryObservation {
             track: track.clone(),
@@ -11479,7 +12562,7 @@ mod ui_tests {
             capture_started: Some(CAPTURE_START),
             start_received_frame: Some(48_000),
             end_received_frame: Some(528_000),
-            // 625 bzw. 1250 × 100 ns nach Aufnahmebeginn: Frame 3 bzw. 6.
+            // 625 or 1250 × 100 ns after the start of recording: Frame 3 or 6.
             media_origin: Some(MediaOrigin {
                 earliest: CAPTURE_START + 625,
                 latest: CAPTURE_START + 1250,
@@ -11488,8 +12571,7 @@ mod ui_tests {
         }
     }
 
-    /// Legt die WAV unter `path` als versiegelte, noch nicht
-    /// veröffentlichte Aufnahme mit Zielname `path` ab.
+    /// Drops the WAV under `path` as a sealed, unreleased recording with target name `path`.
     fn sealed_at(path: &std::path::Path) -> process_capture::SealedWav {
         let mut name = path.file_name().unwrap().to_os_string();
         name.push(".0-0.part");
@@ -11499,6 +12581,10 @@ mod ui_tests {
         process_capture::SealedWav::new(temp, path.to_path_buf(), frames)
     }
 
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "Gleiche Form wie das Ergebnis der echten Aufnahme"
+    )]
     fn capture(
         path: &std::path::Path,
         frames: u64,
@@ -11549,7 +12635,7 @@ mod ui_tests {
         for (gaps_end, finished) in [(Some(7), true), (Some(8), false), (None, false)] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("Testtitel.wav");
-            // Sieben Frames Stille vor dem Titel werden abgeschnitten.
+            // Seven frames of silence before the track are cut off.
             capture_wav(&path, 7, 5);
             let ctx = egui::Context::default();
             let mut app = test_app(dir.path());
@@ -11570,7 +12656,7 @@ mod ui_tests {
             );
             let reports = take_reports();
             if finished {
-                // Nur im Protokoll: kein Hinweis im Verlauf, keine Warnung oben.
+                // Only in the log: no reference in the history, no warning above.
                 let entry = app.history.iter().find(|entry| entry.path == path).unwrap();
                 assert!(entry.note.is_none());
                 assert!(app.recording_warning.is_none());
@@ -11582,15 +12668,15 @@ mod ui_tests {
 
     #[test]
     fn gap_note_names_count_duration_and_place_in_the_track() {
-        // Gemessen am 07-12-2026: „God Is a DJ“ und „Empty Shell“.
+        // Measured on 07-12-2026: "God Is a DJ" and "Empty Shell".
         let god = gap_note(1, 1440, Some(6_489_120), Some(186_405), 48_000);
         assert!(god.starts_with("Die Rohaufnahme hat 1 Lücke mit zusammen 30 ms Stille"));
         assert!(god.contains("die letzte endet bei 2:11 im Titel"));
         let shell = gap_note(2, 2340, Some(5_264_100), Some(215_665), 48_000);
         assert!(shell.starts_with("Die Rohaufnahme hat 2 Lücken mit zusammen 48 ms Stille"));
         assert!(shell.contains("bei 1:45 im Titel"));
-        // Ohne Vorlauf zählt die Stelle ab Aufnahmebeginn, mit Discontinuity
-        // ist sie unbekannt.
+        // Without advance, the position counts from the start of recording, with
+        // Discontinuity it is unknown.
         assert!(gap_note(1, 480, Some(96_000), None, 48_000).contains("bei 0:02 der Aufnahme"));
         let unknown = gap_note(0, 0, None, Some(10), 48_000);
         assert!(unknown.starts_with("Die Aufnahme meldet eine Störung (Discontinuity)"));
@@ -11610,7 +12696,7 @@ mod ui_tests {
         app.slot.recording_format = Some(output_folder::OutputFormat::Wav);
         let mut result = capture(&path, 12).unwrap();
         result.warning = Some("Die Prozessaufnahme enthält eine Unterbrechung".into());
-        // Die Lücke endet nach dem abgeschnittenen Vorlauf von 7 Frames.
+        // The gap ends after the cut-off lead of 7 frames.
         result.gaps_end = Some(9);
         result.gaps = 1;
         result.gap_frames = 2;
@@ -11620,10 +12706,10 @@ mod ui_tests {
         assert_eq!(app.tasks.len(), 1, "bleibt zur Prüfung");
         let note = app.task_output_notes.get("A").unwrap().clone();
         assert!(note.starts_with("Die Rohaufnahme hat 1 Lücke"));
-        // Gespeichert: nach dem Laden wieder da.
+        // Saved: back there after loading.
         let path = task_store::notes_path().unwrap();
         assert_eq!(task_store::load_notes(&path).unwrap().get("A"), Some(&note));
-        // Die Zeile zeigt den Zustand, die Seite die Erklärung.
+        // The line shows the state, the page the explanation.
         let output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -11638,11 +12724,11 @@ mod ui_tests {
         );
         let texts = shown_texts(&output);
         discard_output(output);
-        assert!(texts.iter().any(|text| text == GAP_LABEL), "{texts:?}");
+        assert!(texts.iter().any(|text| text == gap_label()), "{texts:?}");
         assert!(texts
             .iter()
             .any(|text| text.contains("kommen nicht in den Verlauf")));
-        // Ohne Ausgabe fällt der Hinweis beim Speichern weg.
+        // Without output, the note is omitted during storage.
         app.task_outputs.clear();
         app.save_task_output_notes();
         assert!(task_store::load_notes(&path).unwrap().is_empty());
@@ -11662,7 +12748,7 @@ mod ui_tests {
             result.gap_frames = 2;
             result
         };
-        // Erster Versuch mit Lücke: gleich noch einmal derselbe Titel.
+        // First attempt with gap: same track again.
         let raw = dir.path().join("erster.wav");
         capture_wav(&raw, 7, 5);
         app.slot.automatic_recording = Some(finished_run(&track("A")));
@@ -11688,7 +12774,7 @@ mod ui_tests {
             Some(&first)
         );
         assert!(app.track_status.contains("einmal neu aufgenommen"));
-        // Zweiter Versuch wieder mit Lücke: kein dritter, beide Dateien da.
+        // Second attempt again with gap: no third, both files there.
         let raw = dir.path().join("zweiter.wav");
         capture_wav(&raw, 7, 5);
         app.slot.automatic_recording = Some(finished_run(&track("A")));
@@ -11719,8 +12805,8 @@ mod ui_tests {
         use tracks::PlaybackState;
         let now = std::time::Instant::now();
         let mut hold = None;
-        // Läuft der Webplayer noch (oder startet er den nächsten Titel),
-        // bleibt das Gerät stumm.
+        // If the web player is still running (or starts the next track), the device remains
+        // muted.
         for state in [
             Some(PlaybackState::Playing),
             Some(PlaybackState::Ended),
@@ -11731,15 +12817,17 @@ mod ui_tests {
             assert!(!may_unmute(state, &mut hold, now), "{state:?}");
         }
         assert_eq!(hold, Some(now + UNMUTE_HOLD));
-        // Kurz vor der Grenze noch nicht, „Paused“ sofort.
+        // Shortly before the border not yet, “paused” immediately.
         assert!(!may_unmute(
             Some(PlaybackState::Playing),
             &mut hold,
-            now + UNMUTE_HOLD - std::time::Duration::from_millis(1)
+            (now + UNMUTE_HOLD)
+                .checked_sub(std::time::Duration::from_millis(1))
+                .unwrap()
         ));
         assert!(may_unmute(Some(PlaybackState::Paused), &mut hold, now));
         assert_eq!(hold, None);
-        // Ohne Pause endet die Stummschaltung nach der Grenze.
+        // Without pause, the muting ends after the limit.
         assert!(!may_unmute(Some(PlaybackState::Playing), &mut hold, now));
         assert!(may_unmute(
             Some(PlaybackState::Playing),
@@ -11795,8 +12883,8 @@ mod ui_tests {
                 .map(|(_, color)| *color)
                 .collect()
         };
-        // Ohne Symbolschrift (wie hier im Test) steht der Name auf dem Knopf.
-        // „Pausiert“ und „Vorgemerkt“ stehen auch als Zustand in der Zeile.
+        // Without symbol font (as here in the test), the name is on the button. "Paused" and
+        // "Noted" are also in the row as a state.
         assert!(colors("Pausiert").contains(&TaskAction::Paused.colors().0));
         assert!(colors("Vorgemerkt").contains(&TaskAction::Queued.colors().0));
         assert_eq!(
@@ -11829,7 +12917,7 @@ mod ui_tests {
             )),
             ..Default::default()
         };
-        // Die Schrift gilt ab dem zweiten Bild.
+        // The font is valid from the second image.
         discard_output(ctx.run_ui(input(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| app.render_tasks(ui));
         }));
@@ -11839,8 +12927,7 @@ mod ui_tests {
         let texts = shown_texts(&output);
         discard_output(output);
         if available {
-            // „Vorgemerkt“ steht auch als Zustand in der Zeile; geprüft wird
-            // dort nur das Symbol.
+            // The row also displays the queued status as text, so check only the icon.
             assert!(texts.iter().any(|text| text == TaskAction::Queued.symbol()));
             for action in [TaskAction::Record, TaskAction::Remove] {
                 assert!(
@@ -11881,10 +12968,10 @@ Erklärung"
                 process_capture::Gap { start, frames },
             );
         };
-        // Vor dem empfangenen Start (Frame 48 000): Vorlauf, keine Anzeige.
+        // Before the received start (frame 48 000): Forward, no display.
         note(&mut app, 47_999, 480);
         assert_eq!(app.slot.live_gaps, None);
-        // 131 s nach dem Start: in der Musik.
+        // 131 s after the start: in the music.
         note(&mut app, 48_000 + 131 * 48_000, 480);
         assert_eq!(
             app.slot.live_gaps,
@@ -11925,9 +13012,9 @@ Erklärung"
         );
         assert!(live_gap_text(app.slot.live_gaps.as_ref().unwrap(), false)
             .starts_with("Lücke in der laufenden Aufnahme erkannt: 1 Lücke, zusammen 10 ms, zuletzt bei etwa 2:11 im Titel."));
-        // Die Meldung steht als WARN im Protokoll und erscheint dort orange.
+        // The message appears as a WARN in the log and appears orange there.
         assert_eq!(log_color(app_log::Level::Warn), GAP_COLOR);
-        // Nach dem empfangenen Ende zählt eine Lücke nicht mehr.
+        // After the received end, a gap no longer counts.
         app.slot.track_boundary.as_mut().unwrap().end_received_frame = Some(48_000 + 200 * 48_000);
         note(&mut app, 48_000 + 201 * 48_000, 480);
         assert_eq!(app.slot.live_gaps.unwrap().count, 1);
@@ -11941,8 +13028,8 @@ Erklärung"
         app.tasks = vec![track("A")];
         let raw = dir.path().join("Titel A.wav");
         capture_wav(&raw, 7, 5);
-        // Die Liste zeigte „Titel A“, der Webplayer meldet beim Start zur
-        // selben ID einen anderen Text.
+        // The list showed “Track A”, the web player reports a different text at the start of
+        // the same ID.
         let mut run = finished_run(&track("A"));
         assert_eq!(run.retitle("Titel laut Webplayer"), Some("Titel A".into()));
         app.slot.automatic_recording = Some(run);
@@ -11970,9 +13057,13 @@ Erklärung"
         assert!(!app.slot.retitled);
     }
 
-    /// Zwei Aufnahmen desselben Titels mit Lücken an verschiedenen Stellen:
-    /// Die Wiederholung wird aus der ersten gefüllt und ist damit fertig.
+    /// Two recordings of the same track with gaps in different places: the repetition is
+    /// filled from the first and is finished with it.
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Ein Ablauf von der ersten Aufnahme bis zur reparierten Datei"
+    )]
     fn gap_of_the_repeat_is_filled_from_the_first_take() {
         for format in [
             output_folder::OutputFormat::Wav,
@@ -11983,7 +13074,7 @@ Erklärung"
             let mut app = test_app(dir.path());
             app.tasks = vec![track("A")];
             let history_count = app.history.len();
-            // Rauschen mit festem Startwert als Musik, davor stiller Vorlauf.
+            // Noise with a fixed starting value as music, before silent lead.
             let mut state = 88_172_645_463_325_252_u64;
             let music: Vec<i16> = (0..60_000)
                 .map(|_| {
@@ -12089,7 +13180,7 @@ Erklärung"
         app.automatic_session = true;
         app.page = Page::Tasks;
         let abort = |app: &mut AudioLibraryApp, reason| {
-            // Wie `start_slot_run`: Mit dem Beginn ist die Vormerkung erledigt.
+            // As in `start_slot_run`, starting the run clears the queued status.
             app.restart_next = None;
             app.slot.automatic_recording = automatic_recording::Run::new(vec![track("A")]);
             app.abort_automatic_recording_with_media(
@@ -12102,17 +13193,17 @@ Erklärung"
         assert_eq!(abort(&mut app, mismatch), Some("A".into()));
         assert!(app.track_status.contains("einmal neu aufgenommen"));
         assert!(app.automatic_active());
-        // Der zweite Abbruch überspringt den Titel wie jeder andere.
+        // The second abort skips the track like any other.
         assert_eq!(abort(&mut app, mismatch), Some("B".into()));
         assert!(!app.track_status.contains("einmal neu aufgenommen"));
-        // Andere Gründe wiederholen nicht.
+        // Other reasons do not repeat.
         app.session_skipped.clear();
         app.clock_retries.clear();
         assert_eq!(
             abort(&mut app, tracks::InterruptionReason::Paused),
             Some("B".into())
         );
-        // Ohne Sitzung oder mit vorhandener Ausgabe ebenfalls nicht.
+        // Without a session or with an existing edition also not.
         app.session_skipped.clear();
         app.automatic_session = false;
         assert_eq!(abort(&mut app, mismatch), Some("B".into()));
@@ -12165,7 +13256,7 @@ Erklärung"
         app.tasks = vec![track("A")];
         app.session_group = Some(Some("Album X".into()));
         app.slot.playback_state = Some(tracks::PlaybackState::Playing);
-        // Innerhalb der Frist wartet der Start, die Gruppe bleibt gewählt.
+        // Within the deadline, the start waits, the group remains selected.
         app.pending_start = Some(PendingStart {
             preferred: Some("A".into()),
             until: std::time::Instant::now() + PAUSE_BEFORE_START,
@@ -12173,7 +13264,7 @@ Erklärung"
         app.drive_pending_start(&ctx);
         assert!(app.pending_start.is_some());
         assert_eq!(app.session_group, Some(Some("Album X".into())));
-        // Nach der Frist ohne Pause: aufgegeben, mit Grund.
+        // After the period without pause: abandoned, with reason.
         app.pending_start.as_mut().unwrap().until = std::time::Instant::now();
         app.drive_pending_start(&ctx);
         assert!(app.pending_start.is_none());
@@ -12196,8 +13287,7 @@ Erklärung"
         app.slot.automatic_recording = Some(finished_run(&track("A")));
         app.slot.track_boundary = Some(observed(&track("A")));
         app.slot.recording_format = Some(output_folder::OutputFormat::Wav);
-        // Gemessen: Der Webplayer spielt nach dem Ende schon den nächsten
-        // Titel seiner Liste.
+        // Measured: The web player plays the next track of his list after the end.
         app.slot.playback_state = Some(tracks::PlaybackState::Playing);
         PAUSE_REQUESTS.with(|count| count.set(0));
         app.finish_process_capture(&ctx, Ok(capture(&path, 12).unwrap()), Some(CAPTURE_START));
@@ -12209,7 +13299,7 @@ Erklärung"
         assert_eq!(PAUSE_REQUESTS.with(std::cell::Cell::get), 1);
     }
 
-    /// Fragt den Ausgabe-Arbeiter ab, bis er fertig ist.
+    /// Ask the output worker until he is finished.
     fn wait_for_output(app: &mut AudioLibraryApp, ctx: &egui::Context) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while app.slot.conversion.is_some() && std::time::Instant::now() < deadline {
@@ -12219,7 +13309,7 @@ Erklärung"
         assert!(app.slot.conversion.is_none());
     }
 
-    /// Inhalt der Aufnahmeprotokolle dieses Testthreads; leert den Ordner.
+    /// Contents of the recording logs of this test thread; emptys the folder.
     fn take_reports() -> Vec<String> {
         let folder = output_folder::app_data_dir()
             .unwrap()
@@ -12252,7 +13342,7 @@ Erklärung"
         assert!(app.slot.conversion.is_some());
         wait_for_output(&mut app, &ctx);
         assert_eq!(wav_samples(&path), samples[14..]);
-        // Die fertige Aufgabe steht jetzt im Verlauf, nicht mehr in der Liste.
+        // The finished task is now in history, no longer in the list.
         assert!(app.tasks.is_empty());
         assert!(app.task_outputs.is_empty());
         assert!(app
@@ -12367,9 +13457,9 @@ Erklärung"
             run.phase(),
             automatic_recording::Phase::WaitingForSilence { .. }
         ));
-        // Die Aufnahme wechselt die Seite nicht.
+        // The recording does not change sides.
         assert!(app.page == Page::Tasks);
-        // Ohne weitere offene Titel endet der Lauf, danach die Sitzung.
+        // Without another open track, the run ends, then the session.
         let mut app = test_app(dir.path());
         app.tasks = vec![track("A")];
         app.automatic_session = true;
@@ -12405,7 +13495,7 @@ Erklärung"
             !texts.iter().any(|text| text.starts_with("Platz")),
             "{texts:?}"
         );
-        // Aufgenommen wird von hier aus nicht mehr; ohne Aufnahme keine Leuchte.
+        // No more recording is done from here; no luminaire without recording.
         assert!(
             !texts
                 .iter()
@@ -12463,13 +13553,13 @@ Erklärung"
         );
     }
 
-    /// Werte aus den Nutzertests: Ausschnitt `30.000 s`, ganzer Titel
-    /// `300.327 s` bei 5:00 auf der Seite.
+    /// Values from the user tests: Excerpt `30.000 s`, full track `300.327 s` at 5:00 on the
+    /// page.
     #[test]
     fn excerpt_aborts_the_run_and_keeps_the_known_length() {
         let dir = tempfile::tempdir().unwrap();
-        // Gemessen: Hörbeispiel 30.000 s; volle Titel 300.327 s bei 5:00 und
-        // 518.322 s bei 8:42 auf der Seite (kürzer, aber kein Ausschnitt).
+        // Measured preview length was 30.000 s. Full tracks measured 300.327 s and 518.322 s
+        // despite displayed durations of 5:00 and 8:42.
         for (known, reported, aborted) in [
             (300.0, 30.0, true),
             (300.0, 300.327, false),
@@ -12504,8 +13594,8 @@ Erklärung"
                 assert_eq!(kept, known);
                 assert!(app.session_skipped.contains(&track("A").id));
             } else {
-                // Unter 0,5 s Abweichung bleibt der gespeicherte Wert, sonst
-                // gilt die Länge aus dem Webplayer.
+                // The stored value remains below 0.5 s deviation, otherwise the length from
+                // the web player applies.
                 let expected = if (reported - known).abs() < 0.5 {
                     known
                 } else {
@@ -12550,7 +13640,7 @@ Erklärung"
             duration: None,
             year: Some("2005".into()),
         };
-        // Angaben zu einer anderen ID werden nicht übernommen.
+        // Information about another ID is not taken over.
         for (id, row) in [
             ("A", details("A", "Faithless")),
             ("B", details("X", "Fremd")),
@@ -12588,7 +13678,7 @@ Erklärung"
             album: Some("Sunday 8PM".into()),
             artwork: None,
         };
-        // Metadaten zu einem anderen Titeltext: nichts übernommen.
+        // Metadata for another track text: nothing taken over.
         app.slot
             .track_sender
             .send(Ok(now_playing("Titel B")))
@@ -12601,8 +13691,8 @@ Erklärung"
             .unwrap();
         app.poll_tracks();
         assert!(app.task_tags.is_empty());
-        // Leiste und Metadaten zeigen den laufenden Titel: Angaben ergänzt,
-        // ein vorhandenes Jahr bleibt.
+        // The bar and metadata show the running track: information is added, an existing
+        // year remains.
         app.task_tags.insert(
             "A".into(),
             task_store::TrackTags {
@@ -12623,8 +13713,8 @@ Erklärung"
         let saved = std::fs::read_to_string(dir.path().join("task-tags.json")).unwrap();
         assert!(saved.contains("Sunday 8PM"), "{saved}");
 
-        // Cover aus den Medien-Metadaten: nur zum Titeltext des Laufs; ein
-        // gleich großes ersetzt das vorhandene nicht, ein größeres schon.
+        // Cover from the media metadata: only to the track text of the run; an equally large
+        // one does not replace the existing one, a larger one already.
         let covers = dir.path().join("covers");
         app.task_covers_dir = Some(covers.clone());
         let sized = |side: u32, shade: u8| {
@@ -12656,14 +13746,14 @@ Erklärung"
                 task_store::load_cover(&covers, "A").unwrap(),
                 Some(sized(1000, 5))
             );
-            // Nur ein neues Bild wird in die Karte nachgeladen.
+            // Only a new image is loaded into the map.
             assert_eq!(app.take_cover.key.is_empty(), side == 1000);
         }
-        // So kommt es auch in die Tags der Datei und in die Anzeige.
+        // So it also comes in the tags of the file and in the display.
         let tags = app.tags_for(&track("A"));
         let cover = decode_cover(&tags.cover.unwrap()).unwrap();
         assert_eq!(cover.resolution(), [1000, 1000]);
-        // Cover aus der Zeile eines vorgemerkten Titels; unbekannte IDs nicht.
+        // Cover from the line of a queued track; unknown IDs not.
         app.tasks.push(track("C"));
         for id in ["C", "X"] {
             app.slot
@@ -12686,7 +13776,7 @@ Erklärung"
         app.task_tags.clear();
         app.task_tags_path = Some(dir.path().join("task-tags.json"));
         app.task_covers_dir = Some(dir.path().join("covers"));
-        // Wie aus einer Kachel der Suche: ohne jede Angabe.
+        // As if from a tile of search: without any indication.
         app.tasks = vec![track("A")];
         assert!(app.details_missing("A"));
         let page = |id: &str, artist: &str| {
@@ -12700,7 +13790,7 @@ Erklärung"
                 },
             })
         };
-        // Ungefragt zählt eine Antwort nicht.
+        // Unquestioned, an answer does not count.
         app.slot.track_sender.send(page("A", "Fremd")).unwrap();
         app.poll_tracks();
         assert!(!app.task_tags.contains_key("A"));
@@ -12732,8 +13822,8 @@ Erklärung"
         assert_eq!(tags.year.as_deref(), Some("1998"));
         assert_eq!(tags.cover, Some(jpeg));
 
-        // Ein Weg mit weniger Angaben löscht keine bekannten, und die
-        // Titelseite ersetzt keine.
+        // A path with less information does not delete any known ones, and the track page
+        // does not replace any.
         app.store_tags(
             "A",
             &tracks::TrackDetails {
@@ -12760,8 +13850,7 @@ Erklärung"
         let mut app = test_app(dir.path());
         app.task_durations.clear();
         {
-            // Erst abgespielt (noch nicht vorgemerkt), dann hinzugefügt; die
-            // Seite zeigt zusätzlich 5:00.
+            // First played (not yet queued), then added; the page shows an additional 5:00.
             for message in [
                 tracks::Message::TrackBoundary {
                     boundary: tracks::TrackBoundary::Start,
@@ -12785,7 +13874,7 @@ Erklärung"
         }
         assert_eq!(app.task_durations.get(&track("A").id), Some(&300.327));
 
-        // Die Wiedergabe lieferte nur einen Ausschnitt: Es gilt die Anzeige der Seite.
+        // The playback provided only one excerpt: The display of the page applies.
         let mut app = test_app(dir.path());
         app.task_durations.clear();
         {
@@ -12851,7 +13940,7 @@ Erklärung"
                 .map(String::as_str),
             Some("Sommer")
         );
-        // Ohne gezeigten Namen gilt die Playlist-ID.
+        // Without a displayed name, the playlist ID applies.
         app.remember_playlist(["B".to_owned()], &playlist(None));
         assert_eq!(
             app.task_playlists.get("B").map(String::as_str),
@@ -12876,7 +13965,7 @@ Erklärung"
         app.slot.automatic_recording = Some(run);
         assert!(app.mute_wanted());
         app.listening = true;
-        // Vor dem Start des eigenen Titels bleibt es stumm.
+        // Before the start of your own track, it remains mute.
         assert!(app.mute_wanted());
         let run = app.slot.automatic_recording.as_mut().unwrap();
         run.capture_started(now);
@@ -12887,8 +13976,7 @@ Erklärung"
         let run = app.slot.automatic_recording.as_mut().unwrap();
         assert!(run.playback_started(&a, later, 10.0));
         assert!(!app.mute_wanted());
-        // Titelende und Wechsel zum nächsten Titel: stumm, das Mithören bleibt
-        // aber eingeschaltet.
+        // Track end and change to the next track: mute, but the listening remains on.
         let run = app.slot.automatic_recording.as_mut().unwrap();
         assert!(run.playback_ended(&a));
         assert!(app.mute_wanted());
@@ -12896,7 +13984,7 @@ Erklärung"
         assert!(run.advance(later));
         assert!(app.mute_wanted());
         assert!(app.listening);
-        // Der nächste eigene Titel ist wieder zu hören.
+        // The next own track can be heard again.
         app.slot.automatic_recording = Some(finished_run(&b));
         assert!(app.mute_wanted());
         let mut run = automatic_recording::Run::new(vec![b.clone()]).unwrap();
@@ -12905,12 +13993,12 @@ Erklärung"
         assert!(run.playback_started(&b, later, 10.0));
         app.slot.automatic_recording = Some(run);
         assert!(!app.mute_wanted());
-        // Lauf zu Ende: nichts stumm, das Mithören bleibt eingeschaltet.
+        // Run to the end: nothing silent, the listening remains on.
         app.slot.automatic_recording = None;
         assert!(!app.mute_wanted());
         assert!(!app.listening_now());
         assert!(app.listening);
-        // Ausgeschaltet: der spielende Titel ist wieder stumm.
+        // Turned off: the playing track is mute again.
         let mut run = automatic_recording::Run::new(vec![a.clone()]).unwrap();
         run.capture_started(now);
         assert!(run.start_playback(later));
@@ -12945,7 +14033,7 @@ Erklärung"
             }));
         };
         frame(&mut app, Vec::new());
-        // Auch ohne Lauf lässt sich das Mithören schalten.
+        // Even without running, the listening can be switched on.
         for (listening, running) in [(true, false), (false, true), (true, true)] {
             app.slot.automatic_recording = running
                 .then(|| automatic_recording::Run::new(vec![track("A")]))
@@ -12970,6 +14058,52 @@ Erklärung"
     }
 
     #[test]
+    fn pausing_one_by_one_counts_all_paused_titles() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+        app.tasks = ["A", "B", "C"].map(track).to_vec();
+        app.toggle_pause("A");
+        assert_eq!(
+            app.track_status,
+            "„Titel A“ pausiert; die automatische Aufnahme überspringt ihn."
+        );
+        app.toggle_pause("B");
+        assert_eq!(
+            app.track_status,
+            "2 Titel pausiert; die automatische Aufnahme überspringt sie."
+        );
+        app.toggle_pause("C");
+        assert_eq!(
+            app.track_status,
+            "3 Titel pausiert; die automatische Aufnahme überspringt sie."
+        );
+    }
+
+    #[test]
+    fn english_interface_shows_english_texts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+        app.tasks = ["A", "B", "C", "D"].map(track).to_vec();
+        crate::i18n::use_for_test(crate::i18n::Language::English);
+        app.toggle_pause("A");
+        let single = app.track_status.clone();
+        app.toggle_pause("B");
+        let several = app.track_status.clone();
+        app.task_selection = ["C", "D"].map(str::to_owned).into();
+        let texts = task_page_texts(&mut app);
+        crate::i18n::use_for_test(crate::i18n::Language::German);
+        assert_eq!(single, "“Titel A” paused; automatic recording skips it.");
+        assert_eq!(several, "2 tracks paused; automatic recording skips them.");
+        for label in ["Recordings", "Pause selection (2)", "Remove selection (2)"] {
+            assert!(texts.iter().any(|text| text == label), "{texts:?}");
+        }
+        assert!(
+            !texts.iter().any(|text| text.contains("Auswahl")),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
     fn selected_titles_are_paused_and_resumed_together() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app(dir.path());
@@ -12981,7 +14115,7 @@ Erklärung"
         app.task_paused = ["D".to_owned()].into();
         let all = ["A", "B", "C", "D"].map(str::to_owned);
 
-        // Der laufende Titel A bleibt, D war schon pausiert.
+        // The running track A remains, D was already paused.
         app.task_selection = ["B", "C", "D"].map(str::to_owned).into();
         let texts = task_page_texts(&mut app);
         for label in ["Auswahl pausieren (2)", "Auswahl fortsetzen (1)"] {
@@ -12990,7 +14124,11 @@ Erklärung"
         app.set_paused(&all, true);
         assert_eq!(app.task_paused, ["B", "C", "D"].map(str::to_owned).into());
         assert_eq!(task_store::load_paused(&path).unwrap(), app.task_paused);
-        assert_eq!(app.track_status, "2 Titel pausiert");
+        // D was paused before; the status counts every paused track of the list.
+        assert_eq!(
+            app.track_status,
+            "3 Titel pausiert; die automatische Aufnahme überspringt sie."
+        );
         assert!(app.next_unclaimed_task().is_none());
 
         app.set_paused(&all, false);
@@ -13007,7 +14145,7 @@ Erklärung"
     fn failed_saving_leaves_every_title_as_it_was() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app(dir.path());
-        // Ein Ordner an der Stelle der Datei lässt das Speichern scheitern.
+        // A folder in the location of the file makes saving fail.
         app.task_paused_path = Some(dir.path().to_path_buf());
         app.tasks = ["A", "B"].map(track).to_vec();
         app.task_paused = ["B".to_owned()].into();
@@ -13074,7 +14212,7 @@ Erklärung"
         assert_eq!(tags.title.as_deref(), Some("Titel A"));
         assert_eq!(tags.cover.as_deref(), Some(cover.as_slice()));
 
-        // Gespeicherte WAV der automatischen Aufnahme.
+        // Saved WAV of the automatic recording.
         let path = dir.path().join("Titel A.wav");
         let spec = hound::WavSpec {
             channels: 2,
@@ -13089,7 +14227,7 @@ Erklärung"
         writer.finalize().unwrap();
         app.slot.automatic_recording = Some(finished_run(&track("A")));
         app.slot.recording_format = Some(output_folder::OutputFormat::Wav);
-        // Die Tags kommen in die noch unveröffentlichte Datei.
+        // The tags come into the as yet unpublished file.
         let wav = sealed_at(&path);
         let summary = process_loopback::RecordingSummary {
             info: process_loopback::RecordingInfo {
@@ -13114,7 +14252,7 @@ Erklärung"
             );
         }
         assert_eq!(wav_samples(&path), [1, -1, 2, -2]);
-        // Mit der Aufgabe verschwinden Angaben und Cover.
+        // With the task, information and cover disappear.
         app.remove_tasks(&["A".to_owned()], false);
         assert!(app.task_tags.is_empty());
         assert!(!dir.path().join("covers").join("A.jpg").exists());
@@ -13146,7 +14284,7 @@ Erklärung"
         app.automatic_session = true;
         app.slot.automatic_recording = automatic_recording::Run::new(vec![track("A")]);
         app.abort_automatic_recording("Testabbruch");
-        // Die spätere Meldung der beendeten Aufnahme verdrängt den Grund nicht.
+        // The later reporting of the finished recording does not displace the reason.
         app.show_recording_failure("Diagnose fehlgeschlagen: Folgefehler");
         assert!(app.page == Page::Music);
         let texts = shown(&mut app);
@@ -13156,7 +14294,7 @@ Erklärung"
                 .any(|t| t == "Aufnahme abgebrochen: Testabbruch"),
             "{texts:?}"
         );
-        // Die Aufgabenliste zeigt den Fehler ebenso und bleibt stehen.
+        // The task list also shows the error and stops.
         app.page = Page::Tasks;
         let texts = shown(&mut app);
         assert!(texts
@@ -13164,11 +14302,11 @@ Erklärung"
             .any(|t| t == "Aufnahme abgebrochen: Testabbruch"));
         app.show_recording_failure("Folgefehler");
         assert!(app.page == Page::Tasks);
-        // Auf anderen Seiten bleibt die Kopfzeile frei.
+        // On other pages, the header remains free.
         app.page = Page::History;
         let texts = shown(&mut app);
         assert!(!texts.iter().any(|t| t.starts_with("Aufnahme abgebrochen")));
-        // Von dort geht es wie bisher zu den Einstellungen.
+        // From there it goes as before to the attitudes.
         app.recording_warning = None;
         app.show_recording_failure("Fehler");
         assert!(app.page == Page::Settings);
@@ -13264,7 +14402,7 @@ Erklärung"
                 .any(|t| t == "Nicht hinzugefügt: Aufgabenliste nicht geladen"),
             "{texts:?}"
         );
-        // Nach Ablauf verschwindet die Meldung.
+        // After expiration, the message disappears.
         if let Some(notice) = &mut app.notice {
             notice.2 -= std::time::Duration::from_secs(NOTICE_SECONDS);
         }
@@ -13286,7 +14424,11 @@ Erklärung"
         app.tasks = vec![track("A"), track("B")];
         app.slot.automatic_recording = automatic_recording::Run::new(vec![track("A")]);
         app.start_automatic_recording(Some("B"));
-        assert!(app.track_status.contains(SLOT_BUSY), "{}", app.track_status);
+        assert!(
+            app.track_status.contains(slot_busy()),
+            "{}",
+            app.track_status
+        );
     }
 
     #[test]
@@ -13312,13 +14454,13 @@ Erklärung"
             "Wiedergabe wurde nicht angehalten".into(),
         );
 
-        // Der laufende Titel bleibt, wie er ist.
+        // The running track remains as it is.
         app.slot.automatic_recording = automatic_recording::Run::new(app.tasks.clone());
         app.reset_task(&track.id);
         assert!(app.task_outputs.contains_key(&track.id));
         assert!(app.track_status.contains("gerade aufgenommen"));
 
-        // Jeder andere Titel lässt sich auch während des Laufs zurücksetzen.
+        // Any other track can also be reset during the run.
         app.slot.automatic_recording = automatic_recording::Run::new(vec![failed.clone()]);
         app.task_output_notes
             .insert(track.id.clone(), "Lücke".into());
@@ -13586,7 +14728,8 @@ Erklärung"
                 received_at: None,
             }))
             .unwrap();
-        // QPC and positions from timeupdate events measured in the web player on 04.12.2026.
+        // QPC and positions from `timeupdate` events measured in the web player on
+        // 04-12-2026.
         for (position, received_at) in [(0.043, 935_309_250), (0.304, 937_919_930)] {
             app.slot
                 .track_sender
@@ -13634,8 +14777,8 @@ Erklärung"
         app.task_aborts_path = Some(path.clone());
         app.task_aborts.clear();
 
-        // Der Webplayer-Beobachter meldet „paused“ beziehungsweise
-        // „clock_mismatch“ unabhängig vom auslösenden Ereignis.
+        // The web player observer reports “paused” or “clock_mismatch” regardless of the
+        // triggering event.
         for (reason, event, duration, expected) in [
             ("paused", "pause", "10.0", "Wiedergabe angehalten"),
             (
@@ -13806,7 +14949,7 @@ Erklärung"
         }];
         app.slot.process_recording =
             Some(process_loopback::ProcessRecording::start(0, path.clone()).unwrap());
-        app.slot.process_recording_path = Some(path.clone());
+        app.slot.output_target = Some(path.clone());
         app.slot.recording_format = Some(output_folder::OutputFormat::Flac);
         let ctx = egui::Context::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -13845,7 +14988,7 @@ Erklärung"
             .slot
             .recording_status
             .contains("Keine FLAC, kein Verlauf"));
-        // Die Diagnose-WAV hat der Benutzer selbst begonnen und beendet.
+        // The diagnostic WAV has started and ended by the user himself.
         assert!(path.exists());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         assert!(!app.slot.process_diagnostic);
@@ -13949,7 +15092,7 @@ Erklärung"
             app.slot.conversion.is_none(),
             "Konvertierung antwortete nicht"
         );
-        // Die geprüfte FLAC enthält dieselben Samples; die WAV wird verworfen.
+        // The tested FLAC contains the same samples; the WAV is discarded.
         assert!(!path.exists());
         assert!(path.with_extension("flac").exists());
         assert!(app.slot.recording_status.contains("Ausgabe:"));
@@ -14021,7 +15164,7 @@ Erklärung"
         );
         assert!(path.with_extension("flac").exists());
         assert!(app.slot.recording_status.starts_with("Gespeichert:"));
-        // A ist fertig und wandert in den Verlauf.
+        // A is finished and wanders into history.
         assert_eq!(app.history.len(), history_count + 1);
         let entry = &app.history[0];
         assert_eq!(entry.title.as_deref(), Some("A"));
@@ -14138,6 +15281,10 @@ Erklärung"
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Prüft alle Teile der Aufnahme-Karte in einem Bild"
+    )]
     fn recording_card_shows_title_time_levels_and_gap_above_a_plain_row() {
         let ctx = egui::Context::default();
         let mut levels = level_view::Levels::default();
@@ -14205,7 +15352,7 @@ Erklärung"
             "AUFNAHME",
             "Titel",
             "Faithless · Album (2005)",
-            // Zeile: Titel und gedämpft Künstler, Album und Jahr.
+            // Line: Track and muted artist, album and year.
             "TitelFaithless · Album (2005)",
             "0:10 / 0:30",
             "33 % · Lücke",
@@ -14219,13 +15366,13 @@ Erklärung"
         ] {
             assert!(texts.iter().any(|shown| shown == text), "{text}: {texts:?}");
         }
-        // Die Tabelle nennt nur die Dauer, keine laufende Zeit.
+        // The table shows duration only, without elapsed time.
         assert!(
             !texts.iter().any(|shown| shown.contains("von")),
             "{texts:?}"
         );
         assert_eq!(texts.iter().filter(|shown| *shown == "0:30").count(), 2);
-        // Die Lücke ist als rote Marke gezeichnet.
+        // The gap is drawn as a red mark.
         let gap_marks = output
             .shapes
             .iter()
@@ -14234,7 +15381,7 @@ Erklärung"
                 _ => false,
             })
             .count();
-        // Breite der Fortschrittsfüllung und der ganzen Zeile.
+        // Width of the progress filling and the whole line.
         let mut fills = Vec::new();
         let mut frames = 0;
         for clipped in &output.shapes {
@@ -14263,14 +15410,14 @@ Erklärung"
         }
         discard_output(output);
         assert_eq!(gap_marks, 1);
-        // Die laufende Zeile füllt sich nicht; sie hat einen Rahmen.
+        // The running line does not fill; it has a frame.
         assert!(fills.is_empty(), "{fills:?}");
         assert_eq!(frames, 1);
-        // Laufende und andere Zeilen sind gleich hoch: nur eine Zeile Text.
+        // Running and other lines are the same height: only one line of text.
         assert!((heights[1] - heights[0]).abs() < 0.5, "{heights:?}");
     }
 
-    /// Texte der Aufgabenseite.
+    /// Texts of the task page.
     fn task_page_texts(app: &mut AudioLibraryApp) -> Vec<String> {
         let ctx = egui::Context::default();
         let output = ctx.run_ui(
@@ -14325,7 +15472,7 @@ Erklärung"
             }
             assert!(!has(&texts, "AUFNAHME"));
         }
-        // Eine Lücke und ein Abbruch sind am Zustand erkennbar.
+        // A gap and a break can be seen in the condition.
         app.slot.take.levels.add_gap(process_capture::Gap {
             start: 48_000,
             frames: 480,
@@ -14358,7 +15505,7 @@ Erklärung"
         app.update_take_cover(&ctx);
         assert!(app.recording_card().cover.is_none());
 
-        // Der Webplayer meldet das Bild erst nach dem Titelstart.
+        // The web player reports the image only after the track start.
         task_store::save_cover(&covers, "A", &jpeg).unwrap();
         app.update_take_cover(&ctx);
         assert!(app.take_cover.texture.is_none(), "nicht bei jedem Bild");
@@ -14366,19 +15513,19 @@ Erklärung"
         app.update_take_cover(&ctx);
         assert!(app.recording_card().cover.is_some());
 
-        // Nach dem Speichern verschwindet die Aufgabe samt Bilddatei.
+        // After saving, the task together with the image file disappears.
         task_store::remove_cover(&covers, "A").unwrap();
         app.take_cover.next_check = None;
         app.update_take_cover(&ctx);
         assert!(app.recording_card().cover.is_some());
 
-        // Der nächste Titel zeigt nie das Cover des vorigen.
+        // The next track never shows the cover of the previous one.
         app.slot.take.track_id = Some("B".into());
         app.update_take_cover(&ctx);
         assert!(app.recording_card().cover.is_none());
 
-        // Nach dem App-Start kommt das Bild aus der Datei; ein defektes
-        // lässt das Feld leer.
+        // After the app launch, the image comes out of the file; a defective one leaves the
+        // field empty.
         app.slot.take = take::Take {
             title: "C".into(),
             cover: Some(jpeg),
@@ -14452,7 +15599,7 @@ Erklärung"
             assert!(app.last_take.is_none());
         };
         deliver(&mut app, Err("nicht lesbar".into()));
-        assert!(app.slot.take.title.is_empty());
+        assert_eq!(app.slot.take.title, "");
         deliver(&mut app, Ok(Some(loaded("aus der Datei"))));
         assert_eq!(app.slot.take.title, "aus der Datei");
         app.slot.take = loaded("gerade aufgenommen");
@@ -14472,19 +15619,44 @@ Erklärung"
         ended.capture_started = Some(CAPTURE_START);
         let mut next = observed(&track("B"));
         next.capture_started = Some(CAPTURE_START);
-        // Der Webplayer hat den nächsten Titel schon begonnen.
+        // The web player has already started the next track.
         app.slot.previous_track_boundary = Some(ended);
         app.slot.track_boundary = Some(next);
         assert_eq!(app.slot.observed_take().unwrap().track.id, "A");
-        // Eine Diagnoseaufnahme folgt dem laufenden Titel.
+        // A diagnosis recording follows the running track.
         app.slot.take.track_id = None;
         assert_eq!(app.slot.observed_take().unwrap().track.id, "B");
-        // Beobachtungen aus einer früheren Aufnahme zählen nicht.
+        // Observations from an earlier recording do not count.
         app.slot.process_recording_started = Some(CAPTURE_START + 1);
         assert!(app.slot.observed_take().is_none());
     }
 
-    /// Aussteuerung 1000 mit Vorlauf und Stille an `holes`.
+    #[test]
+    fn report_describes_the_recorded_title_when_the_next_one_has_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+        app.slot.automatic_recording = automatic_recording::Run::new(vec![track("A")]);
+        let mut next = observed(&track("B"));
+        next.duration = 214.7;
+        next.end = None;
+        app.slot.previous_track_boundary = Some(observed(&track("A")));
+        app.slot.track_boundary = Some(next);
+        let report = app.capture_report(Some(CAPTURE_START));
+        assert_eq!(report.track_id.as_deref(), Some("A"));
+        assert_eq!(report.duration, Some(10.0));
+        assert_eq!(report.end.and_then(|end| end.received_frame), Some(528_000));
+        // Without observations for the recorded track, omit boundaries from other tracks.
+        app.slot.previous_track_boundary = None;
+        let report = app.capture_report(Some(CAPTURE_START));
+        assert_eq!(report.track_id.as_deref(), Some("A"));
+        assert!(report.start.is_none() && report.duration.is_none());
+        // Outside of a run, the running track applies.
+        app.slot.automatic_recording = None;
+        let report = app.capture_report(Some(CAPTURE_START));
+        assert_eq!(report.track_id.as_deref(), Some("B"));
+    }
+
+    /// Control 1000 with forward and quiet on `holes`.
     fn tone_with_holes(lead: usize, holes: &[process_capture::Gap]) -> Vec<u8> {
         let mut samples = vec![0_i16; lead * 2];
         samples.extend(std::iter::repeat_n(1000_i16, 96_000 * 2));
@@ -14504,7 +15676,7 @@ Erklärung"
             start: lead + at,
             frames: 960,
         };
-        // Zweite Aufnahme: dieselbe Stelle, eine andere Stelle.
+        // Second recording: same location, another location.
         for (second_at, belongs) in [(30_000, true), (60_000, false)] {
             let dir = tempfile::tempdir().unwrap();
             let ctx = egui::Context::default();
@@ -14564,13 +15736,13 @@ Erklärung"
             if belongs {
                 assert_eq!(outcomes, [gap_log::Outcome::PartOfTitle]);
             } else {
-                // Gleichförmiger Ton: Der Versatz ist nicht eindeutig.
+                // Uniform tone: The offset is not clear.
                 assert_eq!(outcomes.len(), 2);
                 assert!(outcomes
                     .iter()
                     .all(|outcome| matches!(outcome, gap_log::Outcome::Unrepaired(_))));
             }
-            // Auch bei leerer Aufgabenliste bleibt der Bericht erreichbar.
+            // Even with an empty task list, the report remains accessible.
             let texts = task_page_texts(&mut app);
             let expected = if belongs {
                 "Kein Fehler: "
@@ -14682,7 +15854,7 @@ Erklärung"
         }
     }
 
-    /// Zeichnet ein Bild des Protokolls zur Eingabezeit `time` (Sekunden).
+    /// Draws an image of the log at input time `time` (seconds).
     fn log_frame(
         ctx: &egui::Context,
         book: &mut app_log::Logbook,
@@ -14705,8 +15877,8 @@ Erklärung"
         }));
     }
 
-    /// Zeichnet das Protokoll eine Weile ab `from`; im zweiten Bild dreht
-    /// sich das Mausrad über der Liste, wenn `wheel` gesetzt ist.
+    /// Draws the log for a while from `from`; in the second image, the mouse wheel rotates
+    /// over the list when `wheel` is set.
     fn scroll_log(ctx: &egui::Context, book: &mut app_log::Logbook, from: f64, wheel: bool) {
         for frame in 0..40_u32 {
             let events = if wheel && frame == 1 {
@@ -14838,7 +16010,7 @@ Erklärung"
             (row("Aufnahme beendet"), row("Titelgrenze Start"))
         };
         let (older, newer) = render(&mut book);
-        // Die zuletzt angefügte Meldung steht oben.
+        // The last added message is at the top.
         assert!(newer.zip(older).is_some_and(|(newer, older)| newer < older));
         book.show_debug = false;
         let (older, newer) = render(&mut book);
@@ -14892,7 +16064,7 @@ Erklärung"
         }
         discard_output(output);
         let galley = galleys.first().expect("Meldung wird angezeigt");
-        // Auch der Pfad ohne Leerzeichen bricht um; nichts ragt über den Rand.
+        // The path without spaces also breaks over; nothing reaches over the edge.
         assert!(galley.rows.len() >= 3, "{} Zeilen", galley.rows.len());
         assert!(galley.size().x <= width, "Breite {}", galley.size().x);
     }
@@ -15020,8 +16192,8 @@ Erklärung"
             app_log::Area::App,
             "Neu eingetroffene Meldung",
         ));
-        // Mit einer echten Maus kommen Drücken und Loslassen in getrennten
-        // Frames an; egui setzt die Auswahl schon beim Drücken zurück.
+        // With a real mouse, pressing and letting go arrive in separate frames; egui resets
+        // the selection when pressing.
         let [press, release] = click(egui::PointerButton::Secondary)
             .into_iter()
             .partition::<Vec<_>, _>(|event| {
@@ -15072,9 +16244,8 @@ Erklärung"
             ..Default::default()
         };
         let mut frame = eframe::Frame::_new_kittest();
-        // Ohne Renderer für weitere Fenster bettet egui das Protokoll als
-        // Fenster ein; ein neues Fenster bleibt im ersten Bild unsichtbar,
-        // solange egui seine Größe misst.
+        // Without renderers for more windows, egui embeds the log as a window; a new window
+        // remains invisible in the first image as long as egui measures its size.
         let mut texts = Vec::new();
         for _ in 0..2 {
             let output = ctx.run_ui(input.clone(), |ui| {
@@ -15163,7 +16334,7 @@ Erklärung"
             id: id.into(),
             title: format!("Titel {id}"),
         };
-        // Die Aufgabenliste selbst wird hier nicht gespeichert.
+        // The task list itself is not stored here.
         app.tasks = vec![track("A1"), track("B2")];
         app.remember_durations([
             ("A1".to_owned(), 300.0),
@@ -15180,9 +16351,9 @@ Erklärung"
 
     #[test]
     fn task_row_diagnosis_stays_inside_the_row() {
-        // Wie in der Aufgabenliste: Häkchen und Knöpfe stehen links in einer
-        // waagerechten Zeile, die Aufgabenzeile füllt den Rest. Der
-        // Abbruchgrund steht rechts in derselben Zeile.
+        // As in the task list: checkmarks and buttons are on the left in a horizontal line,
+        // the task row fills the rest. The reason for discontinuation is on the right of the
+        // same line.
         let ctx = egui::Context::default();
         AudioLibraryApp::configure_style(&ctx);
         let input = egui::RawInput {
@@ -15208,7 +16379,7 @@ Erklärung"
                         (Some(300.0), None),
                         None,
                         None,
-                        Some(("Vom Benutzer abgebrochen", "Einzelheiten".into())),
+                        Some(("Vom Benutzer abgebrochen", "Einzelheiten")),
                     )
                     .rect;
                     assert!(row.right() <= right + 1.0, "{row:?} rechts von {right}");
@@ -15235,7 +16406,7 @@ Erklärung"
         }));
     }
 
-    /// Mono-WAV mit `samples` unter einem temporären Namen, Ziel `destination`.
+    /// Mono WAV with `samples` under a temporary name, Target `destination`.
     fn sealed_mono(destination: &std::path::Path, samples: &[i16]) -> process_capture::SealedWav {
         let mut writer = hound::WavWriter::create(
             destination,
@@ -15265,7 +16436,7 @@ Erklärung"
         }
     }
 
-    /// Wartet auf das Ergebnis des Ausgabe-Arbeiters.
+    /// Wait for the output worker’s result.
     fn output_result(app: &mut AudioLibraryApp) -> Result<OutputDone, String> {
         app.slot
             .conversion
@@ -15290,14 +16461,14 @@ Erklärung"
         let output = output.summary;
         assert_eq!(output.info.path, wav_path.with_extension("flac"));
         assert!(history_store::Entry::from_summary(&output).is_ok());
-        // Nach bestandener Prüfung bleibt nur die FLAC; die WAV war
-        // Zwischenstufe.
+        // After passing the examination, only the FLAC remains; the WAV was an intermediate
+        // stage.
         assert!(!wav_path.exists());
         assert!(!temp.exists());
         let flac = std::fs::read(&output.info.path).unwrap();
 
-        // Ein zweiter Lauf mit demselben Ziel überschreibt die FLAC nicht;
-        // ohne gültige FLAC wird seine Aufnahme als WAV gespeichert.
+        // A second run with the same target does not overwrite the FLAC; without a valid
+        // FLAC, its recording is stored as WAV.
         let other = directory.path().join("other.wav");
         let wav = sealed_mono(&other, &[999]);
         let temp = wav.temp_path().to_path_buf();
@@ -15315,8 +16486,7 @@ Erklärung"
         assert_eq!(std::fs::read(&output.info.path).unwrap(), flac);
         assert!(!temp.exists());
 
-        // Ein dritter Lauf überschreibt auch die gespeicherte WAV nicht; seine
-        // Aufnahme wird entfernt.
+        // A third run also does not overwrite the stored WAV; its recording is removed.
         let third = directory.path().join("third.wav");
         let wav = sealed_mono(&third, &[7]);
         let temp = wav.temp_path().to_path_buf();
@@ -15339,7 +16509,7 @@ Erklärung"
         let ctx = egui::Context::default();
         let samples = [11_i16, 22, 33, 44, 55];
 
-        // Ungültiger Bereich: keine FLAC, die vollständige WAV wird gespeichert.
+        // Invalid area: no FLAC, the full WAV is stored.
         let invalid = directory.path().join("invalid.wav");
         let wav = sealed_mono(&invalid, &samples);
         let original = std::fs::read(wav.temp_path()).unwrap();

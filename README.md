@@ -239,12 +239,19 @@ audio as WAV or FLAC.
   changed. The release year is shown in the task list and the
   history; it is written as `DATE` (FLAC, Ogg), `ICRD` (WAV), `TYER`
   (ID3v2.3) and `©day` (M4A). Finished files are not changed afterwards. The conversion page
-  carries these tags over from the source file: ID3v2.3 at the start of MP3 (the frames the Windows encoder
+  carries title, artist, album, year, track, genre, comment and the cover
+  (JPEG or PNG) over from the source file: ID3v2.3 at the start of MP3 (the frames the Windows encoder
   writes itself, such as gapless information, are kept), iTunes items in
   `moov/udta/meta/ilst` for M4A, comments for Ogg Opus and Ogg Vorbis
   (cover as `METADATA_BLOCK_PICTURE`), and the same blocks and chunks as
-  above for FLAC and WAV. Tags are written before the check that reads the
-  output back.
+  above for FLAC and WAV (WAV keeps the track only in the `id3 ` chunk).
+  After writing, the fields are read back from the output and compared;
+  only then does the file get its final name. A file whose tags cannot be
+  read, or whose values the target cannot hold without loss (a year other
+  than four digits for MP3 and WAV, a track other than "n" or "n/total"
+  for MP3, WAV and M4A), is not converted and shows the reason. Other
+  fields of the source, such as ISRC or further pictures, are not carried
+  over.
 - **Subfolders:** Settings → "Unterordner" offers "pro Tag" (one folder per
   recording day, e.g. `06-12-2026`, local time, DD-MM-YYYY) and "pro Playlist/Album" (one
   folder per playlist or album the track was queued from); both together give
@@ -291,11 +298,14 @@ audio as WAV or FLAC.
   If the writing queue fills, audio packets are retained in a bounded
   backlog; sustained overload beyond that limit stops capture. Cancelled,
   incomplete, empty or silence-only recordings and other capture failures
-  are errors, and the temporary file is removed. Only after a crash can a
-  `.part` file remain. A diagnostic recording started by the user is saved
+  are errors, and the temporary file is removed. When the app is closed
+  during a recording, it waits up to 3 s for the capture thread so that
+  this file is removed as well. Only after a crash can a `.part` file
+  remain. A diagnostic recording started by the user is saved
   as WAV for inspection.
-- **Output:** WAV or FLAC in a selectable folder. FLAC is compared with the
-  WAV sample by sample after encoding; if it passes, only the FLAC is kept
+- **Output:** WAV or FLAC in a selectable folder. FLAC files carry the MD5
+  checksum of their audio in the stream header. FLAC is compared with the
+  WAV sample by sample and by that checksum after encoding; if it passes, only the FLAC is kept
   and the intermediate WAV is removed. If the FLAC fails, the recording is
   saved as WAV instead.
 - **Conversion:** The conversion page lists the WAV and FLAC files in the
@@ -305,13 +315,94 @@ audio as WAV or FLAC.
   Each result is written to a temporary file, decoded again, and checked for
   length and signal (WAV and FLAC sample by sample) before it receives its
   final name. Existing files are never overwritten; a free name such as
-  `Title (2).mp3` is chosen instead. Progress is shown overall, for the
+  `Title (2).mp3` is chosen instead. Paths longer than 260 characters work for
+  recordings and for Opus, Vorbis, FLAC and WAV. Windows Media Foundation,
+  which writes MP3 and M4A, opens at most 259 characters; longer paths are
+  rejected before converting, with a message. Progress is shown overall, for the
   current file, and per file in percent, and a running conversion can be
   cancelled. Afterwards the app asks whether to keep or delete the
   originals. MP3 output starts with about 14 ms of encoder silence, AAC
   may be slightly longer than the source, and Opus requires 48 kHz sources.
   FLAC is created from 16-bit WAV only. Converting is disabled while a
   recording is running.
+- **Tag editor:** The "Tag-Editor" page lists, on the left, every WAV,
+  FLAC, MP3, M4A, Opus and Ogg Vorbis file in the output folder and its
+  subfolders (up to eight levels, links are not followed, temporary files
+  are left out), with a search field; the list is read again each time the
+  page is opened and with "Aktualisieren". Clicking a file opens it on the
+  right. "Datei öffnen …" shows the file dialog in the output folder set in
+  the settings; drag and drop works as well. The editor changes title,
+  artist, album, year (four digits), track ("n" or "n/total"), genre,
+  comment and the cover (JPEG or PNG). Only changed fields are written;
+  other tags, other embedded pictures and the audio data stay as they are.
+  Fields are stored as `LIST/INFO` and `id3 ` in WAV, Vorbis comments and
+  `PICTURE` in FLAC, ID3v2.3/2.4 in MP3 (the version already in the file),
+  `moov/udta/meta/ilst` in M4A, and Vorbis comments with
+  `METADATA_BLOCK_PICTURE` in Ogg. Saving is the only place where the app
+  changes an existing file: the new version is written as
+  `<name>.tags.part` in the same folder, flushed, and checked (every copied
+  range byte for byte, Ogg audio pages apart from page number and CRC,
+  M4A data offsets, and the fields read back) before it replaces the
+  original. On any error the original is left unchanged and the part file
+  is removed. A file that changed since it was opened is not saved. History
+  entries for the same file take over title, artist, album, year and
+  cover. Saving also works while a recording runs. Measured on 12-12-2026
+  with the app's own process capture (`app/src/tag_editor/recording_tests.rs`):
+  a 20-second tone recorded alone and while the editor saved a 37 MB FLAC
+  file 471 times showed no gap, no dropout and the same length in both
+  cases, longest read 14.6 ms in both.
+  The open file can be played in the editor: play/pause, a position
+  slider and volume. Playback runs on the default output device through
+  WASAPI (shared mode, 32-bit float, the audio engine converts rate and
+  channels); WAV, FLAC, Vorbis and Opus are decoded by the same libraries
+  as for conversion, MP3 and M4A by Media Foundation. Only mono and stereo
+  files are played. Playback stops when another file is opened, before
+  saving (the player keeps the file open) and when another page is shown,
+  and it is disabled during a recording, because the output device is muted
+  then. The recording captures only the web view's process tree, so the
+  editor's playback never ends up in a recording.
+  With "Beim Speichern umbenennen" the file is renamed after saving to
+  "Titel - Künstler" with its extension, in the same folder; the line above
+  the buttons shows the new name. The characters `\ / : * ? " < > |` and
+  control characters become `_`. A name in use gets " (2)", " (3)" and so
+  on; the rename never replaces an existing file. While a recording is
+  captured or converted, the names it will be saved under (`.wav` and
+  `.flac`) count as taken. Saving is possible for the
+  rename alone. History entries of the file point to the new name
+  afterwards.
+  "Online suchen …" searches [MusicBrainz](https://musicbrainz.org) by the
+  title and artist in the form (both can be changed before searching) and
+  lists each match with title, artist, album, year, track and score. The
+  search only runs on that button; it sends title and artist to
+  musicbrainz.org with the user agent `openAudioLibrary/<version>
+  ( contributors@github.com )`. Clicking a match loads its genre and cover
+  and shows them next to the list, so the cover can be checked before it is
+  taken over. "Übernehmen" puts every value of the selected match
+  into the form: title, artist, album, year, track ("n/total" on the
+  release), the genre with the most votes (taken from the recording,
+  release, release group or artist, whichever has genres first; ties go
+  alphabetically), and the 500-pixel front cover from the
+  [Cover Art Archive](https://coverartarchive.org) (release, otherwise
+  release group). The comment is kept. Nothing is written until "Speichern";
+  "Änderungen verwerfen" restores the file's values. Requests to MusicBrainz
+  are at least one second apart, as the service requires; when it answers
+  "busy" (HTTP 503, measured even with five seconds between requests) the
+  app asks again after one second, three attempts in all; if the server
+  asks for a longer pause (`Retry-After`), it does not ask again. Measured
+  in the app log on 12-12-2026: with pauses of up to 10 seconds MusicBrainz
+  still refused four of five searches after 34 seconds. Below the hits the
+  dialog lists every step of the latest search or download ("Ablauf":
+  request, busy server, switch to iTunes, genre, cover, result or error).
+  If genre and cover could not be loaded, or the match has no cover,
+  "Erneut versuchen" / "Cover erneut laden" in the preview asks again
+  without a new search. If the search still fails, the app searches the
+  [iTunes Search API](https://performance-partners.apple.com/search-api)
+  instead and says so above the list; title and artist then go to
+  itunes.apple.com. iTunes matches bring title, artist, album, year, track,
+  genre and a 500-pixel cover from Apple's image server (`*.mzstatic.com`).
+  Requests to iTunes are at least three seconds apart (Apple names about
+  20 per minute). Requests go through Windows (WinHTTP), so the
+  system proxy settings apply.
 - **History:** Searchable list of completed recordings, newest first,
   grouped by day ("Samstag, 06-12-2026", today as "Heute"). Each entry
   shows the start time of the job (HH:MM:SS; older entries only know the
@@ -339,6 +430,16 @@ audio as WAV or FLAC.
   is running asks first: keep running, quit once finished (recordings are
   stopped and saved, conversions run to the end), or quit immediately
   (incomplete files remain).
+- **Language:** The interface is available in German and English. Settings →
+  "Sprache/Language" switches it immediately; the choice is stored in
+  `language.txt`. Without a stored choice, the app starts in German when the
+  Windows display language is German (`GetUserDefaultUILanguage`, primary
+  language `LANG_GERMAN`) and in English otherwise. The language covers all
+  labels, buttons, status and error messages, the buttons and notes the app
+  shows inside the web player, and the names of new files: log files are
+  called `Log DD-MM-YYYY HH-MM-SS.log` in English, and manual recordings
+  `Web-player-recording-….wav`. Recordings of queued tracks are named after the
+  track in both languages.
 
 ## Limitations
 
@@ -354,8 +455,7 @@ audio as WAV or FLAC.
 - In a measurement with test pages, a media element in a hidden WebView2
   (`IsVisible = false`) did not begin playing after navigating to a new
   document, while a parked WebView2 (child window outside the client area,
-  `IsVisible` on) did, also with the window minimized
-  (`investigation.cany/investigation/handoff-archiv-bis-07-12-2026.md`). Whether the service's
+  `IsVisible` on) did, also with the window minimized. Whether the service's
   player behaves the same when parked is not verified.
 - Muting the web player (WebView2 `IsMuted`) or setting its audio session to
   volume 0 also silenced the process recording. Muting the whole output
@@ -364,6 +464,19 @@ audio as WAV or FLAC.
   not tested, and silence was not measured acoustically.
 - Track recognition depends on the structure of the web player pages and has
   not been tested on every view.
+- The tag editor does not edit ID3 tags with unsynchronisation, an
+  extended header or a footer, ID3v2.2, fragmented MP4 files, MP4 files
+  whose offset tables would no longer fit, or Ogg files with more than one
+  stream. It neither reads nor changes an ID3v1 block at the end of an MP3
+  or the `IPRT` entry in which ffmpeg stores the track number in WAV
+  `LIST/INFO`. A numeric M4A genre (`gnre`) is not shown; a new genre
+  replaces it.
+- Log entries and the labels of the recording reports are written in German;
+  messages that are also shown on screen are logged in the language they were
+  shown in. Texts that were stored before a language switch, such as abort
+  reasons in the task list, keep the language they were written in. The
+  browsing view and the hidden details view take the language they were
+  opened with; a switch applies to them when they open the next time.
 
 Whether and for what purposes recording is permitted depends on the service's
 terms of use and applicable law. Users are responsible for checking this.
@@ -460,21 +573,24 @@ All data is stored locally under `%LOCALAPPDATA%\AudioLibrary`:
 - `output-mute.txt`: present only while the app has muted the output device
   (previous mute state and device ID); removed when the state is restored.
 - `instance.lock`: lock preventing a second instance
+- `language.txt`: interface language (`de` or `en`)
 
 The log window keeps up to 5000 messages in memory. In addition, every app
-start writes a new file `Protokoll DD-MM-YYYY HH-MM-SS.log` (local time,
+start writes a new file `Protokoll DD-MM-YYYY HH-MM-SS.log`, or
+`Log DD-MM-YYYY HH-MM-SS.log` in English (local time,
 INFO, WARN and DEBUG) to the log folder; messages from before the file was opened
 are written first. The log folder is set in Settings → "Protokoll"; by
 default it is `log` in the output folder (marked "Vorgabe"), and
 "Zurücksetzen" returns to that default. Changing the log folder, or the output folder while the default
 applies, closes the current file and starts a new one in the new folder
-immediately. Only the five newest log files per folder are kept; older ones
+immediately. Only the five newest log files per folder are kept, counting both
+names together; older ones
 are removed, other files in the folder are never touched. The chosen folder
 is stored in `log-folder.txt`.
 
 ## Project structure
 
-- `app/src/main.rs`, `app/src/app.rs`: window, views, and controls
+- `app/src/main.rs`: window, views, and controls
 - `app/src/tracks.rs`, `app/src/webplayer_tracks.js`: web player integration
   and track recognition
 - `app/src/browse_view.rs`: second, silent view for browsing while recording
@@ -492,10 +608,20 @@ is stored in `log-folder.txt`.
   leading silence and the per-recording report
 - `app/src/output_mute.rs`: muting the output device during recordings
 - `app/src/audio_tags.rs`: tags in recorded and converted audio files
+- `app/src/tag_editor/`: tag editor page, reading and rewriting tags per
+  format, checking the result, and the online search
+  (`online.rs`, `online_view.rs`) and renaming (`rename.rs`);
+  `app/src/playback/`: player of the tag editor (decoders, Media Foundation,
+  WASAPI output); `app/src/file_dialog.rs`: file dialog;
+  `app/src/https.rs`: HTTPS requests through WinHTTP
+- `app/tests/tag_editor/`: test files written by ffmpeg and recorded
+  MusicBrainz and iTunes answers (see the README there)
 - `app/src/task_store.rs`, `app/src/history_store.rs`: storage
 - `app/src/history_covers.rs`: covers in the history and the task list
 - `app/src/app_log.rs`, `app/src/log_file.rs`: logging and log files
 - `app/src/single_instance.rs`: single-instance lock
+- `app/src/i18n.rs`: interface language, the `tr!`/`trf!` text macros and the
+  stored setting
 - `app/tests/`: JavaScript tests for the web player script
 - `tools/wav-bounds/`: separate analysis tool (see below)
 

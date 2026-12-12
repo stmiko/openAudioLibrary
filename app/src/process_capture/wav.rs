@@ -1,4 +1,4 @@
-//! 16-Bit-PCM-WAV in eine temporäre Datei; veröffentlicht ohne zu überschreiben.
+//! 16-bit PCM-WAV into a temporary file; published without overwriting.
 
 #![forbid(unsafe_code)]
 
@@ -8,16 +8,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::levels::{LevelFeed, Meter};
+use crate::{tr, trf};
 
-/// Kanäle jeder Aufnahme.
+/// Channels of each recording.
 pub const CHANNELS: u16 = 2;
-/// Abtastrate jeder Aufnahme in Hz.
+/// sampling rate of each recording in Hz.
 pub const SAMPLE_RATE: u32 = 48_000;
 const HEADER_BYTES: u32 = 44;
-/// Größte Datenlänge, die in die 32-Bit-Felder des RIFF-Kopfs passt.
+/// Largest data length that fits into the 32-bit fields of the RIFF header.
 const MAX_DATA_BYTES: u64 = (u32::MAX - HEADER_BYTES) as u64;
 
-/// 44-Byte-Kopf einer 16-Bit-PCM-WAV mit `data_bytes` Bytes Abtastwerten.
+/// 44-byte header of a 16-bit PCM WAV with `data_bytes` bytes of samples.
 pub fn header(data_bytes: u32) -> [u8; HEADER_BYTES as usize] {
     let align = CHANNELS * 2;
     let mut h = [0u8; HEADER_BYTES as usize];
@@ -36,24 +37,25 @@ pub fn header(data_bytes: u32) -> [u8; HEADER_BYTES as usize] {
     h
 }
 
-/// Entstehende Aufnahme in einer temporären Datei neben dem Ziel.
+/// Emerging recording in a temporary file next to the target.
 pub struct WavFile {
     sink: BufWriter<File>,
     temp: PathBuf,
     destination: PathBuf,
     data_bytes: u64,
-    /// Misst die Pegel alles Geschriebenen für die Anzeige.
+    /// Measures the signal level of everything written for the display.
     meter: Option<Meter>,
 }
 
 impl WavFile {
-    /// Legt die temporäre Datei an.
+    /// Create the temporary file.
     ///
     /// # Errors
     ///
-    /// Das Ziel existiert schon, der Pfad hat keinen Dateinamen oder die
-    /// Datei lässt sich nicht anlegen.
+    /// The destination already exists, the path does not have a filename or the file cannot
+    /// be created.
     pub fn create(destination: &Path) -> io::Result<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
         if destination.symlink_metadata().is_ok() {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists));
         }
@@ -61,7 +63,6 @@ impl WavFile {
             .file_name()
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
             .to_os_string();
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
         name.push(format!(
             ".{}-{}.part",
             std::process::id(),
@@ -83,27 +84,27 @@ impl WavFile {
         Ok(wav)
     }
 
-    /// Meldet ab jetzt die Pegel alles Geschriebenen, auch der Stille für
-    /// Lücken, in Blöcken an `feed`.
+    /// From now on, report the signal levels of everything written, including the silence
+    /// for gaps, in blocks to `feed`.
     pub fn measure(&mut self, feed: LevelFeed) {
         self.meter = Some(Meter::new(feed));
     }
 
-    /// Pfad der temporären Datei.
+    /// Path of the temporary file.
     pub fn temp_path(&self) -> &Path {
         &self.temp
     }
 
-    /// Bisher geschriebene Frames.
+    /// Previously written frames.
     pub fn frames(&self) -> u64 {
         self.data_bytes / u64::from(CHANNELS * 2)
     }
 
-    /// Schreibt verschachtelte Stereo-Samples.
+    /// Writes nested stereo samples.
     ///
     /// # Errors
     ///
-    /// Ungerade Anzahl Samples, Überschreiten der 4-GiB-Grenze, Schreibfehler.
+    /// Odd number of samples, exceeding the 4-GiB limit, spelling error.
     pub fn write(&mut self, samples: &[i16]) -> io::Result<()> {
         if !samples.len().is_multiple_of(usize::from(CHANNELS)) {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -123,42 +124,45 @@ impl WavFile {
         Ok(())
     }
 
-    /// Schreibt `frames` Stereo-Nullframes in Blöcken.
+    /// Writes `frames` stereo zero frames in blocks.
     ///
     /// # Errors
     ///
-    /// Wie [`WavFile::write`].
+    /// Like [`WavFile::write`].
     pub fn write_zeros(&mut self, frames: u64) -> io::Result<()> {
-        const BLOCK: u64 = 4096;
-        let zeros = [0i16; BLOCK as usize * CHANNELS as usize];
+        const BLOCK_FRAMES: usize = 4096;
+        let zeros = [0i16; BLOCK_FRAMES * CHANNELS as usize];
         let mut left = frames;
         while left > 0 {
-            let now = left.min(BLOCK);
-            self.write(&zeros[..now as usize * usize::from(CHANNELS)])?;
-            left -= now;
+            let now = usize::try_from(left).map_or(BLOCK_FRAMES, |left| left.min(BLOCK_FRAMES));
+            let block = zeros.get(..now * usize::from(CHANNELS)).unwrap_or(&zeros);
+            self.write(block)?;
+            left -= now as u64;
         }
         Ok(())
     }
 
-    /// Trägt die Längen ein und sichert die temporäre Datei.
+    /// Carries the lengths and backs up the temporary file.
     fn seal(&mut self) -> io::Result<()> {
         self.sink.flush()?;
         let file = self.sink.get_mut();
         file.seek(SeekFrom::Start(0))?;
-        // `write` hält `data_bytes` unter `MAX_DATA_BYTES`, der Wert passt.
-        let data_bytes = u32::try_from(self.data_bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::FileTooLarge, "WAV-Grenze überschritten"))?;
+        // `write` keeps `data_bytes` below `MAX_DATA_BYTES`, the value fits.
+        let data_bytes = u32::try_from(self.data_bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                tr!("WAV-Grenze überschritten", "WAV limit exceeded"),
+            )
+        })?;
         file.write_all(&header(data_bytes))?;
         file.sync_all()
     }
 
-    /// Schließt die temporäre Datei ab, ohne sie zu veröffentlichen. Scheitert
-    /// das, wird sie entfernt.
+    /// Completes the temporary file without publishing it. If it fails, it will be removed.
     ///
     /// # Errors
     ///
-    /// Schreibfehler beim Abschluss; ein zusätzlicher Fehler beim Entfernen
-    /// steht in derselben Meldung.
+    /// Writing error on completion; an additional error on removal is in the same message.
     pub fn finish(mut self) -> io::Result<SealedWav> {
         if let Err(error) = self.seal() {
             return Err(with_removal(error, self.discard()));
@@ -175,11 +179,11 @@ impl WavFile {
         Ok(SealedWav::new(temp, destination, frames))
     }
 
-    /// Schließt und entfernt die temporäre Datei.
+    /// Closes and removes the temporary file.
     ///
     /// # Errors
     ///
-    /// Fehler beim Entfernen.
+    /// Error in removal.
     pub fn discard(self) -> io::Result<()> {
         let (file, _unwritten) = self.sink.into_parts();
         drop(file);
@@ -192,17 +196,19 @@ fn with_removal(error: io::Error, removal: io::Result<()>) -> io::Error {
         Ok(()) => error,
         Err(removal) => io::Error::new(
             error.kind(),
-            format!("{error}; Teildatei konnte nicht entfernt werden: {removal}"),
+            trf!(
+                "{error}; Teildatei konnte nicht entfernt werden: {removal}",
+                "{error}; partial file could not be removed: {removal}"
+            ),
         ),
     }
 }
 
-/// Fertig geschriebene, gesicherte Aufnahme unter ihrem temporären Namen.
+/// Finished written, secured recording under their temporary name.
 ///
-/// Sie bekommt ihren Zielnamen nur über [`SealedWav::publish`]. Wird sie
-/// weder veröffentlicht noch verworfen, entfernt `Drop` die Datei; so bleibt
-/// eine abgebrochene Aufnahme nie unter dem Zielnamen liegen. Nach einem
-/// Absturz bleibt sie als `.part`-Datei erkennbar.
+/// It gets its target name only over [`SealedWav::publish`]. If it is neither published nor
+/// discarded, `Drop` removes the file; the aborted recording never falls below the target
+/// name. After a crash, it remains recognizable as an `.part` file.
 #[derive(Debug)]
 pub struct SealedWav {
     temp: PathBuf,
@@ -212,8 +218,7 @@ pub struct SealedWav {
 }
 
 impl SealedWav {
-    /// Übernimmt eine vollständig geschriebene temporäre WAV-Datei, die unter
-    /// `destination` veröffentlicht werden soll.
+    /// Takes over a fully written temporary WAV file to be published under `destination`.
     pub fn new(temp: PathBuf, destination: PathBuf, frames: u64) -> Self {
         SealedWav {
             temp,
@@ -223,35 +228,34 @@ impl SealedWav {
         }
     }
 
-    /// Pfad der temporären Datei. Zuschnitt und Tags arbeiten hier, nie am
-    /// Zielnamen.
+    /// Path of the temporary file. Cutting and tags work here, never on the target name.
     pub fn temp_path(&self) -> &Path {
         &self.temp
     }
 
-    /// Zielname nach der Veröffentlichung.
+    /// Target name after publication.
     pub fn destination(&self) -> &Path {
         &self.destination
     }
 
-    /// Ändert den Zielnamen vor der Veröffentlichung. Auch der neue Name
-    /// ersetzt beim Veröffentlichen keine vorhandene Datei.
+    /// Changes the target name before publication. Even the new name does not replace an
+    /// existing file when it is published.
     pub fn retarget(&mut self, destination: PathBuf) {
         self.destination = destination;
     }
 
-    /// Länge in Frames beim Abschluss der Aufnahme.
+    /// Length in frames when the recording is completed.
     pub fn frames(&self) -> u64 {
         self.frames
     }
 
-    /// Gibt der Datei ihren Zielnamen, ohne eine vorhandene Datei zu
-    /// ersetzen. Scheitert das, wird die temporäre Datei entfernt.
+    /// Gives the file its target name without replacing an existing file. If this fails, the
+    /// temporary file is removed.
     ///
     /// # Errors
     ///
-    /// Das Ziel existiert schon oder das Umbenennen scheitert; ein
-    /// zusätzlicher Fehler beim Entfernen steht in derselben Meldung.
+    /// The target already exists or the renaming fails; an additional error in the removal
+    /// is in the same message.
     pub fn publish(mut self) -> io::Result<PathBuf> {
         self.settled = true;
         match crate::safe_fs::publish_no_replace(&self.temp, &self.destination) {
@@ -260,11 +264,11 @@ impl SealedWav {
         }
     }
 
-    /// Entfernt die temporäre Datei.
+    /// Removes the temporary file.
     ///
     /// # Errors
     ///
-    /// Fehler beim Entfernen.
+    /// Error in removal.
     pub fn discard(mut self) -> io::Result<()> {
         self.settled = true;
         std::fs::remove_file(&self.temp)

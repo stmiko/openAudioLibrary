@@ -1,11 +1,9 @@
-//! Zweite Webansicht zum Stöbern, während der Webplayer aufnimmt.
+//! Second web view to browse while the web player is recording.
 //!
-//! Sie nutzt dieselbe WebView2-Umgebung und damit dieselbe Anmeldung. Ihr Ton
-//! gehört deshalb zum aufgenommenen Prozessbaum: Die Ansicht ist stumm, und
-//! ihr Seitenskript lässt keine Wiedergabe zu. Gemessen am 11-12-2026
-//! (`investigation.cany/investigation/browse-view-proof`): Ein Ton aus der
-//! stummen Ansicht fehlt in der Aufnahme, und die Aufnahme der ersten Ansicht
-//! bleibt ohne Lücke.
+//! Both views share the `WebView2` environment and login, so this view belongs to the
+//! captured process tree. Mute it and block playback in the page script. On 2026-12-11
+//! (`investigation.cany/investigation/browse-view-proof`), the muted view's test tone was
+//! absent from the recording and the first view continued without gaps.
 
 use std::sync::mpsc::Sender;
 
@@ -15,14 +13,17 @@ use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
 
 use crate::app_log;
 use crate::tracks::{self, Message};
+use crate::trf;
 
+/// Home page of the web player. Only addresses underneath are taken over as starting
+/// address.
 pub const HOME: &str = "https://music.amazon.de/";
 
-/// Kennung für `webplayer_tracks.js`; muss vor diesem Skript laufen.
+/// Identifier for `webplayer_tracks.js`; must run before this script.
 pub const BROWSE_ONLY: &str = "window.__audioLibraryBrowseOnly = true;";
 
-/// Adresse, mit der die Ansicht beginnt: die zuletzt gezeigte Seite des
-/// Webplayers. Parameter entfallen, denn `do=play` würde einen Titel starten.
+/// Address with which the view begins: the last page of the web player shown. Parameters are
+/// eliminated because `do=play` would start a track.
 pub fn start_address(current: Option<&str>) -> String {
     current
         .filter(|url| url.starts_with(HOME))
@@ -31,8 +32,7 @@ pub fn start_address(current: Option<&str>) -> String {
         .to_owned()
 }
 
-/// Wahr für Meldungen zum Vormerken. Alles andere beschreibt die Wiedergabe
-/// und darf die laufende Aufnahme nicht beeinflussen.
+/// Only queue requests may change the task list. Other messages describe playback.
 fn relevant(message: &Message) -> bool {
     matches!(
         message,
@@ -44,8 +44,7 @@ fn relevant(message: &Message) -> bool {
     )
 }
 
-/// Öffnet die Ansicht. Lässt sie sich nicht stummschalten, wird sie wieder
-/// geschlossen.
+/// Opens the view. If it cannot be muted, it will be closed again.
 pub fn open(
     frame: &eframe::Frame,
     context: &mut wry::WebContext,
@@ -60,6 +59,7 @@ pub fn open(
         .with_url(url)
         .with_bounds(bounds)
         .with_initialization_script(BROWSE_ONLY)
+        .with_initialization_script(crate::i18n::webplayer_script())
         .with_initialization_script(include_str!("webplayer_tracks.js"))
         .with_ipc_handler(move |request| {
             if !tracks::from_webplayer(request.uri().scheme_str(), request.uri().host()) {
@@ -75,14 +75,20 @@ pub fn open(
         })
         .build_as_child(frame)
         .map_err(|error| error.to_string())?;
-    mute(&view).map_err(|error| format!("Stummschalten fehlgeschlagen: {error}"))?;
+    mute(&view).map_err(|error| {
+        trf!(
+            "Stummschalten fehlgeschlagen: {error}",
+            "Muting failed: {error}"
+        )
+    })?;
     app_log::info(app_log::Area::Webplayer, "Ansicht zum Stöbern geöffnet");
     Ok(view)
 }
 
+/// Mute this view on the thread that created it.
 pub fn mute(view: &wry::WebView) -> windows_webview::core::Result<()> {
     let core: ICoreWebView2_8 = view.webview().cast()?;
-    // SAFETY: Aufruf auf dem Thread, der die Webansicht erzeugt hat.
+    // SAFETY: Call on the thread that created the web view.
     unsafe { core.SetIsMuted(true) }
 }
 

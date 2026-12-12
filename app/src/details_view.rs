@@ -1,10 +1,8 @@
-//! Liest fehlende Angaben zu vorgemerkten Titeln von deren Titelseite.
+//! Read missing information about queued tracks from their track page.
 //!
-//! Nicht jeder Weg in die Liste nennt Künstler, Album, Jahr und Cover: Die
-//! Kacheln der Suche zeigen nur den Künstler. Die Titelseite `/tracks/<ID>`
-//! nennt alles (gemessen am 11-12-2026). Eine eigene Webansicht lädt sie
-//! außerhalb des Fensters, stumm und mit gesperrter Wiedergabe, einen Titel
-//! nach dem anderen.
+//! Search tiles show only the artist. The track page `/tracks/<ID>` supplies the artist,
+//! album, year and cover (verified on 2026-12-11). A separate muted offscreen view loads one
+//! page at a time with playback blocked.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
@@ -15,16 +13,16 @@ use wry::WebViewBuilderExtWindows;
 
 use crate::browse_view;
 use crate::tracks::{self, Message};
+use crate::trf;
 
-/// Kennung für `webplayer_tracks.js`; muss vor diesem Skript laufen.
+/// Identifier for `webplayer_tracks.js`; must run before this script.
 const LOOKUP: &str = "window.__audioLibraryLookup = true;";
-/// Versuche je Titel, danach bleibt er, wie er ist.
+/// Try each track, then he stays as he is.
 const ATTEMPTS: u8 = 2;
-/// Das Skript meldet sich spätestens nach 20 s; danach zählt der Versuch als
-/// gescheitert.
+/// The script reports at the latest after 20 s; after that, the attempt counts as a failure.
 const TIMEOUT: Duration = Duration::from_secs(40);
 
-/// Was noch zu lesen ist. Die Ansicht selbst gehört dem Aufrufer.
+/// What else is to be read. The view itself belongs to the caller.
 #[derive(Default)]
 pub struct Queue {
     current: Option<(String, Instant)>,
@@ -33,9 +31,9 @@ pub struct Queue {
 }
 
 impl Queue {
-    /// Nächster Titel aus `ids`, zu dem `missing` noch etwas vermisst; `None`,
-    /// solange einer gelesen wird. Vollständige Titel werden nur einmal
-    /// geprüft, denn `missing` liest das Cover von der Platte.
+    /// Next track from `ids`, to which `missing` still misses something; `None`, as long as
+    /// one is read. Full tracks are only checked once, because `missing` reads the cover
+    /// from the record.
     pub fn next<'a>(
         &mut self,
         ids: impl Iterator<Item = &'a str>,
@@ -61,7 +59,7 @@ impl Queue {
         None
     }
 
-    /// Die Seite zu `id` hat geantwortet; wahr, wenn darauf gewartet wurde.
+    /// The page to `id` responded; true if it was waited for.
     pub fn answered(&mut self, id: &str) -> bool {
         let expected = self.current.as_ref().is_some_and(|(wait, _)| wait == id);
         if expected {
@@ -70,7 +68,7 @@ impl Queue {
         expected
     }
 
-    /// Titel, dessen Seite zu lange nicht geantwortet hat.
+    /// Track whose page has not responded for too long.
     pub fn expired(&mut self, now: Instant) -> Option<String> {
         let since = self.current.as_ref()?.1;
         if now.saturating_duration_since(since) < TIMEOUT {
@@ -79,11 +77,12 @@ impl Queue {
         self.current.take().map(|(id, _)| id)
     }
 
+    /// `true` as long as you wait for the response of a detail page.
     pub fn waiting(&self) -> bool {
         self.current.is_some()
     }
 
-    /// Entfernte Titel werden beim nächsten Vormerken neu geprüft.
+    /// Check removed tracks again the next time they are queued.
     pub fn forget(&mut self, ids: &[String]) {
         for id in ids {
             self.attempts.remove(id);
@@ -99,12 +98,12 @@ impl Queue {
     }
 }
 
+/// Address of the detail page of a track in the web player.
 pub fn address(id: &str) -> String {
     format!("{}tracks/{id}", browse_view::HOME)
 }
 
-/// Öffnet die Ansicht. Lässt sie sich nicht stummschalten, wird sie wieder
-/// geschlossen.
+/// Opens the view. If it cannot be muted, it will be closed again.
 pub fn open(
     frame: &eframe::Frame,
     context: &mut wry::WebContext,
@@ -120,13 +119,14 @@ pub fn open(
         .with_bounds(bounds)
         .with_focused(false)
         .with_initialization_script(browse_view::BROWSE_ONLY)
+        .with_initialization_script(crate::i18n::webplayer_script())
         .with_initialization_script(LOOKUP)
         .with_initialization_script(include_str!("webplayer_tracks.js"))
         .with_ipc_handler(move |request| {
             if !tracks::from_webplayer(request.uri().scheme_str(), request.uri().host()) {
                 return;
             }
-            // Nur diese beiden Meldungen; alles andere gehört zum Webplayer.
+            // Only these two messages; everything else belongs to the web player.
             let message = tracks::parse(request.body());
             if matches!(
                 message,
@@ -138,7 +138,12 @@ pub fn open(
         })
         .build_as_child(frame)
         .map_err(|error| error.to_string())?;
-    browse_view::mute(&view).map_err(|error| format!("Stummschalten fehlgeschlagen: {error}"))?;
+    browse_view::mute(&view).map_err(|error| {
+        trf!(
+            "Stummschalten fehlgeschlagen: {error}",
+            "Muting failed: {error}"
+        )
+    })?;
     Ok(view)
 }
 
@@ -157,13 +162,13 @@ mod tests {
         assert_eq!(queue.next(ids(), missing, now), None);
         assert!(!queue.answered("C"), "nicht gefragt");
         assert!(queue.answered("A"));
-        // Fehlt danach noch etwas, folgt genau ein weiterer Versuch.
+        // If something is missing afterwards, exactly another attempt will follow.
         assert_eq!(queue.next(ids(), missing, now).as_deref(), Some("A"));
         assert_eq!(queue.expired(now + TIMEOUT / 2), None);
         assert_eq!(queue.expired(now + TIMEOUT).as_deref(), Some("A"));
         assert_eq!(queue.next(ids(), missing, now).as_deref(), Some("C"));
         assert!(queue.answered("C"));
-        // Vollständige Titel kosten keine weitere Prüfung.
+        // Complete track does not cost any further examination.
         let checked = std::cell::RefCell::new(Vec::new());
         let complete = |id: &str| {
             checked.borrow_mut().push(id.to_owned());
@@ -172,7 +177,7 @@ mod tests {
         assert_eq!(queue.next(ids(), complete, now), None);
         assert_eq!(queue.next(ids(), complete, now), None);
         assert_eq!(*checked.borrow(), ["C"]);
-        // Neu vorgemerkt beginnt der Titel von vorn.
+        // Newly noted, the track starts all over again.
         queue.forget(&["A".into()]);
         assert_eq!(queue.next(ids(), missing, now).as_deref(), Some("A"));
         queue.forget(&["A".into()]);

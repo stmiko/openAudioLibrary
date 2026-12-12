@@ -1,5 +1,5 @@
-# Fuehrt alle Codepruefungen aus, einschliesslich cargo audit und cargo deny.
-# -Full wird aus Kompatibilitaet noch angenommen und hat keine Wirkung mehr.
+# Performs all code checks, including cargo audit and cargo deny. -Full is still accepted out
+# of compatibility and has no effect anymore.
 param([switch]$Full)
 
 $ErrorActionPreference = 'Stop'
@@ -90,30 +90,39 @@ try {
 
     Write-CheckDuration 'JavaScript-Tests'
 
-    # Bewertete Warnungen, die den Windows-Build nicht betreffen. Neue
-    # Meldungen erscheinen weiterhin; jede Ausnahme hier einzeln begruenden.
+    # These reviewed advisories do not affect Windows builds. Explain each exception
+    # separately so new advisories remain visible.
     $auditIgnore = @(
-        # Nur in Abhaengigkeiten anderer Plattformen, fuer Windows nicht gebaut:
-        'RUSTSEC-2025-0057', # fxhash 0.2.1, ungepflegt
-        'RUSTSEC-2024-0370', # proc-macro-error 1.0.4, ungepflegt
+        # Dependencies built only on other platforms.
+        'RUSTSEC-2025-0057', # fxhash 0.2.1, unmaintained
+        'RUSTSEC-2024-0370', # proc-macro-error 1.0.4, unmaintained
         'RUSTSEC-2024-0429', # glib 0.18.5
         'RUSTSEC-2026-0097', # rand 0.7.3
-        # heapless 0.8.0 ueber flacenc 0.5.1 (neueste Version). flacenc nutzt
-        # nur heapless::Vec mit f32/f64/i32/u8, also keine der betroffenen
-        # Typen (Deque, IndexMap, SortedLinkedList, Spsc, Pools) und keine
-        # Elemente mit eigenem Drop.
+        # flacenc 0.5.1 (latest) uses heapless 0.8.0 only for heapless::Vec with
+        # f32/f64/i32/u8. It uses none of the affected types (Deque, IndexMap,
+        # SortedLinkedList, Spsc, Pools) or elements with custom Drop implementations.
         'RUSTSEC-2026-0574', 'RUSTSEC-2026-0575', 'RUSTSEC-2026-0576',
         'RUSTSEC-2026-0577', 'RUSTSEC-2026-0578', 'RUSTSEC-2026-0579',
         'RUSTSEC-2026-0580', 'RUSTSEC-2026-0581', 'RUSTSEC-2026-0582'
     )
-    # cargo audit und cargo deny laufen bei jedem Aufruf: Neue
-    # Sicherheitsmeldungen betreffen auch unveraenderte Abhaengigkeiten.
+    # Run cargo audit and cargo deny every time because new advisories can affect unchanged
+    # dependencies.
     $auditArgs = @('audit', '--file', (Join-Path $PSScriptRoot 'Cargo.lock'))
     foreach ($id in $auditIgnore) { $auditArgs += @('--ignore', $id) }
     Write-Host 'Pruefe Abhaengigkeiten auf Sicherheitsmeldungen (cargo audit) ...'
     $stepTime.Restart()
-    & cargo @auditArgs
-    if ($LASTEXITCODE -ne 0) { throw 'cargo audit meldet Sicherheitsluecken.' }
+    # cargo-audit 0.23.0 only prints a failed yank check ("couldn't check if the package is
+    # yanked", src/auditor.rs, check_for_yanked_crates) and keeps exit code 0, so the output
+    # is searched for it. Native stderr lines must not stop the script here.
+    $ErrorActionPreference = 'Continue'
+    $auditOutput = & cargo @auditArgs 2>&1
+    $auditExit = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    $auditOutput | ForEach-Object { Write-Host $_ }
+    if ($auditExit -ne 0) { throw 'cargo audit meldet Sicherheitsluecken.' }
+    if ($auditOutput | Where-Object { "$_" -match "couldn't check if the package is yanked" }) {
+        throw 'cargo audit unvollstaendig: Die Pruefung auf zurueckgezogene Versionen (yanked) ist fehlgeschlagen, meist wegen des Netzwerks. Bitte spaeter erneut ausfuehren.'
+    }
     Write-CheckDuration 'cargo audit'
 
     Write-Host 'Pruefe Lizenzen, Herkunft und Pflegezustand (cargo deny) ...'

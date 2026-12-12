@@ -1,7 +1,6 @@
-# Erhoeht die Patch-Version in Cargo.toml, baut das Programm und legt es als
-# tools\wav-bounds-v<Version>.exe ab (eine Ebene ueber diesem Ordner). Eine vorhandene Datei
-# gleicher Version wird nicht ueberschrieben. Nach erfolgreichem Build werden
-# aeltere Versionen in tools\ geloescht.
+# Increases the patch version in Cargo.toml, builds the program and stores it as
+# tools\wav-bounds-v<Version>.exe (one level above this folder). An existing file of the same
+# version is not overwritten. After a successful build, older versions in tools\ are deleted.
 $ErrorActionPreference = 'Stop'
 
 try {
@@ -26,8 +25,8 @@ try {
     [System.IO.File]::WriteAllText($manifestPath, $updated, [System.Text.UTF8Encoding]::new($false))
     Write-Host "Baue Version $newVersion ..."
 
-    # C-Laufzeit fest einbinden; Quellpfade auf neutrale Namen umschreiben,
-    # damit weder Benutzername noch lokale Ordner in der Datei stehen.
+    # Link the C runtime statically and remap source paths to keep usernames and local
+    # folders out of the executable.
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
     $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
     $previousRustFlags = $env:RUSTFLAGS
@@ -53,9 +52,9 @@ try {
     [System.IO.File]::Copy($built, $output, $false)
     Write-Host "Abgelegt: $output"
 
-    # Aeltere Versionen entfernen. Nur Dateien, deren Name genau dem Muster
-    # entspricht; die fruehere Zweitdatei wav-bounds-ui-v*.exe gehoert dazu.
-    # Eine gerade laufende alte Version laesst sich nicht loeschen und bleibt.
+    # Remove older versions. Only files whose name corresponds exactly to the pattern; the
+    # former second file wav-bounds-ui-v*.exe belongs to it. An old version currently running
+    # cannot be deleted and remains.
     foreach ($file in Get-ChildItem -LiteralPath $toolsDir -File) {
         if ($file.Name -ne $outputName -and $file.Name -match '^wav-bounds(-ui)?-v\d+\.\d+\.\d+\.exe$') {
             try {

@@ -1,8 +1,6 @@
-# Traegt vor einem Release die Version der zuletzt gebauten EXE in
-# Cargo.toml und Cargo.lock ein. build.ps1 laesst beide Dateien unveraendert
-# und zaehlt die Build-Nummer nur in builds\ hoch; ohne diesen Schritt haetten
-# Commit, Tag und GitHub-Build die alte Version.
-# Aufruf aus git_deploy.sh vor dem Vormerken der Aenderungen.
+# Before staging changes, git_deploy.sh copies the latest executable version into Cargo.toml
+# and Cargo.lock. build.ps1 increments the build number only in builds\, so the commit, tag
+# and GitHub build would otherwise use the old version.
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'build-version.ps1')
@@ -23,8 +21,8 @@ try {
     }
     $newVersion = '{0}.{1}' -f $current.Prefix, $highest
 
-    # Beide Dateien zusammen, weil package.ps1 mit --locked baut. Die
-    # Zeilenenden bleiben erhalten.
+    # Both files work together because package.ps1 builds with --locked. The ends of the
+    # lines are retained.
     $manifest = [System.IO.File]::ReadAllText($manifestPath)
     $lock = [System.IO.File]::ReadAllText($lockPath)
     $manifestPattern = '(?ms)(^\[package\][^\r\n]*\r?\n(?:(?!^\[).)*?^version[ \t]*=[ \t]*")' + [regex]::Escape($oldVersion) + '(")'

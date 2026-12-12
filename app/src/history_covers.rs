@@ -1,7 +1,5 @@
-//! Cover im Verlauf und in der Aufnahmeliste. Im Verlauf stehen sie in den
-//! Tags der Audiodateien, zu vorgemerkten Titeln liegen sie als JPEG vor. Ein
-//! eigener Thread liest sie, sobald ein Eintrag zum ersten Mal sichtbar wird,
-//! damit das Blättern nicht stockt.
+//! History entries use embedded cover art and queued tracks use JPEG files. A worker loads
+//! each image when its entry first becomes visible to keep scrolling responsive.
 
 #![forbid(unsafe_code)]
 
@@ -13,20 +11,21 @@ use eframe::egui;
 
 use crate::{app_log, audio_tags};
 
-/// Kantenlänge der Texturen in Pixeln; mehr ist im Verlauf nicht sichtbar.
+/// Edge length of textures in pixels; more is not visible in the history.
 const SIDE: u32 = 128;
 
 type Loaded = (PathBuf, Option<egui::ColorImage>);
 
+/// Cover of the history entries as textures; is read in its own thread.
 #[derive(Default)]
 pub struct HistoryCovers {
     worker: Option<(Sender<PathBuf>, Receiver<Loaded>)>,
-    /// `None` bei angefragten Dateien und bei solchen ohne Cover.
+    /// `None` for requested files and those without a cover.
     covers: HashMap<PathBuf, Option<egui::TextureHandle>>,
 }
 
 impl HistoryCovers {
-    /// Cover der Datei, sofern schon gelesen; sonst wird es angefordert.
+    /// Cover of the file, if already read; otherwise it will be requested.
     pub fn get(&mut self, ctx: &egui::Context, path: &Path) -> Option<&egui::TextureHandle> {
         if !self.covers.contains_key(path) {
             self.covers.insert(path.to_owned(), None);
@@ -46,12 +45,12 @@ impl HistoryCovers {
         self.covers.get(path)?.as_ref()
     }
 
-    /// Die Datei hat sich geändert; beim nächsten Anzeigen wird neu gelesen.
+    /// The file has changed; the next time it is displayed, it is read again.
     pub fn refresh(&mut self, path: &Path) {
         self.covers.remove(path);
     }
 
-    /// Übernimmt fertig gelesene Bilder.
+    /// Take ready-to-read pictures.
     pub fn poll(&mut self, ctx: &egui::Context) {
         let Some((_, results)) = &self.worker else {
             return;
@@ -92,19 +91,19 @@ fn start_worker(ctx: &egui::Context) -> Option<(Sender<PathBuf>, Receiver<Loaded
     }
 }
 
-/// Verkleinertes Cover aus einem JPEG oder den Tags; `None` ohne Datei, ohne Bild oder bei
-/// einem unlesbaren Bild.
+/// Reduced cover from a JPEG or tags (JPEG or PNG); `None` without file, without image or
+/// for an unreadable image.
 fn read(path: &Path) -> Option<egui::ColorImage> {
-    let bytes = if path.extension().is_some_and(|extension| extension == "jpg") {
-        std::fs::read(path).ok()?
+    let image = if path.extension().is_some_and(|extension| extension == "jpg") {
+        crate::decode_cover(&std::fs::read(path).ok()?).ok()?
     } else {
-        audio_tags::read(path).ok()?.cover?
+        crate::decode_tag_cover(&audio_tags::read(path).ok()?.cover?).ok()?
     };
-    shrink(crate::decode_cover(&bytes).ok()?, SIDE)
+    shrink(image, SIDE)
 }
 
-/// Verkleinert ein Bild auf höchstens `side` Pixel je Seite. Beim Zeichnen
-/// stark verkleinerte Texturen flimmern sonst.
+/// Reduces an image to a maximum of `side` pixels per side. When drawing strongly reduced
+/// textures flicker otherwise.
 pub fn shrink(image: egui::ColorImage, side: u32) -> Option<egui::ColorImage> {
     let [width, height] = image.resolution();
     let (wide, high) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
@@ -113,7 +112,8 @@ pub fn shrink(image: egui::ColorImage, side: u32) -> Option<egui::ColorImage> {
     }
     let full = image::RgbaImage::from_raw(wide, high, image.as_raw().to_vec())?;
     let scale = f64::from(side) / f64::from(wide.max(high));
-    let scaled = |length: u32| ((f64::from(length) * scale).round() as u32).max(1);
+    let scaled =
+        |length: u32| crate::numeric::saturating_u32((f64::from(length) * scale).round()).max(1);
     let small = image::imageops::thumbnail(&full, scaled(wide), scaled(high));
     Some(egui::ColorImage::from_rgba_unmultiplied(
         [small.width() as usize, small.height() as usize],
@@ -163,7 +163,7 @@ mod tests {
         std::fs::write(&broken, b"keine WAV").unwrap();
         let gone = dir.path().join("fehlt.flac");
 
-        // Verkleinert, mit erhaltenem Seitenverhältnis.
+        // Reduced, with obtained aspect ratio.
         assert_eq!(read(&with).unwrap().resolution(), [128, 96]);
         for path in [&without, &broken, &gone] {
             assert!(read(path).is_none(), "{}", path.display());
@@ -180,7 +180,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(covers.get(&ctx, &with).is_some());
-        // Der Thread arbeitet der Reihe nach; die anderen sind also fertig.
+        // The thread works in turn, so the others are ready.
         for path in [&gone, &broken, &without] {
             assert!(covers.get(&ctx, path).is_none());
         }

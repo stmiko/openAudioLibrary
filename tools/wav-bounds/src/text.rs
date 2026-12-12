@@ -1,9 +1,9 @@
-//! Anzeige von Zeiten und Pegeln.
+//! Display of times and signal levels.
 
 use crate::bounds;
 
-/// Zeit eines Frames als `m:ss.mmm`.
-#[allow(clippy::cast_precision_loss)] // Frame-Zahlen bleiben weit unter 2^52.
+/// Time of a frame as `m:ss.mmm`.
+#[allow(clippy::cast_precision_loss)] // Frame counts stay well below 2^52.
 #[must_use]
 pub fn clock(frames: u64, rate: u32) -> String {
     let seconds = frames as f64 / f64::from(rate);
@@ -11,7 +11,7 @@ pub fn clock(frames: u64, rate: u32) -> String {
     format!("{minutes:.0}:{:06.3}", seconds - minutes * 60.0)
 }
 
-/// Betrag als dBFS mit einer Nachkommastelle.
+/// Amount as dBFS with a decimal place.
 #[must_use]
 pub fn level(value: f64) -> String {
     let db = bounds::decibel(value);

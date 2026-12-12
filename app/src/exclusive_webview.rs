@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::tr;
 use webview2_com::{
     CoreWebView2EnvironmentOptions, CreateCoreWebView2EnvironmentCompletedHandler,
     Microsoft::Web::WebView2::Win32::{
@@ -16,6 +17,8 @@ use windows_webview::{
     Win32::Foundation::E_POINTER,
 };
 
+/// `WebView2` environment, which is still being created. The profile opens exclusively; a
+/// second environment on the same folder fails.
 pub struct PendingEnvironment {
     receiver: mpsc::Receiver<(Duration, Result<ICoreWebView2Environment, String>)>,
 }
@@ -26,23 +29,33 @@ fn check_completion<T>(
     received: Result<(Duration, Result<T, String>), mpsc::TryRecvError>,
     elapsed: Duration,
 ) -> Result<Option<T>, String> {
-    let timed_out = || "WebView2-Umgebung antwortet nicht innerhalb der Frist".to_owned();
+    let timed_out = || {
+        tr!(
+            "WebView2-Umgebung antwortet nicht innerhalb der Frist",
+            "WebView2 environment does not respond in time"
+        )
+        .to_owned()
+    };
     match received {
         Ok((completed, _)) if completed >= TIMEOUT => Err(timed_out()),
         Ok((_, result)) => result.map(Some),
         Err(mpsc::TryRecvError::Empty) if elapsed >= TIMEOUT => Err(timed_out()),
         Err(mpsc::TryRecvError::Empty) => Ok(None),
-        Err(mpsc::TryRecvError::Disconnected) => {
-            Err("Rückruf für WebView2-Umgebung ausgefallen".into())
-        }
+        Err(mpsc::TryRecvError::Disconnected) => Err(tr!(
+            "Rückruf für WebView2-Umgebung ausgefallen",
+            "Callback for the WebView2 environment failed"
+        )
+        .into()),
     }
 }
 
 impl PendingEnvironment {
+    /// Starts the generation for the profile folder `folder`. `repaint` wakes the surface as
+    /// soon as the result is available; `started` is the reference for the deadline.
     pub fn start(folder: &Path, repaint: egui::Context, started: Instant) -> Result<Self, String> {
         let options = CoreWebView2EnvironmentOptions::default();
-        // Wry 0.58.2 uses this autoplay argument by default; the other
-        // default arguments disable browser features and are not copied.
+        // Wry 0.58.2 uses this autoplay argument by default; the other default arguments
+        // disable browser features and are not copied.
         // SAFETY: The options object is new and used only on this thread.
         unsafe {
             options.set_exclusive_user_data_folder_access(true);
@@ -81,6 +94,11 @@ impl PendingEnvironment {
         Ok(Self { receiver })
     }
 
+    /// `Ok(None)`, as long as nothing is available.
+    ///
+    /// # Errors
+    ///
+    /// The generation failed, or it took 10 seconds or more.
     pub fn poll(&self, elapsed: Duration) -> Result<Option<ICoreWebView2Environment>, String> {
         check_completion(self.receiver.try_recv(), elapsed)
     }
@@ -92,7 +110,7 @@ mod tests {
 
     #[test]
     fn callback_deadline_uses_completion_time() {
-        let before = TIMEOUT - Duration::from_millis(1);
+        let before = TIMEOUT.checked_sub(Duration::from_millis(1)).unwrap();
         let after = TIMEOUT + Duration::from_millis(1);
         assert_eq!(
             check_completion::<()>(Err(mpsc::TryRecvError::Empty), before),

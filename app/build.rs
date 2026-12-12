@@ -1,15 +1,14 @@
-//! Bettet Symbol und Versionsangaben in die Windows-EXE ein. Datei- und
-//! Produktversion übernimmt `winresource` aus `package.version` in
-//! `Cargo.toml`; Beschreibung und Produktname stünden sonst nur als
-//! Paketname im Explorer unter Eigenschaften → Details.
+//! Embed the icon and Windows version metadata. `winresource` reads file and product
+//! versions from `package.version` in `Cargo.toml`. Explorer would otherwise show the
+//! package name for both description and product name.
 //!
-//! Setzt `build.ps1` die Build-Nummer in `OPEN_AUDIO_LIBRARY_VERSION`, gilt
-//! sie statt der Version aus `Cargo.toml`. `Cargo.toml` bleibt dadurch beim
-//! Bauen unverändert.
+//! If `build.ps1` sets the build number in `OPEN_AUDIO_LIBRARY_VERSION`, it applies instead
+//! of the version from `Cargo.toml`. As a result, `Cargo.toml` remains unchanged during the
+//! build.
 
 const VERSION_VARIABLE: &str = "OPEN_AUDIO_LIBRARY_VERSION";
 
-/// `MAJOR.MINOR.PATCH` als Zahlen; alles andere wird abgelehnt.
+/// `MAJOR.MINOR.PATCH` as numbers; everything else is rejected.
 fn parse_version(text: &str) -> Option<(u16, u16, u16)> {
     let mut parts = text.split('.');
     let major = parts.next()?.parse().ok()?;

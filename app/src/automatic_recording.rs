@@ -4,6 +4,8 @@ use crate::tracks::Track;
 use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+/// Section of a track in the automatic recording. At `Preroll`, the time is the end of the
+/// lead, otherwise the deadline for the section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     StartingCapture,
@@ -17,6 +19,8 @@ pub enum Phase {
     },
 }
 
+/// Automatic recording of a track list, one track at a time. Each track ID occurs at most
+/// once.
 pub struct Run {
     current: Track,
     remaining: VecDeque<Track>,
@@ -25,6 +29,7 @@ pub struct Run {
 }
 
 impl Run {
+    /// `None` for an empty list or an invalid track.
     pub fn new(tracks: Vec<Track>) -> Option<Self> {
         if tracks.is_empty() || tracks.iter().any(|track| !track.valid()) {
             return None;
@@ -43,14 +48,14 @@ impl Run {
         })
     }
 
+    /// Hangs a track; invalid and already known track IDs are passed over.
     pub fn add(&mut self, track: Track) {
         if track.valid() && self.seen.insert(track.id.clone()) {
             self.remaining.push_back(track);
         }
     }
 
-    /// Nimmt einen noch nicht begonnenen Titel aus der Warteschlange; der
-    /// laufende Titel bleibt.
+    /// Takes an unstarted track from the queue; the running track remains.
     pub fn forget(&mut self, id: &str) {
         self.remaining.retain(|track| track.id != id);
         if self.current.id != id {
@@ -58,20 +63,26 @@ impl Run {
         }
     }
 
+    /// The running track.
     pub fn track(&self) -> &Track {
         &self.current
     }
 
+    /// The current section of the current track.
     pub fn phase(&self) -> Phase {
         self.phase
     }
 
+    /// The recording is running; after 1 s advance, the playback may start. Acts only in
+    /// [`Phase::StartingCapture`].
     pub fn capture_started(&mut self, now: Instant) {
         if self.phase == Phase::StartingCapture {
             self.phase = Phase::Preroll(now + Duration::from_secs(1));
         }
     }
 
+    /// `true` when the lead is over and the playback should start now. From then on, the
+    /// player has 30 s to report the start.
     pub fn start_playback(&mut self, now: Instant) -> bool {
         match self.phase {
             Phase::Preroll(deadline) if now >= deadline => {
@@ -82,6 +93,9 @@ impl Run {
         }
     }
 
+    /// The player plays `track`; `duration` is the track length in seconds. The deadline to
+    /// the end will be track length plus 30 s. `false` if section or track does not fit or
+    /// the length is invalid.
     pub fn playback_started(&mut self, track: &Track, now: Instant, duration: f64) -> bool {
         if matches!(self.phase, Phase::WaitingForPlayback(_)) && self.matches(track) {
             let Some(deadline) = Duration::try_from_secs_f64(duration)
@@ -98,6 +112,8 @@ impl Run {
         }
     }
 
+    /// The track is played at the end; then the recording is finished. `false` when not
+    /// playing `track`.
     pub fn playback_ended(&mut self, track: &Track) -> bool {
         if matches!(self.phase, Phase::Playing(_)) && self.matches(track) {
             self.phase = Phase::Stopping;
@@ -107,17 +123,19 @@ impl Run {
         }
     }
 
+    /// `true` if a reported interruption of `track` affects the running track.
     pub fn interrupted(&self, track: &Track) -> bool {
         matches!(self.phase, Phase::Playing(_)) && self.matches(track)
     }
 
+    /// `true`, if the start or end of the playback has exceeded the deadline.
     pub fn playback_timed_out(&self, now: Instant) -> bool {
         matches!(self.phase, Phase::WaitingForPlayback(deadline) | Phase::Playing(deadline) if now >= deadline)
     }
 
-    /// Übernimmt für den laufenden Titel den Titeltext, den der Webplayer zu
-    /// derselben ID meldet. Liefert den bisherigen Text, wenn er sich
-    /// geändert hat; ein ungültiger Text ändert nichts.
+    /// Takes over the track text for the running track, which the web player reports for the
+    /// same ID. Provides the previous text if it has changed; an invalid text does not
+    /// change anything.
     pub fn retitle(&mut self, title: &str) -> Option<String> {
         let renamed = Track {
             id: self.current.id.clone(),
@@ -129,12 +147,14 @@ impl Run {
         Some(std::mem::replace(&mut self.current, renamed).title)
     }
 
-    /// Stellt den laufenden Titel an den Anfang der Warteschlange; nach
-    /// `advance` wird er noch einmal aufgenommen.
+    /// Places the running track at the beginning of the queue; after `advance`, it is
+    /// recorded again.
     pub fn repeat_current(&mut self) {
         self.remaining.push_front(self.current.clone());
     }
 
+    /// Switches to the next track after quitting; then the player may need up to 30 seconds
+    /// to become silent. `false` when not finishing or no longer following a track.
     pub fn advance(&mut self, now: Instant) -> bool {
         if self.phase != Phase::Stopping {
             return false;
@@ -150,6 +170,12 @@ impl Run {
         true
     }
 
+    /// `Ok(true)` as soon as the player is paused for 5 seconds without interruption; then
+    /// the recording of the next track begins. `paused` is the last reported state.
+    ///
+    /// # Errors
+    ///
+    /// The break did not come within the deadline of 30 s.
     pub fn ready_for_capture(&mut self, now: Instant, paused: bool) -> Result<bool, ()> {
         if let Phase::WaitingForSilence {
             deadline,
@@ -213,7 +239,7 @@ mod tests {
         assert!(run.advance(now));
         assert_eq!(run.track().id, "A");
         assert!(matches!(run.phase(), Phase::WaitingForSilence { .. }));
-        // Danach geht es mit dem Rest weiter.
+        // Then it goes on with the rest.
         assert_eq!(run.remaining.front().map(|t| t.id.as_str()), Some("B"));
     }
 
@@ -333,7 +359,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["C"]
         );
-        // Ein vergessener Titel kann später wieder eingereiht werden.
+        // A forgotten track can be re-lined later.
         run.add(track("B"));
         assert_eq!(run.remaining.len(), 2);
     }

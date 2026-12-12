@@ -1,6 +1,5 @@
-# Versioniert werden nur die App unter app/ und die Projektdateien im
-# Stamm. Alles andere im Arbeitsordner (Analysen, Aufnahmen, Bilder,
-# Notizen) bleibt lokal.
+# Only the app under app/ and the project files in the root are versioned. Everything else in
+# the work folder (analysis, recordings, pictures, notes) remains local.
 /*
 !/.gitignore
 !/.gitattributes
@@ -12,7 +11,7 @@
 !/app/
 !/tools/
 
-# Build-Ausgaben und lokale Ablagen
+# Build outputs and local storage
 /app/target/
 /app/builds/
 /app/dist/
@@ -21,7 +20,7 @@
 /tools/*.exe
 /tools/*/target/
 
-# Aufnahmen, Protokolle, Debugsymbole, Zugangsdaten
+# Recordings, logs, debug symbols, access data
 *.wav
 *.flac
 *.part
@@ -34,16 +33,14 @@
 *.p12
 *.pfx
 
-# Konvertierungsergebnisse und temporäre Dateien
+# Conversion results and temporary files
 *.mp3
 *.m4a
 *.ogg
 *.opus
 *.tmp
 
-# Lokale Analysen, nicht zur Veröffentlichung
+# Local analyses, not for publication
 /app/DRM_ANALYSE.md
 /app/MECHANICS.md
 /app/mechanics.json
-
-investigation.cany/investigation/electron-player-test/README.md

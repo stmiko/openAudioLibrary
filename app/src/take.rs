@@ -1,6 +1,5 @@
-//! Der Titel, den die Pegelanzeige zeigt: die laufende Aufnahme oder die
-//! zuletzt beendete. Nach dem Start der App wird er aus der jüngsten
-//! gespeicherten Datei gelesen.
+//! The track shown by the signal level indicator: the current recording or the last one
+//! finished. After launching the app, it will be read from the most recent saved file.
 
 #![forbid(unsafe_code)]
 
@@ -12,58 +11,58 @@ use crate::dropouts;
 use crate::level_view::{Levels, Timebase};
 use crate::process_capture::SAMPLE_RATE;
 
-/// Wie weit die Aufnahme ist oder wie sie endete.
+/// How far the recording is or how it ended.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum End {
-    /// Die Aufnahme läuft.
+    /// The recording is ongoing.
     #[default]
     Recording,
-    /// Die Aufnahme ist beendet und wird ausgegeben.
+    /// The recording is finished and is output.
     Saving,
-    /// Die Datei ist veröffentlicht.
+    /// The file is published.
     Saved,
-    /// Vom Benutzer abgebrochen.
+    /// Canceled by the user.
     Cancelled,
-    /// Mit diesem Fehler geendet.
+    /// Ended with this mistake.
     Failed(String),
 }
 
-/// Angaben, Pegel und Fehlerstellen eines aufgenommenen Titels.
+/// Information, signal level and fault points of a recorded track.
 #[derive(Debug, Default)]
 pub struct Take {
-    /// Titel-ID des automatischen Laufs; fehlt bei Diagnoseaufnahmen.
+    /// Track ID of the automatic run; missing in diagnostic images.
     pub track_id: Option<String>,
     pub title: String,
-    /// Künstler, Album und Jahr.
+    /// Artist, album and year.
     pub about: Option<String>,
-    /// Coverbild (JPEG) aus der Datei, wenn die Aufnahme von dort stammt.
+    /// Cover image (JPEG) from the file if the recording is from there.
     pub cover: Option<Vec<u8>>,
     pub base: Option<Timebase>,
-    /// Letzte Position und Länge des Titels in Sekunden.
+    /// Last position and length of the track in seconds.
     pub position: f64,
     pub duration: f64,
     pub levels: Levels,
-    /// Stelle im Titel, an der die Aufnahme abbrach.
+    /// Place in the track where the audio stopped.
     pub broken_at: Option<f64>,
     pub end: End,
 }
 
 impl Take {
-    /// Die Aufnahme scheitert, während sie läuft. Die Stelle ist die letzte
-    /// Position im Titel; ein schon gemeldeter Grund bleibt stehen.
+    /// The recording fails while it is running. The position is the last position in the
+    /// track; an already reported reason remains.
     pub fn break_off(&mut self, reason: &str) {
         if self.end != End::Recording {
             return;
         }
         self.end = End::Failed(reason.to_owned());
-        // Nach dem gemeldeten Titelende liegt der Fehler nicht im Titel.
+        // After the reported end of the track, the error is not in the track.
         self.broken_at = self
             .base
             .filter(|base| base.end_frame.is_none())
             .map(|_| self.position);
     }
 
-    /// Zahl der Lücken, die im Titel liegen.
+    /// Number of gaps in the track.
     pub fn gaps(&self) -> usize {
         self.base
             .as_ref()
@@ -71,24 +70,23 @@ impl Take {
     }
 }
 
-/// Gespeicherte Datei, die als letzte Aufnahme infrage kommt.
+/// Saved file that comes into question as the last recording.
 #[derive(Debug, Clone)]
 pub struct Candidate {
     pub path: PathBuf,
     pub track_id: Option<String>,
     pub title: Option<String>,
     pub about: Option<String>,
-    /// Abschluss der Aufnahme in Sekunden seit 1970; ohne Angabe zählt die
-    /// Änderungszeit der Datei.
+    /// Completion of recording in seconds since 1970; without specifying, the change time of
+    /// the file counts.
     pub completed: Option<u64>,
 }
 
-/// Liest die jüngste noch vorhandene Datei. `None`, wenn es keine gibt.
+/// Read the most recent file that still exists. `None`, if there is none.
 ///
 /// # Errors
 ///
-/// Die jüngste Datei ist nicht lesbar; eine ältere wird dann nicht als
-/// zuletzt aufgenommen ausgegeben.
+/// The most recent file is not readable; an older one is then not returned as last recorded.
 pub fn load_newest(candidates: Vec<Candidate>) -> Result<Option<Take>, String> {
     let newest = candidates
         .into_iter()
@@ -113,7 +111,7 @@ pub fn load_newest(candidates: Vec<Candidate>) -> Result<Option<Take>, String> {
     for silence in overview.silences {
         levels.add_gap(silence);
     }
-    let duration = overview.frames as f64 / f64::from(SAMPLE_RATE);
+    let duration = crate::numeric::f64_from_u64(overview.frames) / f64::from(SAMPLE_RATE);
     let title = candidate.title.unwrap_or_else(|| {
         candidate
             .path
@@ -121,7 +119,7 @@ pub fn load_newest(candidates: Vec<Candidate>) -> Result<Option<Take>, String> {
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default()
     });
-    // Ohne lesbare Tags fehlt nur das Bild.
+    // Without readable tags, only the picture is missing.
     let cover = audio_tags::read(&candidate.path)
         .ok()
         .and_then(|tags| tags.cover);
@@ -170,7 +168,8 @@ mod tests {
         assert_eq!(take.broken_at, Some(65.0));
         assert_eq!(take.end, End::Failed("Wiedergabe unterbrochen".into()));
 
-        // Vor dem Titelstart und nach dem Titelende gibt es keine Stelle.
+        // Before the start of the track and after the end of the track, there is no
+        // position.
         let mut take = Take::default();
         take.break_off("kein Titelstart");
         assert_eq!(take.broken_at, None);
@@ -215,7 +214,7 @@ mod tests {
         assert_eq!(take.end, End::Saved);
         assert!(load_newest(vec![gone]).unwrap().is_none());
 
-        // Ohne Abschlusszeit zählt die Änderungszeit, hier also von eben.
+        // Without a closing time, the change time counts, i.e. from even here.
         let broken = dir.path().join("defekt.wav");
         std::fs::write(&broken, b"keine WAV").unwrap();
         let error = load_newest(vec![old, candidate(broken, None)]).unwrap_err();

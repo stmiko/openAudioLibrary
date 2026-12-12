@@ -1,0 +1,278 @@
+{
+ "created": "2026-12-11T22:57:25.155Z",
+ "count": 3,
+ "offset": 0,
+ "recordings": [
+  {
+   "id": "af6343bd-f2d0-416f-8bef-f3a23d2ada1d",
+   "score": 100,
+   "artist-credit-id": "ae12a3af-b425-3f85-9c19-6a13d3cbfc44",
+   "title": "Empty Shell",
+   "video": null,
+   "artist-credit": [
+    {
+     "name": "Minuit Machine",
+     "artist": {
+      "id": "2e65e357-b0e0-4d7a-91a6-c4999bcf2795",
+      "name": "Minuit Machine",
+      "sort-name": "Minuit Machine"
+     }
+    }
+   ],
+   "first-release-date": "2020",
+   "releases": [
+    {
+     "id": "3b984f80-75bf-4909-a0a4-53d45a88e1c3",
+     "artist-credit-id": "313379d2-6197-318c-8167-c0edd9ae2905",
+     "count": 1,
+     "title": "Split CD",
+     "artist-credit": [
+      {
+       "joinphrase": " / ",
+       "name": "Minuit Machine",
+       "artist": {
+        "id": "2e65e357-b0e0-4d7a-91a6-c4999bcf2795",
+        "name": "Minuit Machine",
+        "sort-name": "Minuit Machine"
+       }
+      },
+      {
+       "name": "Hante.",
+       "artist": {
+        "id": "91fb988d-aa60-4c7e-be08-b9a08a510854",
+        "name": "Hante.",
+        "sort-name": "Hante.",
+        "disambiguation": "French synthwave – Hélène de Thoury’s solo project"
+       }
+      }
+     ],
+     "release-group": {
+      "id": "04e8f0fb-bc08-4c04-96be-29e77d159002",
+      "type-id": "dd2a21e1-0c00-3729-a7a0-de60b84eb5d1",
+      "primary-type-id": "f529b476-6e62-324f-b0aa-1f3e33d313fc",
+      "title": "Split CD",
+      "primary-type": "Album",
+      "secondary-types": [
+       "Compilation"
+      ],
+      "secondary-type-ids": [
+       "dd2a21e1-0c00-3729-a7a0-de60b84eb5d1"
+      ]
+     },
+     "date": "2020",
+     "country": "BR",
+     "release-events": [
+      {
+       "date": "2020",
+       "area": {
+        "id": "f45b47f8-5796-386e-b172-6c31b009a5d8",
+        "name": "Brazil",
+        "sort-name": "Brazil",
+        "iso-3166-1-codes": [
+         "BR"
+        ]
+       }
+      }
+     ],
+     "track-count": 16,
+     "media": [
+      {
+       "id": "c4dafe9d-646f-3dc4-9dc1-8443dfb0b80d",
+       "position": 1,
+       "format": "CD",
+       "track": [
+        {
+         "id": "1bf4f31a-707d-4d0b-8f7f-abccba2236b9",
+         "number": "12",
+         "title": "Empty Shell"
+        }
+       ],
+       "track-count": 16,
+       "track-offset": 11
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "dd9e3156-1661-423a-8117-57526a779099",
+   "score": 100,
+   "artist-credit-id": "ae12a3af-b425-3f85-9c19-6a13d3cbfc44",
+   "title": "Empty Shell",
+   "length": 262000,
+   "video": null,
+   "artist-credit": [
+    {
+     "name": "Minuit Machine",
+     "artist": {
+      "id": "2e65e357-b0e0-4d7a-91a6-c4999bcf2795",
+      "name": "Minuit Machine",
+      "sort-name": "Minuit Machine"
+     }
+    }
+   ],
+   "first-release-date": "2019-05-13",
+   "releases": [
+    {
+     "id": "3dd15bae-d825-4ac2-af49-4be6ea0d527c",
+     "status-id": "4e304316-386d-3409-af2e-78857eec5cfe",
+     "count": 1,
+     "title": "Infrarouge",
+     "status": "Official",
+     "release-group": {
+      "id": "758995c8-3d76-4c05-9633-e8da7e97d5fd",
+      "type-id": "f529b476-6e62-324f-b0aa-1f3e33d313fc",
+      "primary-type-id": "f529b476-6e62-324f-b0aa-1f3e33d313fc",
+      "title": "Infrarouge",
+      "primary-type": "Album"
+     },
+     "track-count": 10,
+     "media": [
+      {
+       "id": "130fb861-f109-4ef6-9f2b-1a2fb07d9d06",
+       "position": 1,
+       "format": "CD",
+       "track": [
+        {
+         "id": "9a5fde37-6d7c-4a64-9190-82259aaecf87",
+         "number": "4",
+         "title": "Empty Shell",
+         "length": 264000
+        }
+       ],
+       "track-count": 10,
+       "track-offset": 3
+      }
+     ]
+    },
+    {
+     "id": "bfe43532-588a-440d-8fa4-49763b49aae5",
+     "status-id": "4e304316-386d-3409-af2e-78857eec5cfe",
+     "count": 1,
+     "title": "Infrarouge",
+     "status": "Official",
+     "release-group": {
+      "id": "758995c8-3d76-4c05-9633-e8da7e97d5fd",
+      "type-id": "f529b476-6e62-324f-b0aa-1f3e33d313fc",
+      "primary-type-id": "f529b476-6e62-324f-b0aa-1f3e33d313fc",
+      "title": "Infrarouge",
+      "primary-type": "Album"
+     },
+     "date": "2019-05-13",
+     "country": "XW",
+     "release-events": [
+      {
+       "date": "2019-05-13",
+       "area": {
+        "id": "525d4e18-3d00-31b9-a58b-a146a916de8f",
+        "name": "[Worldwide]",
+        "sort-name": "[Worldwide]",
+        "iso-3166-1-codes": [
+         "XW"
+        ]
+       }
+      }
+     ],
+     "track-count": 10,
+     "media": [
+      {
+       "id": "a9bd8efa-61ca-3d1a-b503-e96db9998b21",
+       "position": 1,
+       "format": "Digital Media",
+       "track": [
+        {
+         "id": "62a80108-366c-4aa4-8a3b-2d01fd935ca5",
+         "number": "4",
+         "title": "Empty Shell",
+         "length": 262000
+        }
+       ],
+       "track-count": 10,
+       "track-offset": 3
+      }
+     ]
+    }
+   ],
+   "isrcs": [
+    "QZES71922201"
+   ]
+  },
+  {
+   "id": "f33c9085-cc3f-4268-a617-2cb1492bd422",
+   "score": 93,
+   "artist-credit-id": "ae12a3af-b425-3f85-9c19-6a13d3cbfc44",
+   "title": "Empty Shell (live)",
+   "length": 253000,
+   "video": null,
+   "artist-credit": [
+    {
+     "name": "Minuit Machine",
+     "artist": {
+      "id": "2e65e357-b0e0-4d7a-91a6-c4999bcf2795",
+      "name": "Minuit Machine",
+      "sort-name": "Minuit Machine"
+     }
+    }
+   ],
+   "first-release-date": "2021-11-05",
+   "releases": [
+    {
+     "id": "06cb9aff-cc38-49c9-8769-027c09263af2",
+     "status-id": "4e304316-386d-3409-af2e-78857eec5cfe",
+     "count": 1,
+     "title": "Sainte Rave",
+     "status": "Official",
+     "release-group": {
+      "id": "9d1fdabc-6246-4a28-86f2-dd60d36da232",
+      "type-id": "6fd474e2-6b58-3102-9d17-d6f7eb7da0a0",
+      "primary-type-id": "f529b476-6e62-324f-b0aa-1f3e33d313fc",
+      "title": "Sainte Rave",
+      "primary-type": "Album",
+      "secondary-types": [
+       "Live"
+      ],
+      "secondary-type-ids": [
+       "6fd474e2-6b58-3102-9d17-d6f7eb7da0a0"
+      ]
+     },
+     "date": "2021-11-05",
+     "country": "FR",
+     "release-events": [
+      {
+       "date": "2021-11-05",
+       "area": {
+        "id": "08310658-51eb-3801-80de-5a0739207115",
+        "name": "France",
+        "sort-name": "France",
+        "iso-3166-1-codes": [
+         "FR"
+        ]
+       }
+      }
+     ],
+     "track-count": 8,
+     "media": [
+      {
+       "id": "f52c28c4-98fe-38f0-b373-58451aa298b4",
+       "position": 1,
+       "format": "Digital Media",
+       "track": [
+        {
+         "id": "28ca18ea-1c6c-4c32-8102-606503971ba8",
+         "number": "6",
+         "title": "Empty Shell (live)",
+         "length": 253000
+        }
+       ],
+       "track-count": 8,
+       "track-offset": 5
+      }
+     ]
+    }
+   ],
+   "isrcs": [
+    "QZNWU2144292"
+   ]
+  }
+ ]
+}

@@ -1,6 +1,15 @@
-//! Laufzeittests ausschließlich mit eigenen Kindprozessen dieses Testlaufs.
-//! Die stillen Tests geben nichts aus. Der Tontest ist `#[ignore]`: Er spielt
-//! wenige Sekunden sehr leise Testtöne (−60 dBFS) auf dem Standardausgang.
+//! Runtime tests exclusively with own child processes of this test run. The silent tests
+//! don't work. The sound test is `#[ignore]`: it plays very quiet test tones (−60 dBFS) on
+//! the standard output for a few seconds.
+
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::items_after_statements,
+    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+)]
 
 use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
@@ -13,7 +22,7 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 
-/// Amplitude der Testtöne (16 Bit): etwa −60 dBFS.
+/// Amplitude of the test tones (16 bits): approximately −60 dBFS.
 const AMPLITUDE: f64 = 33.0;
 const PRESENT_AT_LEAST: f64 = 16.0;
 const ABSENT_AT_MOST: f64 = 2.0;
@@ -40,7 +49,7 @@ fn spawn_helper(hz: u32, grandchild_hz: Option<u32>, millis: u64) -> Child {
     command.spawn().expect("Hilfsprozess starten")
 }
 
-/// Beendet den Hilfsprozess auch bei fehlgeschlagenem Test.
+/// Ends the help process even if the test fails.
 struct Owned(Child);
 
 impl Drop for Owned {
@@ -50,7 +59,7 @@ impl Drop for Owned {
     }
 }
 
-/// Kein eigenständiger Test: Rolle des Hilfsprozesses.
+/// No independent test: Role of the aid process.
 #[test]
 #[ignore = "wird nur von anderen Tests als Hilfsprozess gestartet"]
 fn helper_process() {
@@ -60,9 +69,8 @@ fn helper_process() {
     let hz: u32 = hz.parse().unwrap();
     let millis: u64 = std::env::var("PL_HELPER_MS").unwrap().parse().unwrap();
     let _grandchild = std::env::var("PL_HELPER_CHILD_HZ").ok().map(|child| {
-        let child_millis = std::env::var("PL_HELPER_CHILD_MS")
-            .map(|value| value.parse().unwrap())
-            .unwrap_or(millis);
+        let child_millis =
+            std::env::var("PL_HELPER_CHILD_MS").map_or(millis, |value| value.parse().unwrap());
         Owned(spawn_helper(child.parse().unwrap(), None, child_millis))
     });
     if std::env::var_os("PL_HELPER_WAIT_FOR_STDIN").is_some() {
@@ -76,10 +84,9 @@ fn helper_process() {
     }
 }
 
-/// IDs der aktiven Wiedergabegeräte, dazu die ID des Standardgeräts.
+/// IDs of the active playback devices, plus the ID of the standard device.
 fn render_devices() -> (Vec<String>, String) {
-    // SAFETY: COM-Aufrufe mit lokalen Schnittstellen; Zeichenketten werden
-    // gleich kopiert und freigegeben.
+    // SAFETY: COM interfaces are local. Strings are copied and freed immediately.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let devices: IMMDeviceEnumerator =
@@ -102,16 +109,15 @@ fn render_devices() -> (Vec<String>, String) {
     }
 }
 
-/// Spielt einen leisen Sinus über den Standardausgang (nur im Hilfsprozess).
+/// Plays a quiet sine over the standard output (only in the auxiliary process).
 fn play(hz: f64, length: Duration) {
-    // SAFETY: Übliche WASAPI-Renderfolge; Puffer werden nur in der
-    // angeforderten Länge beschrieben.
+    // SAFETY: The WASAPI render loop writes only the requested number of bytes to each
+    // buffer.
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
         let devices: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
-        // Mit PL_HELPER_DEVICE_ID auf einem bestimmten Gerät statt dem
-        // Standardgerät.
+        // With PL_HELPER_DEVICE_ID on a specific device instead of the standard device.
         let device = match std::env::var("PL_HELPER_DEVICE_ID") {
             Ok(id) => devices
                 .GetDevice(&windows::core::HSTRING::from(id))
@@ -134,7 +140,7 @@ fn play(hz: f64, length: Duration) {
                 AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
                 2_000_000,
                 0,
-                &format,
+                &raw const format,
                 None,
             )
             .unwrap();
@@ -147,10 +153,12 @@ fn play(hz: f64, length: Duration) {
             let free = size - client.GetCurrentPadding().unwrap();
             if free > 0 {
                 let data = render.GetBuffer(free).unwrap();
-                let out = std::slice::from_raw_parts_mut(data.cast::<i16>(), free as usize * 2);
-                for frame in out.chunks_mut(2) {
+                // Bytewise: WASAPI does not ensure alignment for the buffer.
+                let out = std::slice::from_raw_parts_mut(data, free as usize * 4);
+                for frame in out.as_chunks_mut::<4>().0 {
                     let v = (AMPLITUDE * (TAU * hz * position as f64 / 48_000.0).sin()).round();
-                    frame.fill(v as i16);
+                    let [low, high] = (v as i16).to_le_bytes();
+                    *frame = [low, high, low, high];
                     position += 1;
                 }
                 render.ReleaseBuffer(free, 0).unwrap();
@@ -167,7 +175,7 @@ fn temp_dir(name: &str) -> PathBuf {
     path
 }
 
-/// Linker Kanal; prüft nebenbei den WAV-Kopf.
+/// Linker channel; incidentally checks the WAV header.
 fn read_left(path: &Path) -> Vec<f64> {
     let bytes = std::fs::read(path).unwrap();
     let length = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
@@ -179,8 +187,8 @@ fn read_left(path: &Path) -> Vec<f64> {
         .collect()
 }
 
-/// Mittlere Amplitude bei `hz` über Blöcke von 100 ms (Maximum der Blöcke
-/// wäre empfindlich gegen Knackser, daher der Median).
+/// Average amplitude at `hz` over blocks of 100 ms (maximum of blocks would be sensitive to
+/// crackers, hence the median).
 fn amplitude(signal: &[f64], hz: f64) -> f64 {
     let mut values: Vec<f64> = signal
         .as_chunks::<4800>()
@@ -211,13 +219,13 @@ fn invalid_and_foreign_targets_create_nothing() {
             "{result:?}"
         );
     }
-    // Ein beendeter eigener Kindprozess, dessen Handle noch offen ist.
+    // An ended own child process, whose handle is still open.
     let mut child = spawn_helper(0, None, 1);
     child.wait().unwrap();
     let result = Recording::start(child.id(), &path).map(|_| ());
     assert!(matches!(result, Err(Error::InvalidTarget(_))), "{result:?}");
-    // Der Elternprozess dieses Tests gehört nicht zum eigenen Baum. Er wird nur
-    // zur Ablehnung benannt, nie aufgenommen.
+    // The parenting process of this test does not belong to your own tree. He is only named
+    // for rejection, never accepted.
     let parent = parent_pid();
     let result = Recording::start(parent, &path).map(|_| ());
     assert!(matches!(result, Err(Error::ForeignTarget(_))), "{result:?}");
@@ -227,20 +235,20 @@ fn invalid_and_foreign_targets_create_nothing() {
 
 fn parent_pid() -> u32 {
     use windows::Win32::System::Diagnostics::ToolHelp::*;
-    // SAFETY: Schnappschuss mit gesetzter Strukturgröße, danach geschlossen.
+    // SAFETY: Snapshot with set structure size, then closed.
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).unwrap();
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        let mut more = Process32FirstW(snapshot, &mut entry);
+        let mut more = Process32FirstW(snapshot, &raw mut entry);
         let mut found = None;
         while more.is_ok() {
             if entry.th32ProcessID == std::process::id() {
                 found = Some(entry.th32ParentProcessID);
             }
-            more = Process32NextW(snapshot, &mut entry);
+            more = Process32NextW(snapshot, &raw mut entry);
         }
         windows::Win32::Foundation::CloseHandle(snapshot).unwrap();
         found.expect("eigener Prozess")
@@ -249,21 +257,21 @@ fn parent_pid() -> u32 {
 
 fn child_pid(parent: u32) -> u32 {
     use windows::Win32::System::Diagnostics::ToolHelp::*;
-    // SAFETY: Schnappschuss mit gesetzter Strukturgröße, danach geschlossen.
+    // SAFETY: Snapshot with set structure size, then closed.
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).unwrap();
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        let mut more = Process32FirstW(snapshot, &mut entry);
+        let mut more = Process32FirstW(snapshot, &raw mut entry);
         let mut found = None;
         while more.is_ok() {
             if entry.th32ParentProcessID == parent {
                 found = Some(entry.th32ProcessID);
                 break;
             }
-            more = Process32NextW(snapshot, &mut entry);
+            more = Process32NextW(snapshot, &raw mut entry);
         }
         windows::Win32::Foundation::CloseHandle(snapshot).unwrap();
         found.expect("eigener Testkindprozess")
@@ -284,8 +292,8 @@ fn silent_target_start_stop_writes_valid_wav() {
     assert_eq!(summary.reason, EndReason::Stopped);
     let left = read_left(&path);
     assert_eq!(left.len() as u64, summary.frames);
-    // Im ersten Lauf war ein stilles Ziel nicht digital null, sondern ±1 LSB
-    // (Folgerung: Dithering der Formatumwandlung). Mehr gilt als Fremdsignal.
+    // In the first run, a silent goal was not digitally zero, but ±1 LSB (consequence:
+    // dithering of format conversion). More than just a foreign signal.
     let peak = left.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     println!("stilles Ziel, Spitzenwert: {peak}");
     assert!(peak <= 1.0, "stilles Ziel liefert Signal: {peak}");
@@ -293,6 +301,43 @@ fn silent_target_start_stop_writes_valid_wav() {
 
     let again = Recording::start(helper.0.id(), &path).map(|_| ());
     assert!(matches!(again, Err(Error::Io(_))), "{again:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn dropped_process_recording_removes_its_part_file() {
+    let dir = temp_dir("worker-drop");
+    let path = dir.join("a.wav");
+    let helper = Owned(spawn_helper(0, None, 20_000));
+    let recording = crate::process_loopback::ProcessRecording::start(helper.0.id(), path.clone())
+        .expect("Start");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match recording.try_event() {
+            Ok(crate::process_loopback::Event::Started(_)) => break,
+            Ok(crate::process_loopback::Event::Finished(result)) => {
+                panic!("vorzeitig beendet: {result:?}")
+            }
+            Ok(_) | Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(error) => panic!("Arbeiter beendet: {error:?}"),
+        }
+        assert!(Instant::now() < deadline, "Aufnahme startet nicht");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        1,
+        "Teildatei während der Aufnahme"
+    );
+    let dropped = Instant::now();
+    drop(recording);
+    println!("Verwerfen dauerte {:?}", dropped.elapsed());
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        0,
+        "Teildatei nach dem Verwerfen"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -519,7 +564,7 @@ fn target_exit_ends_recording() {
 #[ignore = "spielt leise Testtöne auf dem Standardausgang"]
 fn only_the_selected_tree_is_captured() {
     let dir = temp_dir("tones");
-    // A spielt 1000 Hz und hat ein Kind mit 600 Hz; B ist unabhängig von A.
+    // A plays 1000 Hz and has a child with 600 Hz; B is independent of A.
     let a = Owned(spawn_helper(1000, Some(600), 5000));
     let b = Owned(spawn_helper(1700, None, 5000));
     std::thread::sleep(Duration::from_millis(800));
@@ -550,10 +595,10 @@ fn only_the_selected_tree_is_captured() {
     assert!(results.iter().all(|&ok| ok), "{results:?}");
 }
 
-/// Messung: Erfasst die Prozessaufnahme einen Prozess, der nicht auf dem
-/// Standardgerät, sondern auf einem zweiten aktiven Wiedergabegerät spielt?
-/// Das Gerät wird selbst gewählt (erstes aktive Gerät außer dem
-/// Standardgerät). Ohne zweites Gerät endet der Test mit einem Hinweis.
+/// Measurement: Does the process recording record a process that does not play on the
+/// standard device, but on a second active playback device? The device itself is selected
+/// (first active device except the standard device). Without a second device, the test ends
+/// with a hint.
 #[test]
 #[ignore = "spielt leise Testtöne auf einem zweiten Ausgabegerät"]
 fn tone_on_a_second_device_is_captured() {
@@ -585,7 +630,7 @@ fn tone_on_a_second_device_is_captured() {
         .env_remove("PL_HELPER_WAIT_FOR_STDIN")
         .stdout(Stdio::null());
     let on_second = Owned(command.spawn().unwrap());
-    // Gegenprobe auf dem Standardgerät.
+    // Cross-test on the standard instrument.
     let on_default = Owned(spawn_helper(1700, None, 5000));
     std::thread::sleep(Duration::from_millis(800));
     let (path_second, path_default) = (dir.join("second.wav"), dir.join("default.wav"));
@@ -613,7 +658,7 @@ Standard {sum_default:?}"
     );
 }
 
-/// Länge der Aufnahme gegen die verstrichene Zeit (stilles eigenes Ziel).
+/// Length of the recording against the elapsed time (silent own goal).
 #[test]
 #[ignore = "läuft eine Minute"]
 fn one_minute_duration_matches_clock() {
@@ -635,13 +680,12 @@ fn one_minute_duration_matches_clock() {
     assert!((seconds - elapsed).abs() < 0.25);
 }
 
-/// Das Ziel endet, sein Kind läuft weiter: Die Aufnahme endet mit dem Ziel.
+/// The goal ends, his child continues: The recording ends with the goal.
 #[test]
 fn surviving_child_does_not_keep_recording_alive() {
     let dir = temp_dir("orphan");
     let path = dir.join("a.wav");
-    // Der Hilfsprozess startet ein Kind und endet selbst nach 1,5 s, ohne es
-    // zu beenden.
+    // The auxiliary process starts a child and ends even after 1.5 s without ending it.
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args([
@@ -671,7 +715,7 @@ fn surviving_child_does_not_keep_recording_alive() {
 #[ignore = "wird nur von anderen Tests als Hilfsprozess gestartet"]
 fn orphaning_helper() {
     if std::env::var("PL_ORPHAN").is_ok() {
-        // Das stille Kind beendet sich nach 4 s selbst.
+        // The silent child ends itself after 4 seconds.
         let child = spawn_helper(0, None, 4000);
         std::thread::sleep(Duration::from_millis(1500));
         drop(child);
@@ -695,7 +739,7 @@ fn many_start_stop_cycles_leave_only_finished_files() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// Wird `Recording` ohne `stop` verworfen, bleibt keine Datei zurück.
+/// If `Recording` is discarded without `stop`, no file remains.
 #[test]
 fn dropping_a_recording_leaves_no_file() {
     let dir = temp_dir("drop");
@@ -708,7 +752,7 @@ fn dropping_a_recording_leaves_no_file() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// Veröffentlicht eine gelungene Aufnahme und liefert ihre Kennzahlen.
+/// Publishes a successful recording and delivers its key figures.
 fn published(captured: Captured) -> Summary {
     captured.wav.publish().expect("Veröffentlichung");
     captured.summary

@@ -1,14 +1,12 @@
-//! Sucht in einer fertigen Aufnahme nach abrupter Stille in der Musik.
+//! Look for abrupt silence in the music in a finished recording.
 //!
-//! Die Prozessaufnahme meldet nur Lücken, die an den Zeitstempeln der Pakete
-//! erkennbar sind. Dieser Blick auf den Inhalt findet auch Aussetzer, die
-//! schon in den gelieferten Paketen stecken.
+//! Process capture detects gaps in packet timestamps. Inspecting the samples also reveals
+//! dropouts present in the incoming packets.
 //!
-//! Gemessen am 11-12-2026 an 100 Aufnahmen mit zusammen 7,37 Stunden: Die
-//! Regel unten trifft genau die drei bekannten Lücken (1440, 960 und 960
-//! Frames) und sonst nichts. Ein Titel kann solche Stille trotzdem absichtlich
-//! enthalten; sie liegt dann in jeder Aufnahme an derselben Stelle (siehe
-//! [`same_place`]).
+//! Measured on 11-12-2026 on 100 recordings with a total of 7.37 hours: The rule below meets
+//! exactly the three known gaps (1440, 960 and 960 frames) and nothing else. A track can
+//! still contain such silence intentionally; it is then in the same place in each recording
+//! (see [`same_place`]).
 
 #![forbid(unsafe_code)]
 
@@ -19,32 +17,32 @@ use crate::pcm_file::{self, Frame};
 use crate::process_capture::levels::{LevelFeed, Meter, BLOCK_FRAMES};
 use crate::process_capture::{Gap, Level};
 
-/// So viele stille Frames gelten frühestens als Aussetzer.
+/// So many silent frames are at the earliest considered dropouts.
 const MIN_FRAMES: u64 = 24;
-/// Stille ist hier ein Wert bis ±1: Die Formatumwandlung von Windows rauscht
-/// auch ohne Ton um eine Stufe.
+/// Silence here is a value up to ±1: The format conversion of Windows rushes even without
+/// sound by one level.
 const QUIET: u16 = 1;
-/// So nah an der Stille muss laute Musik liegen. Dadurch fallen Ausklänge und
-/// Pausen heraus, die leise beginnen und enden.
+/// So close to the silence must be loud music. As a result, sounds and pauses fall out,
+/// which begin and end quietly.
 const NEAR: u64 = 48;
-/// Ab diesem Spitzenwert gilt die Musik daneben als laut.
+/// From this peak value, the music next to it is considered loud.
 const LOUD: u16 = 300;
 
-/// Größter Unterschied der Lage derselben Stelle in zwei Aufnahmen und der
-/// Länge ihrer Stille, in Frames.
+/// Largest difference in the location of the same spot in two recordings and the length of
+/// their silence, in frames.
 const SAME_PLACE: u64 = crate::gap_repair::MAX_SHIFT;
 const SAME_LENGTH: u64 = crate::gap_repair::LEFTOVER;
 
-/// Nimmt die Frames einer Aufnahme der Reihe nach auf.
+/// Records the frames of a recording in turn.
 #[derive(Default)]
 struct Detector {
     index: u64,
-    /// Erster Frame mit Signal; davor liegt der stille Vorlauf.
+    /// First frame with signal; in front of it lies the silent lead.
     first_signal: Option<u64>,
-    /// Beginn der laufenden Stille.
+    /// The beginning of the ongoing silence.
     quiet_since: Option<u64>,
     last_loud: Option<u64>,
-    /// Stille, auf die noch laute Musik folgen kann.
+    /// Silence, which can be followed by loud music.
     open: Vec<Gap>,
     found: Vec<Gap>,
 }
@@ -83,7 +81,7 @@ impl Detector {
         }
     }
 
-    /// Stille unmittelbar vor dem Dateiende gehört zum Ausklang.
+    /// Silence immediately before the end of the file is part of the ending.
     fn finish(mut self) -> Vec<Gap> {
         let total = self.index;
         self.found
@@ -93,11 +91,11 @@ impl Detector {
     }
 }
 
-/// Stellen mit abrupter Stille in einer FLAC oder WAV der App, aufsteigend.
+/// Positions with abrupt silence in a FLAC or WAV of the app, ascending.
 ///
 /// # Errors
 ///
-/// Lesefehler und Dateien in einem anderen Format.
+/// Reading errors and files in another format.
 pub fn find(path: &Path) -> io::Result<Vec<Gap>> {
     let mut detector = Detector::default();
     pcm_file::visit(path, |frame| {
@@ -107,28 +105,28 @@ pub fn find(path: &Path) -> io::Result<Vec<Gap>> {
     Ok(detector.finish())
 }
 
-/// Wahr, wenn beide Stellen in zwei Aufnahmen desselben Titels dieselbe
-/// Stille zeigen. Sie gehört dann zum Titel.
+/// True if both passages show the same silence in two recordings of the same track. It's
+/// part of the track.
 pub fn same_place(a: &Gap, b: &Gap) -> bool {
     a.start.abs_diff(b.start) <= SAME_PLACE && a.frames.abs_diff(b.frames) <= SAME_LENGTH
 }
 
-/// Was die Pegelanzeige für eine gespeicherte Aufnahme braucht.
+/// What the signal level indicator needs for a stored recording.
 #[derive(Debug)]
 pub struct Overview {
-    /// Pegel je 50 ms.
+    /// signal level per 50 ms.
     pub levels: Vec<Level>,
-    /// Siehe [`find`].
+    /// See [`find`].
     pub silences: Vec<Gap>,
-    /// Länge der Datei.
+    /// Length of file.
     pub frames: u64,
 }
 
-/// Liest eine gespeicherte Aufnahme für die Anzeige.
+/// Read a stored recording for the display.
 ///
 /// # Errors
 ///
-/// Wie [`find`].
+/// Like [`find`].
 pub fn overview(path: &Path) -> io::Result<Overview> {
     let feed = LevelFeed::default();
     let mut meter = Meter::new(feed.clone());
@@ -140,7 +138,11 @@ pub fn overview(path: &Path) -> io::Result<Overview> {
         meter.add(&frame);
         frames += 1;
         if frames.is_multiple_of(u64::from(BLOCK_FRAMES)) {
-            levels.append(&mut feed.lock().unwrap_or_else(|e| e.into_inner()));
+            levels.append(
+                &mut feed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
         }
         true
     })?;
@@ -152,6 +154,14 @@ pub fn overview(path: &Path) -> io::Result<Overview> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::items_after_statements,
+    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+)]
 mod tests {
     use super::*;
 
@@ -159,7 +169,7 @@ mod tests {
         Gap { start, frames }
     }
 
-    /// Lauter Ton mit Stille (Werte ±1) an den genannten Stellen.
+    /// Loud tone with silence (values ±1) in the mentioned places.
     fn tone(frames: u64, holes: &[Gap]) -> Vec<Frame> {
         (0..frames)
             .map(|index| {
@@ -185,8 +195,11 @@ mod tests {
     fn abrupt_silence_in_loud_music_is_found() {
         let holes = [gap(1_000, 480), gap(3_000, MIN_FRAMES)];
         assert_eq!(scan(tone(5_000, &holes)), holes);
-        // Kürzere Stille kommt auch in normaler Musik vor.
-        assert!(scan(tone(5_000, &[gap(1_000, MIN_FRAMES - 1)])).is_empty());
+        // Shorter silence also occurs in normal music.
+        assert_eq!(
+            scan(tone(5_000, &[gap(1_000, MIN_FRAMES - 1)])),
+            Vec::<Gap>::new()
+        );
     }
 
     #[test]
@@ -202,21 +215,27 @@ mod tests {
         };
         let hole = [gap(1_000, 480)];
         let music = || tone(5_000, &hole).into_iter().enumerate();
-        // Nur danach oder nur davor laut.
+        // Only after or only before loud.
         assert_eq!(scan(music().map(quiet_music(0, 1_000))), hole);
         assert_eq!(scan(music().map(quiet_music(1_480, 5_000))), hole);
-        // Auf beiden Seiten leise: Pause im Titel.
-        assert!(scan(music().map(quiet_music(1_000 - NEAR, 1_480 + NEAR))).is_empty());
+        // On both sides quietly: pause in the track.
+        assert_eq!(
+            scan(music().map(quiet_music(1_000 - NEAR, 1_480 + NEAR))),
+            Vec::<Gap>::new()
+        );
     }
 
     #[test]
     fn silence_before_and_after_the_title_is_no_dropout() {
         let edges = [gap(0, 2_000), gap(4_000, 1_000)];
-        assert!(scan(tone(5_000, &edges)).is_empty());
-        // Die ersten Frames nach dem Vorlauf sind noch Titelanfang.
-        assert!(scan(tone(5_000, &[gap(0, 2_000), gap(2_040, 100)])).is_empty());
-        assert!(scan(Vec::new()).is_empty());
-        assert!(scan(vec![[0, 0]; 500]).is_empty());
+        assert_eq!(scan(tone(5_000, &edges)), Vec::<Gap>::new());
+        // The first frames after the lead are still track start.
+        assert_eq!(
+            scan(tone(5_000, &[gap(0, 2_000), gap(2_040, 100)])),
+            Vec::<Gap>::new()
+        );
+        assert_eq!(scan(Vec::new()), Vec::<Gap>::new());
+        assert_eq!(scan(vec![[0, 0]; 500]), Vec::<Gap>::new());
     }
 
     #[test]
@@ -252,7 +271,7 @@ mod tests {
         assert!(super::overview(&dir.path().join("fehlt.flac")).is_err());
     }
 
-    /// Echte Aufnahmen unter `DROPOUTS_DIR`; die Dateien werden nur gelesen.
+    /// Real recording under `DROPOUTS_DIR`; the files are only read.
     #[test]
     #[ignore = "braucht echte Aufnahmen in DROPOUTS_DIR"]
     fn real_recordings_are_scanned() {

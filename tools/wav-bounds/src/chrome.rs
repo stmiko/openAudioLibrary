@@ -1,24 +1,23 @@
-//! Fensterrahmen und Erscheinungsbild: dunkles Farbschema im Stil von
-//! Windows 11, Systemschriften, goldene Titelleiste mit eigenen
-//! Fensterschaltflaechen und Randbereiche zum Aendern der Groesse.
+//! Window Frames and Appearance: dark color scheme in the style of Windows 11, system fonts,
+//! gold trackbar with its own window buttons and edge areas to change size.
 
 use egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, Vec2};
 
-/// Fensterhintergrund.
+/// Window background.
 pub const BACKGROUND: Color32 = Color32::from_rgb(32, 32, 32);
-/// Seitenleiste.
+/// Sidebar.
 pub const SIDEBAR: Color32 = Color32::from_rgb(28, 28, 28);
-/// Flaeche einer Karte.
+/// Area of a map.
 pub const CARD: Color32 = Color32::from_rgb(43, 43, 43);
-/// Rand einer Karte.
+/// The edge of a map.
 pub const CARD_STROKE: Color32 = Color32::from_rgb(54, 54, 54);
-/// Normaler Text.
+/// Ordinary text.
 pub const TEXT: Color32 = Color32::from_rgb(255, 255, 255);
-/// Zweitrangiger Text.
+/// Secondary text.
 pub const MUTED: Color32 = Color32::from_rgb(157, 157, 157);
-/// Akzentfarbe fuer Auswahl, Regler und Markierungen.
+/// Accent color for selection, regulators and markings.
 pub const ACCENT: Color32 = Color32::from_rgb(96, 205, 255);
-/// Hinweise auf Fehler.
+/// indications of errors.
 pub const CRITICAL: Color32 = Color32::from_rgb(255, 153, 164);
 
 const GOLD: Color32 = Color32::from_rgb(212, 175, 55);
@@ -26,17 +25,16 @@ const GOLD_HOVER: Color32 = Color32::from_rgb(190, 154, 40);
 const GOLD_TEXT: Color32 = Color32::from_rgb(32, 26, 8);
 const CLOSE_HOVER: Color32 = Color32::from_rgb(196, 43, 28);
 
-/// Hoehe der Titelleiste.
+/// Height of the track bar.
 const TITLE_HEIGHT: f32 = 32.0;
-/// Breite des Randbereichs, an dem sich die Fenstergroesse aendern laesst.
+/// Width of the edge region at which the window size can be changed.
 const RESIZE_BORDER: f32 = 6.0;
 
-/// Schriftfamilie fuer Ueberschriften.
+/// Type family for headings.
 pub const SEMIBOLD: &str = "semibold";
 const ICONS: &str = "caption_icons";
 
-/// Merkt sich, ob die Symbolschrift fuer die Fensterschaltflaechen geladen
-/// werden konnte.
+/// Note whether the symbol font for the window buttons could be loaded.
 #[derive(Debug, Clone, Copy)]
 pub struct Chrome {
     icons: bool,
@@ -49,7 +47,7 @@ fn system_font(names: &[&str]) -> Option<Vec<u8>> {
         .find_map(|name| std::fs::read(fonts.join(name)).ok())
 }
 
-/// Setzt eine Schrift an die erste Stelle ihrer Familie.
+/// Put a scripture in the first place of your family.
 fn add_font(fonts: &mut egui::FontDefinitions, name: &str, bytes: Vec<u8>, family: FontFamily) {
     fonts.font_data.insert(
         name.to_owned(),
@@ -62,8 +60,8 @@ fn add_font(fonts: &mut egui::FontDefinitions, name: &str, bytes: Vec<u8>, famil
         .insert(0, name.to_owned());
 }
 
-/// Laedt die Windows-Schriften und setzt das Farbschema. Fehlt eine Schrift,
-/// bleibt die mitgelieferte Schrift von egui in Gebrauch.
+/// Downloads the Windows fonts and sets the color scheme. If a font is missing, the supplied
+/// font of egui remains in use.
 pub fn configure(ctx: &egui::Context) -> Chrome {
     let mut fonts = egui::FontDefinitions::default();
     if let Some(bytes) = system_font(&["segoeui.ttf"]) {
@@ -72,8 +70,8 @@ pub fn configure(ctx: &egui::Context) -> Chrome {
     if let Some(bytes) = system_font(&["consola.ttf"]) {
         add_font(&mut fonts, "consolas", bytes, FontFamily::Monospace);
     }
-    // Die Familie gibt es immer, notfalls nur mit den normalen Schriften,
-    // damit eine Verwendung nie auf eine unbekannte Familie trifft.
+    // The family always exists, if necessary only with the normal writings, so that a use
+    // never meets an unknown family.
     let proportional = fonts
         .families
         .get(&FontFamily::Proportional)
@@ -90,8 +88,8 @@ pub fn configure(ctx: &egui::Context) -> Chrome {
             FontFamily::Name(SEMIBOLD.into()),
         );
     }
-    // Glyphen der Fensterschaltflaechen: Microsoft Learn, "Segoe Fluent
-    // Icons font", Abschnitt Chrome; unter Windows 10 "Segoe MDL2 Assets".
+    // Window button glyphs from Microsoft Learn, “Segoe Fluent Icons font”, Chrome section.
+    // Windows 10 uses “Segoe MDL2 Assets”.
     let icons = system_font(&["SegoeIcons.ttf", "segmdl2.ttf"]);
     let chrome = Chrome {
         icons: icons.is_some(),
@@ -156,7 +154,7 @@ pub fn configure(ctx: &egui::Context) -> Chrome {
     chrome
 }
 
-/// Karte mit Ueberschrift, wie die Einstellungsgruppen unter Windows 11.
+/// Map with heading, like the settings groups on Windows 11.
 pub fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::default()
         .fill(CARD)
@@ -180,7 +178,7 @@ pub fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -
 }
 
 impl Chrome {
-    /// Zeichnet die goldene Titelleiste mit Titel und Fensterschaltflaechen.
+    /// Draws the gold trackbar with track and window buttons.
     pub fn title_bar(self, ui: &mut egui::Ui, title: &str) {
         egui::Panel::top("title_bar")
             .exact_size(TITLE_HEIGHT)
@@ -261,9 +259,8 @@ impl Chrome {
     }
 }
 
-/// Randbereiche, ueber die sich das rahmenlose Fenster in der Groesse
-/// aendern laesst. egui-winit reicht `BeginResize` an
-/// `Window::drag_resize_window` weiter.
+/// Edge areas over which the frameless window can be changed in size. egui-winit passes
+/// `BeginResize` on to `Window::drag_resize_window`.
 pub fn resize_border(ui: &egui::Ui) {
     use egui::viewport::ResizeDirection::{
         East, North, NorthEast, NorthWest, South, SouthEast, SouthWest, West,
@@ -345,9 +342,8 @@ const SLIDER_HEIGHT: f32 = 22.0;
 const RAIL_HEIGHT: f32 = 4.0;
 const THUMB_RADIUS: f32 = 9.0;
 
-/// Schlanker Regler im Stil von Windows 11 mit Eingabefeld fuer den Wert.
-/// Pfeiltasten verschieben den Wert um einen Schritt, solange der Regler
-/// den Fokus hat.
+/// Slender controller in the style of Windows 11 with input field for the value. Arrow keys
+/// move the value one step as long as the controller has the focus.
 pub fn slider<Num: egui::emath::Numeric>(
     ui: &mut egui::Ui,
     value: &mut Num,
@@ -413,7 +409,7 @@ pub fn slider<Num: egui::emath::Numeric>(
         );
         let center = egui::pos2(x, y);
         painter.circle(center, THUMB_RADIUS, THUMB, Stroke::new(1.0, THUMB_RING));
-        // Der Punkt waechst bei Beruehrung und schrumpft beim Ziehen.
+        // The point grows when touched and shrinks when pulled.
         let dot = if response.is_pointer_button_down_on() {
             4.0
         } else if response.hovered() || response.has_focus() {

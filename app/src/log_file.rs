@@ -1,50 +1,53 @@
-//! Protokolldateien im Unterordner `log` des Ausgabeordners.
+//! Log files in the subfolder `log` of the output folder.
 //!
-//! Jeder App-Start legt eine neue Datei `Protokoll DD-MM-YYYY HH-MM-SS.log`
-//! an. Danach bleiben nur die neuesten [`KEEP`] Dateien dieses Musters
-//! erhalten; ältere werden entfernt. Andere Dateien im Ordner werden nie
-//! angefasst.
+//! Each app launch creates a new `Protokoll DD-MM-YYYY HH-MM-SS.log` file, or
+//! `Log DD-MM-YYYY HH-MM-SS.log` when the interface is English. After that, only the latest
+//! [`KEEP`] files of either pattern will remain; older ones will be removed. Other files in
+//! the folder are never touched.
 
 #![forbid(unsafe_code)]
 
+use crate::{tr, trf};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Höchstzahl der Protokolldateien einschließlich der neuen.
+/// Maximum number of log files including new ones.
 pub const KEEP: usize = 5;
 
-const PREFIX: &str = "Protokoll ";
+/// Name prefixes of log files, German and English; both count for the rotation.
+const PREFIXES: [&str; 2] = ["Protokoll ", "Log "];
 const SUFFIX: &str = ".log";
 
-/// Neu angelegte Protokolldatei und das Ergebnis der Rotation.
+/// Newly created log file and the result of the rotation.
 #[derive(Debug)]
 pub struct Opened {
-    /// Die neue, leere Datei.
+    /// The new, empty file.
     pub file: File,
-    /// Ihr Pfad.
+    /// Your path.
     pub path: PathBuf,
-    /// Entfernte ältere Dateien.
+    /// Removed older files.
     pub removed: Vec<PathBuf>,
-    /// Ältere Dateien, die nicht entfernt werden konnten, mit Grund.
+    /// Older files that could not be removed, with reason.
     pub failed: Vec<(PathBuf, io::Error)>,
 }
 
-/// Legt in `dir` eine neue Protokolldatei an und entfernt danach ältere,
-/// bis höchstens [`KEEP`] übrig sind. `stamp` ist die Ortszeit des Starts
-/// als `DD-MM-YYYY HH-MM-SS`. Gibt es den Namen schon, wird ` (2)` usw.
-/// angehängt; eine vorhandene Datei wird nie überschrieben.
+/// Creates a new log file in `dir` and then removes older ones until at most [`KEEP`] is
+/// left. `stamp` is the local time of launch as `DD-MM-YYYY HH-MM-SS`. If the name already
+/// exists, ` (2)` etc. is attached; an existing file is never overwritten.
 ///
 /// # Errors
 ///
-/// Der Ordner oder die Datei lässt sich nicht anlegen, oder `stamp` hat
-/// nicht die erwartete Form. Fehler beim Entfernen älterer Dateien stehen in
-/// [`Opened::failed`].
+/// The folder or file cannot be created, or `stamp` does not have the expected form. Error
+/// in removing older files is in [`Opened::failed`].
 pub fn open(dir: &Path, stamp: &str) -> io::Result<Opened> {
     if parse_stamp(stamp).is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("Ungültiger Zeitstempel für die Protokolldatei: {stamp}"),
+            trf!(
+                "Ungültiger Zeitstempel für die Protokolldatei: {stamp}",
+                "Invalid timestamp for the log file: {stamp}"
+            ),
         ));
     }
     fs::create_dir_all(dir)?;
@@ -61,8 +64,8 @@ pub fn open(dir: &Path, stamp: &str) -> io::Result<Opened> {
             older.push((key, candidate));
         }
     }
-    // Die neue Datei zählt immer mit, auch wenn die Uhr zurückgestellt wurde
-    // und ihr Name älter wirkt als vorhandene.
+    // The new file always counts, even if the watch has been reset and its name looks older
+    // than existing ones.
     older.sort();
     let excess = older.len().saturating_sub(KEEP - 1);
     let mut removed = Vec::new();
@@ -83,30 +86,37 @@ pub fn open(dir: &Path, stamp: &str) -> io::Result<Opened> {
 
 fn create_unique(dir: &Path, stamp: &str) -> io::Result<(File, PathBuf)> {
     for index in 1u32..=100 {
+        let prefix = tr!("Protokoll ", "Log ");
         let name = if index == 1 {
-            format!("{PREFIX}{stamp}{SUFFIX}")
+            format!("{prefix}{stamp}{SUFFIX}")
         } else {
-            format!("{PREFIX}{stamp} ({index}){SUFFIX}")
+            format!("{prefix}{stamp} ({index}){SUFFIX}")
         };
         let path = dir.join(name);
         match File::options().write(true).create_new(true).open(&path) {
             Ok(file) => return Ok((file, path)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
-        "Kein freier Name für die Protokolldatei",
+        tr!(
+            "Kein freier Name für die Protokolldatei",
+            "No free name for the log file"
+        ),
     ))
 }
 
-/// Sortierschlüssel: Jahr, Monat, Tag, Stunde, Minute, Sekunde, Zähler.
+/// Sorting key: year, month, day, hour, minute, second, counter.
 type Key = (u32, u32, u32, u32, u32, u32, u32);
 
-/// Schlüssel zu einem Dateinamen dieses Musters, sonst `None`.
+/// Key to a filename of this pattern, otherwise `None`.
 fn parse_name(name: &str) -> Option<Key> {
-    let inner = name.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
+    let inner = PREFIXES
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))?
+        .strip_suffix(SUFFIX)?;
     let (stamp, index) = match inner.split_once(" (") {
         Some((stamp, rest)) => {
             let index: u32 = rest.strip_suffix(')')?.parse().ok()?;
@@ -118,7 +128,7 @@ fn parse_name(name: &str) -> Option<Key> {
     Some((year, month, day, hour, minute, second, index))
 }
 
-/// `DD-MM-YYYY HH-MM-SS` als (Tag, Monat, Jahr, Stunde, Minute, Sekunde).
+/// `DD-MM-YYYY HH-MM-SS` as (day, month, year, hour, minute, second).
 fn parse_stamp(stamp: &str) -> Option<(u32, u32, u32, u32, u32, u32)> {
     let (date, time) = stamp.split_once(' ')?;
     let number = |text: &str, digits: usize| -> Option<u32> {
@@ -191,6 +201,28 @@ mod tests {
     }
 
     #[test]
+    fn english_names_rotate_together_with_german_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        for day in 1..=4 {
+            drop(open(dir.path(), &format!("{day:02}-12-2026 10-00-00")).unwrap());
+        }
+        crate::i18n::use_for_test(crate::i18n::Language::English);
+        let opened = open(dir.path(), "07-12-2026 11-00-00").unwrap();
+        let again = open(dir.path(), "07-12-2026 11-00-00").unwrap();
+        crate::i18n::use_for_test(crate::i18n::Language::German);
+        assert_eq!(opened.path, dir.path().join("Log 07-12-2026 11-00-00.log"));
+        assert_eq!(
+            again.path,
+            dir.path().join("Log 07-12-2026 11-00-00 (2).log")
+        );
+        assert_eq!(
+            again.removed,
+            [dir.path().join("Protokoll 01-12-2026 10-00-00.log")]
+        );
+        assert_eq!(names(dir.path()).len(), KEEP);
+    }
+
+    #[test]
     fn same_second_gets_a_counter_and_never_overwrites() {
         let dir = tempfile::tempdir().unwrap();
         let first = open(dir.path(), "07-12-2026 11-00-00").unwrap();
@@ -222,7 +254,7 @@ mod tests {
     fn malformed_stamps_and_names_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
         assert!(open(dir.path(), "2026-12-07 11:00:00").is_err());
-        assert!(names(dir.path()).is_empty());
+        assert_eq!(names(dir.path()), Vec::<String>::new());
         assert_eq!(parse_name("Protokoll 07-12-2026 11-00-00 (x).log"), None);
         assert_eq!(parse_name("Protokoll 07-12-2026 11-00.log"), None);
         assert_eq!(

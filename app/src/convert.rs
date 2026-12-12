@@ -1,36 +1,45 @@
-//! Umwandlung vorhandener WAV- und FLAC-Aufnahmen in andere Formate.
+//! Conversion of existing WAV and FLAC recordings into other formats.
 //!
-//! Jede Datei wird zuerst unter einem Zwischennamen im selben Ordner
-//! geschrieben, danach zurückgelesen und geprüft und erst dann unter ihrem
-//! endgültigen Namen veröffentlicht. Bestehende Dateien werden nie
-//! überschrieben. Das Original bleibt erhalten, bis der Benutzer es nach
-//! der Umwandlung ausdrücklich löscht.
+//! Each file is first written under an intermediate name in the same folder, then read back
+//! and checked, and only then published under its final name. Existing files are never
+//! overwritten. The original is preserved until the user explicitly deletes it after the
+//! conversion.
 
-use crate::{app_log, audio_tags, flac, history_store};
+use crate::{app_log, audio_tags, flac, history_store, numeric};
+use crate::{tr, trf};
 use std::{
     fs::File,
     io::{self, BufReader, BufWriter, Write},
     num::{NonZeroU32, NonZeroU8},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Mutex,
     },
 };
 use windows::{
     core::HSTRING,
     Win32::{
-        Media::MediaFoundation::*,
+        Media::MediaFoundation::{
+            IMFMediaType, IMFSinkWriter, MFAudioFormat_AAC, MFAudioFormat_MP3, MFAudioFormat_PCM,
+            MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
+            MFCreateSourceReaderFromURL, MFMediaType_Audio, MFShutdown, MFStartup, MFSTARTUP_FULL,
+            MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+            MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+            MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READERF_ENDOFSTREAM,
+            MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_VERSION,
+        },
         System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
     },
 };
 
-/// Frames pro Lese- und Schreibblock.
+/// Frames per read and write block.
 const CHUNK_FRAMES: usize = 4800;
-/// Präfix der Zwischendateien; sie tauchen in der Dateiliste nicht auf.
-const TEMP_PREFIX: &str = "~konvertierung-";
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+/// Prefix of the intermediate files; they do not appear in the file list.
+pub(crate) const TEMP_PREFIX: &str = "~konvertierung-";
+static NEXT_TEMP: AtomicU32 = AtomicU32::new(0);
 
+/// Target format of a conversion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Mp3,
@@ -42,6 +51,7 @@ pub enum Target {
 }
 
 impl Target {
+    /// All target formats in the order of the selection list.
     pub const ALL: [Self; 6] = [
         Self::Mp3,
         Self::M4a,
@@ -51,17 +61,19 @@ impl Target {
         Self::Wav,
     ];
 
+    /// Display name with bitrate or quality level.
     pub fn label(self) -> &'static str {
         match self {
             Self::Mp3 => "MP3 (320 kbit/s)",
             Self::M4a => "AAC/M4A (192 kbit/s)",
             Self::Opus => "Opus (160 kbit/s)",
-            Self::Vorbis => "Ogg Vorbis (Qualität 6)",
-            Self::Flac => "FLAC (verlustfrei)",
-            Self::Wav => "WAV (unkomprimiert)",
+            Self::Vorbis => tr!("Ogg Vorbis (Qualität 6)", "Ogg Vorbis (quality 6)"),
+            Self::Flac => tr!("FLAC (verlustfrei)", "FLAC (lossless)"),
+            Self::Wav => tr!("WAV (unkomprimiert)", "WAV (uncompressed)"),
         }
     }
 
+    /// File extension without point.
     pub fn extension(self) -> &'static str {
         match self {
             Self::Mp3 => "mp3",
@@ -72,9 +84,20 @@ impl Target {
             Self::Wav => "wav",
         }
     }
+
+    /// The container in which the output bears its particulars.
+    fn container(self) -> audio_tags::Container {
+        match self {
+            Self::Mp3 => audio_tags::Container::Mp3,
+            Self::M4a => audio_tags::Container::Mp4,
+            Self::Opus | Self::Vorbis => audio_tags::Container::Ogg,
+            Self::Flac => audio_tags::Container::Flac,
+            Self::Wav => audio_tags::Container::Wav,
+        }
+    }
 }
 
-/// Ein Block verschachtelter Samples aus der Quelle.
+/// A block of nested samples from the source.
 enum Samples<'a> {
     Int { data: &'a [i32], bits: u16 },
     Float(&'a [f32]),
@@ -92,8 +115,11 @@ impl Samples<'_> {
         out.clear();
         match self {
             Self::Int { data, bits } => {
-                let scale = 1.0 / (1u64 << (bits - 1)) as f32;
-                out.extend(data.iter().map(|value| *value as f32 * scale));
+                let scale = 1.0 / numeric::f32_from_f64(numeric::f64_from_u64(1u64 << (bits - 1)));
+                out.extend(
+                    data.iter()
+                        .map(|value| numeric::f32_from_i32(*value) * scale),
+                );
             }
             Self::Float(data) => out.extend_from_slice(data),
         }
@@ -102,19 +128,22 @@ impl Samples<'_> {
     fn to_i16(&self, out: &mut Vec<i16>) {
         out.clear();
         match self {
-            Self::Int { data, bits: 16 } => out.extend(data.iter().map(|value| *value as i16)),
+            // 16-bit data is in the value range of i16; `saturating_i16` therefore does not
+            // change it.
+            Self::Int { data, bits: 16 } => out.extend(
+                data.iter()
+                    .map(|value| numeric::saturating_i16(f64::from(*value))),
+            ),
             Self::Int { data, bits } => {
-                let scale = 32767.0 / (1u64 << (bits - 1)) as f64;
+                let scale = 32767.0 / numeric::f64_from_u64(1u64 << (bits - 1));
                 out.extend(
-                    data.iter().map(|value| {
-                        (*value as f64 * scale).round().clamp(-32768.0, 32767.0) as i16
-                    }),
+                    data.iter()
+                        .map(|value| numeric::saturating_i16((f64::from(*value) * scale).round())),
                 );
             }
-            Self::Float(data) => out.extend(
-                data.iter()
-                    .map(|value| (value.clamp(-1.0, 1.0) * 32767.0).round() as i16),
-            ),
+            Self::Float(data) => out.extend(data.iter().map(|value| {
+                numeric::saturating_i16(f64::from((value.clamp(-1.0, 1.0) * 32767.0).round()))
+            })),
         }
     }
 
@@ -151,11 +180,24 @@ fn source_info(path: &Path) -> io::Result<SourceInfo> {
         let stream = reader.streaminfo();
         SourceInfo {
             rate: stream.sample_rate,
-            channels: stream.channels as u16,
-            frames: stream
-                .samples
-                .ok_or_else(|| invalid("FLAC-Datei ohne Längenangabe"))?,
-            bits: stream.bits_per_sample as u16,
+            channels: u16::try_from(stream.channels).map_err(|_| {
+                invalid(tr!(
+                    "FLAC-Datei mit zu vielen Kanälen",
+                    "FLAC file with too many channels"
+                ))
+            })?,
+            frames: stream.samples.ok_or_else(|| {
+                invalid(tr!(
+                    "FLAC-Datei ohne Längenangabe",
+                    "FLAC file without length"
+                ))
+            })?,
+            bits: u16::try_from(stream.bits_per_sample).map_err(|_| {
+                invalid(tr!(
+                    "FLAC-Datei mit ungültiger Bittiefe",
+                    "FLAC file with invalid bit depth"
+                ))
+            })?,
             float: false,
             flac: true,
         }
@@ -172,17 +214,21 @@ fn source_info(path: &Path) -> io::Result<SourceInfo> {
         }
     };
     if info.rate == 0 || info.frames == 0 || !(1..=2).contains(&info.channels) {
-        return Err(invalid(
+        return Err(invalid(tr!(
             "Nur nichtleere Mono- oder Stereoaufnahmen werden umgewandelt",
-        ));
+            "Only non-empty mono or stereo recordings are converted"
+        )));
     }
     if !info.float && !(8..=32).contains(&info.bits) {
-        return Err(invalid("Nicht unterstützte Bittiefe"));
+        return Err(invalid(tr!(
+            "Nicht unterstützte Bittiefe",
+            "Unsupported bit depth"
+        )));
     }
     Ok(info)
 }
 
-/// Liest die Quelle blockweise und reicht jeden Block an `block` weiter.
+/// Read the source block by block and pass each block to `block`.
 fn read_source(
     path: &Path,
     info: &SourceInfo,
@@ -244,7 +290,7 @@ fn read_source(
     }
 }
 
-// ---------------------------------------------------------------- Ausgabe
+// Output
 
 trait Sink {
     fn write(&mut self, samples: &Samples) -> io::Result<()>;
@@ -256,9 +302,12 @@ struct WavSink(hound::WavWriter<BufWriter<File>>);
 impl Sink for WavSink {
     fn write(&mut self, samples: &Samples) -> io::Result<()> {
         let Samples::Int { data, .. } = samples else {
-            return Err(invalid("WAV-Ausgabe nur aus Ganzzahl-Quellen"));
+            return Err(invalid(tr!(
+                "WAV-Ausgabe nur aus Ganzzahl-Quellen",
+                "WAV output only from integer sources"
+            )));
         };
-        for value in data.iter() {
+        for value in *data {
             self.0
                 .write_sample(*value)
                 .map_err(|error| invalid(error.to_string()))?;
@@ -273,7 +322,7 @@ impl Sink for WavSink {
     }
 }
 
-/// MP3 und AAC über die in Windows enthaltenen Encoder.
+/// MP3 and AAC via the encoders included in Windows.
 struct MediaFoundationSink {
     writer: IMFSinkWriter,
     stream: u32,
@@ -288,19 +337,19 @@ impl MediaFoundationSink {
         let (subtype, bytes_per_second) = match target {
             Target::Mp3 => (MFAudioFormat_MP3, 40_000),
             Target::M4a => (MFAudioFormat_AAC, 24_000),
-            _ => return Err(invalid("Kein Windows-Format")),
+            _ => return Err(invalid(tr!("Kein Windows-Format", "Not a Windows format"))),
         };
-        // SAFETY: Alle Aufrufe gehen an Media-Foundation-Objekte, die hier
-        // erzeugt werden; der Thread ist für COM initialisiert.
+        // SAFETY: All calls go to Media Foundation objects generated here; the thread is
+        // initialized for COM.
+        let url = media_foundation_url(path)?;
         unsafe {
-            let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, None)
-                .map_err(io::Error::other)?;
+            let writer = MFCreateSinkWriterFromURL(&url, None, None).map_err(io::Error::other)?;
             let output = MFCreateMediaType().map_err(io::Error::other)?;
             output
                 .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
                 .map_err(io::Error::other)?;
             output
-                .SetGUID(&MF_MT_SUBTYPE, &subtype)
+                .SetGUID(&MF_MT_SUBTYPE, &raw const subtype)
                 .map_err(io::Error::other)?;
             output
                 .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, info.rate)
@@ -320,18 +369,22 @@ impl MediaFoundationSink {
                     .map_err(io::Error::other)?;
             }
             let stream = writer.AddStream(&output).map_err(|error| {
-                io::Error::other(format!(
+                io::Error::other(trf!(
                     "Der Windows-Encoder nimmt {} Hz mit {} Kanälen nicht an: {error}",
-                    info.rate, info.channels
+                    "The Windows encoder does not accept {} Hz with {} channels: {error}",
+                    info.rate,
+                    info.channels
                 ))
             })?;
             let input = pcm_type(info.rate, info.channels).map_err(io::Error::other)?;
             writer
                 .SetInputMediaType(stream, &input, None)
                 .map_err(|error| {
-                    io::Error::other(format!(
+                    io::Error::other(trf!(
                         "Der Windows-Encoder nimmt {} Hz mit {} Kanälen nicht an: {error}",
-                        info.rate, info.channels
+                        "The Windows encoder does not accept {} Hz with {} channels: {error}",
+                        info.rate,
+                        info.channels
                     ))
                 })?;
             writer.BeginWriting().map_err(io::Error::other)?;
@@ -347,15 +400,15 @@ impl MediaFoundationSink {
     }
 }
 
-/// 16-Bit-PCM als Eingang der Windows-Encoder.
+/// 16-bit PCM as the input of the Windows encoders.
 ///
 /// # Safety
 ///
-/// Media Foundation muss auf dem aufrufenden Thread gestartet sein.
+/// Media Foundation must be started on the calling thread.
 unsafe fn pcm_type(rate: u32, channels: u16) -> windows::core::Result<IMFMediaType> {
     let align = u32::from(channels) * 2;
-    // SAFETY: Media Foundation läuft laut Vertrag dieser Funktion; der
-    // Medientyp gehört allein diesem Aufruf.
+    // SAFETY: The caller must initialize Media Foundation. This call owns the media type
+    // exclusively.
     unsafe {
         let media = MFCreateMediaType()?;
         media.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
@@ -373,21 +426,24 @@ impl Sink for MediaFoundationSink {
     fn write(&mut self, samples: &Samples) -> io::Result<()> {
         samples.to_i16(&mut self.pcm);
         let frames = (self.pcm.len() / self.channels) as u64;
-        let bytes = u32::try_from(self.pcm.len() * 2).map_err(|_| invalid("Block zu groß"))?;
-        // SAFETY: Der Puffer wird mit genau `bytes` Bytes angelegt und nur
-        // zwischen Lock und Unlock beschrieben.
+        let bytes = u32::try_from(self.pcm.len() * 2)
+            .map_err(|_| invalid(tr!("Block zu groß", "Block too large")))?;
+        // SAFETY: The buffer holds exactly `bytes` bytes. Writes occur only between Lock and
+        // Unlock.
         unsafe {
             let buffer = MFCreateMemoryBuffer(bytes).map_err(io::Error::other)?;
             let mut data = std::ptr::null_mut();
             buffer
-                .Lock(&mut data, None, None)
+                .Lock(&raw mut data, None, None)
                 .map_err(io::Error::other)?;
             std::ptr::copy_nonoverlapping(self.pcm.as_ptr().cast::<u8>(), data, bytes as usize);
             buffer.Unlock().map_err(io::Error::other)?;
             buffer.SetCurrentLength(bytes).map_err(io::Error::other)?;
             let sample = MFCreateSample().map_err(io::Error::other)?;
             sample.AddBuffer(&buffer).map_err(io::Error::other)?;
-            let time = |frames: u64| (frames * 10_000_000 / u64::from(self.rate)) as i64;
+            let time = |frames: u64| {
+                i64::try_from(frames * 10_000_000 / u64::from(self.rate)).unwrap_or(i64::MAX)
+            };
             sample
                 .SetSampleTime(time(self.written))
                 .map_err(io::Error::other)?;
@@ -403,7 +459,7 @@ impl Sink for MediaFoundationSink {
     }
 
     fn finish(self: Box<Self>) -> io::Result<()> {
-        // SAFETY: Abschluss des selbst erzeugten Writers.
+        // SAFETY: Finalize the writer created here.
         unsafe { self.writer.Finalize().map_err(io::Error::other) }
     }
 }
@@ -422,9 +478,12 @@ impl VorbisSink {
         serial: i32,
         tags: &audio_tags::Tags,
     ) -> io::Result<Self> {
-        let rate = NonZeroU32::new(info.rate).ok_or_else(|| invalid("Abtastrate 0"))?;
-        let channels =
-            NonZeroU8::new(info.channels as u8).ok_or_else(|| invalid("Keine Kanäle"))?;
+        let rate = NonZeroU32::new(info.rate)
+            .ok_or_else(|| invalid(tr!("Abtastrate 0", "Sample rate 0")))?;
+        let channels = u8::try_from(info.channels)
+            .ok()
+            .and_then(NonZeroU8::new)
+            .ok_or_else(|| invalid(tr!("Keine oder zu viele Kanäle", "No or too many channels")))?;
         let mut builder = vorbis_rs::VorbisEncoderBuilder::new_with_serial(
             rate,
             channels,
@@ -472,18 +531,17 @@ impl Sink for VorbisSink {
     }
 }
 
-/// Ogg Opus nach RFC 7845. Opus arbeitet hier nur mit 48 kHz.
+/// Ogg Opus according to RFC 7845. Opus works here only with 48 kHz.
 struct OpusSink {
     encoder: opus::Encoder,
     writer: ogg::PacketWriter<'static, BufWriter<File>>,
     serial: u32,
     channels: usize,
     pre_skip: u64,
-    /// An den Encoder übergebene Frames, einschließlich Vorlauf.
+    /// Frames handed over to the encoder, including lead.
     encoded: u64,
     pending: Vec<f32>,
-    /// Zuletzt kodiertes Paket; es wird erst geschrieben, wenn feststeht,
-    /// ob es das letzte ist.
+    /// Last encoded packet; it is not written until it is determined whether it is the last.
     held: Option<Vec<u8>>,
     packet: Vec<u8>,
     interleaved: Vec<f32>,
@@ -500,8 +558,9 @@ impl OpusSink {
         tags: &audio_tags::Tags,
     ) -> io::Result<Self> {
         if info.rate != 48_000 {
-            return Err(invalid(format!(
+            return Err(invalid(trf!(
                 "Opus braucht 48000 Hz; die Quelle hat {} Hz",
+                "Opus needs 48000 Hz; the source has {} Hz",
                 info.rate
             )));
         }
@@ -516,11 +575,16 @@ impl OpusSink {
             .set_bitrate(opus::Bitrate::Bits(160_000))
             .map_err(opus_error)?;
         let pre_skip = u16::try_from(encoder.get_lookahead().map_err(opus_error)?)
-            .map_err(|_| invalid("Unerwarteter Opus-Vorlauf"))?;
+            .map_err(|_| invalid(tr!("Unerwarteter Opus-Vorlauf", "Unexpected Opus pre-skip")))?;
         let mut writer = ogg::PacketWriter::new(BufWriter::new(file));
         let mut head = b"OpusHead".to_vec();
         head.push(1);
-        head.push(info.channels as u8);
+        head.push(u8::try_from(info.channels).map_err(|_| {
+            invalid(tr!(
+                "Zu viele Kanäle für Opus",
+                "Too many channels for Opus"
+            ))
+        })?);
         head.extend(pre_skip.to_le_bytes());
         head.extend(48_000u32.to_le_bytes());
         head.extend(0i16.to_le_bytes());
@@ -545,10 +609,24 @@ impl OpusSink {
 
     fn encode_frame(&mut self) -> io::Result<()> {
         let samples = OPUS_FRAME * self.channels;
+        let frame = self
+            .pending
+            .get(..samples)
+            .ok_or_else(|| invalid(tr!("Opus-Frame unvollständig", "Opus frame incomplete")))?;
         let length = self
             .encoder
-            .encode_float(&self.pending[..samples], &mut self.packet)
+            .encode_float(frame, &mut self.packet)
             .map_err(|error| invalid(error.to_string()))?;
+        let packet = self
+            .packet
+            .get(..length)
+            .ok_or_else(|| {
+                invalid(tr!(
+                    "Opus-Paket länger als der Puffer",
+                    "Opus packet longer than the buffer"
+                ))
+            })?
+            .to_vec();
         self.pending.drain(..samples);
         if let Some(previous) = self.held.take() {
             self.writer.write_packet(
@@ -559,7 +637,7 @@ impl OpusSink {
             )?;
         }
         self.encoded += OPUS_FRAME as u64;
-        self.held = Some(self.packet[..length].to_vec());
+        self.held = Some(packet);
         Ok(())
     }
 }
@@ -576,7 +654,7 @@ impl Sink for OpusSink {
     }
 
     fn finish(mut self: Box<Self>) -> io::Result<()> {
-        // Mit Stille auffüllen, bis auch der Vorlauf ausgegeben ist.
+        // Fill with silence until the lead is also output.
         let end = self.total + self.pre_skip;
         let frame = OPUS_FRAME * self.channels;
         while self.encoded < end || !self.pending.is_empty() {
@@ -586,7 +664,7 @@ impl Sink for OpusSink {
             self.encode_frame()?;
         }
         if let Some(last) = self.held.take() {
-            // Das Granulat der letzten Seite kürzt die Auffüllung wieder weg.
+            // The granules on the last side shorten the filling again.
             self.writer
                 .write_packet(last, self.serial, ogg::PacketWriteEndInfo::EndStream, end)?;
         }
@@ -594,10 +672,9 @@ impl Sink for OpusSink {
     }
 }
 
-// ---------------------------------------------------------------- Prüfung
+// ------------------------------------------------------------------------------------------------------------------
 
-/// Liest eine erzeugte verlustbehaftete Datei zurück und liefert
-/// Framezahl und Spitzenwert.
+/// Read back a generated lossy file and deliver frame number and peak value.
 fn decode_lossy(path: &Path, target: Target, info: &SourceInfo) -> io::Result<(u64, f32)> {
     match target {
         Target::Mp3 | Target::M4a => decode_media_foundation(path, info),
@@ -607,7 +684,10 @@ fn decode_lossy(path: &Path, target: Target, info: &SourceInfo) -> io::Result<(u
             if decoder.sampling_frequency().get() != info.rate
                 || u16::from(decoder.channels().get()) != info.channels
             {
-                return Err(invalid("Ogg-Datei hat ein anderes Format als die Quelle"));
+                return Err(invalid(tr!(
+                    "Ogg-Datei hat ein anderes Format als die Quelle",
+                    "Ogg file has a different format than the source"
+                )));
             }
             let mut frames = 0u64;
             let mut peak = 0f32;
@@ -616,7 +696,7 @@ fn decode_lossy(path: &Path, target: Target, info: &SourceInfo) -> io::Result<(u
                 .map_err(|error| invalid(error.to_string()))?
             {
                 let samples = block.samples();
-                frames += samples[0].len() as u64;
+                frames += samples.first().map_or(0, |plane| plane.len()) as u64;
                 for plane in samples {
                     peak = plane.iter().fold(peak, |peak, value| peak.max(value.abs()));
                 }
@@ -624,17 +704,38 @@ fn decode_lossy(path: &Path, target: Target, info: &SourceInfo) -> io::Result<(u
             Ok((frames, peak))
         }
         Target::Opus => decode_opus(path, info),
-        Target::Flac | Target::Wav => Err(invalid("Kein verlustbehaftetes Format")),
+        Target::Flac | Target::Wav => Err(invalid(tr!(
+            "Kein verlustbehaftetes Format",
+            "Not a lossy format"
+        ))),
     }
 }
 
+/// The longest path that Media Foundation opens. Measured on 11-12-2026: up to 259
+/// characters succeed writing and reading, from 260 both fail with "path not found", also as
+/// `\\?\` path (then "network path not found").
+const MEDIA_FOUNDATION_MAX_PATH: usize = 259;
+
+/// Path for Media Foundation; too long a path is rejected in advance with a clear message.
+pub(crate) fn media_foundation_url(path: &Path) -> io::Result<HSTRING> {
+    let url = HSTRING::from(path.as_os_str());
+    if url.len() > MEDIA_FOUNDATION_MAX_PATH {
+        return Err(invalid(format!(
+            "Pfad mit {} Zeichen ist für MP3 und M4A zu lang (höchstens {MEDIA_FOUNDATION_MAX_PATH}); \
+             bitte einen kürzeren Ordner oder Dateinamen wählen",
+            url.len()
+        )));
+    }
+    Ok(url)
+}
+
 fn decode_media_foundation(path: &Path, info: &SourceInfo) -> io::Result<(u64, f32)> {
-    // SAFETY: Lesezugriff auf die eben geschriebene Datei über selbst
-    // erzeugte Media-Foundation-Objekte.
+    // SAFETY: Read access to the just written file via self-generated media foundation
+    // objects.
+    let url = media_foundation_url(path)?;
     unsafe {
-        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)
-            .map_err(io::Error::other)?;
-        let stream = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+        let reader = MFCreateSourceReaderFromURL(&url, None).map_err(io::Error::other)?;
+        let stream = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0.cast_unsigned();
         let wanted = MFCreateMediaType().map_err(io::Error::other)?;
         wanted
             .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
@@ -658,7 +759,10 @@ fn decode_media_foundation(path: &Path, info: &SourceInfo) -> io::Result<(u64, f
             .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
             .map_err(io::Error::other)?;
         if rate != info.rate || channels != u32::from(info.channels) {
-            return Err(invalid("Ausgabe hat ein anderes Format als die Quelle"));
+            return Err(invalid(tr!(
+                "Ausgabe hat ein anderes Format als die Quelle",
+                "Output has a different format than the source"
+            )));
         }
         let mut samples = 0u64;
         let mut peak = 0i32;
@@ -666,7 +770,14 @@ fn decode_media_foundation(path: &Path, info: &SourceInfo) -> io::Result<(u64, f
             let mut flags = 0u32;
             let mut sample = None;
             reader
-                .ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample))
+                .ReadSample(
+                    stream,
+                    0,
+                    None,
+                    Some(&raw mut flags),
+                    None,
+                    Some(&raw mut sample),
+                )
                 .map_err(io::Error::other)?;
             if let Some(sample) = sample {
                 let buffer = sample
@@ -675,20 +786,26 @@ fn decode_media_foundation(path: &Path, info: &SourceInfo) -> io::Result<(u64, f
                 let mut data = std::ptr::null_mut();
                 let mut length = 0u32;
                 buffer
-                    .Lock(&mut data, None, Some(&mut length))
+                    .Lock(&raw mut data, None, Some(&raw mut length))
                     .map_err(io::Error::other)?;
-                let values = std::slice::from_raw_parts(data as *const i16, length as usize / 2);
+                // Read bytewise: Media Foundation assures no alignment to two bytes for the
+                // buffer.
+                let bytes = std::slice::from_raw_parts(data, length as usize);
+                let (values, _) = bytes.as_chunks::<2>();
                 samples += values.len() as u64;
-                peak = values
-                    .iter()
-                    .fold(peak, |peak, value| peak.max(i32::from(*value).abs()));
+                peak = values.iter().fold(peak, |peak, &value| {
+                    peak.max(i32::from(i16::from_le_bytes(value)).abs())
+                });
                 buffer.Unlock().map_err(io::Error::other)?;
             }
-            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0.cast_unsigned() != 0 {
                 break;
             }
         }
-        Ok((samples / u64::from(info.channels), peak as f32 / 32768.0))
+        Ok((
+            samples / u64::from(info.channels),
+            numeric::f32_from_i32(peak) / 32768.0,
+        ))
     }
 }
 
@@ -703,7 +820,7 @@ fn decode_opus(path: &Path, info: &SourceInfo) -> io::Result<(u64, f32)> {
     let width = usize::from(info.channels);
     let mut buffer = vec![0f32; 5760 * width];
     let mut pre_skip = 0u64;
-    let mut decoded = 0u64;
+    let mut decoded_frames = 0u64;
     let mut last_granule = 0u64;
     let mut peak = 0f32;
     let mut index = 0;
@@ -713,10 +830,12 @@ fn decode_opus(path: &Path, info: &SourceInfo) -> io::Result<(u64, f32)> {
     {
         index += 1;
         if index == 1 {
-            if packet.data.len() < 19 || &packet.data[..8] != b"OpusHead" {
+            let Some([b'O', b'p', b'u', b's', b'H', b'e', b'a', b'd', _, _, low, high, ..]) =
+                packet.data.get(..19)
+            else {
                 return Err(invalid("Opus-Kopf fehlt"));
-            }
-            pre_skip = u64::from(u16::from_le_bytes([packet.data[10], packet.data[11]]));
+            };
+            pre_skip = u64::from(u16::from_le_bytes([*low, *high]));
             continue;
         }
         if index == 2 {
@@ -725,46 +844,62 @@ fn decode_opus(path: &Path, info: &SourceInfo) -> io::Result<(u64, f32)> {
         let frames = decoder
             .decode_float(&packet.data, &mut buffer, false)
             .map_err(|error| invalid(error.to_string()))?;
-        // Spitzenwert nur über die Frames nach dem Vorlauf.
-        for (frame, values) in buffer[..frames * width].chunks(width).enumerate() {
-            if decoded + frame as u64 >= pre_skip {
+        // Peak value only over the frames after the run-up.
+        let decoded_samples = buffer.get(..frames * width).unwrap_or(&buffer);
+        for (frame, values) in decoded_samples.chunks(width).enumerate() {
+            if decoded_frames + frame as u64 >= pre_skip {
                 peak = values
                     .iter()
                     .fold(peak, |peak, value| peak.max(value.abs()));
             }
         }
-        decoded += frames as u64;
+        decoded_frames += frames as u64;
         last_granule = packet.absgp_page();
     }
-    Ok((last_granule.min(decoded).saturating_sub(pre_skip), peak))
+    Ok((
+        last_granule.min(decoded_frames).saturating_sub(pre_skip),
+        peak,
+    ))
 }
 
-/// Vergleicht eine aus FLAC erzeugte WAV Sample für Sample mit der Quelle.
+/// Compare a WAV sample by sample generated from FLAC with the source.
 fn verify_wav(source: &Path, info: &SourceInfo, output: &Path) -> io::Result<()> {
     let mut written = hound::WavReader::open(output).map_err(|error| invalid(error.to_string()))?;
     if u64::from(written.duration()) != info.frames {
-        return Err(invalid("WAV hat eine andere Länge als die Quelle"));
+        return Err(invalid(tr!(
+            "WAV hat eine andere Länge als die Quelle",
+            "WAV has a different length than the source"
+        )));
     }
     let mut samples = written.samples::<i32>();
     read_source(source, info, |block| {
         let Samples::Int { data, .. } = block else {
-            return Err(invalid("Unerwartete Quelle"));
+            return Err(invalid(tr!("Unerwartete Quelle", "Unexpected source")));
         };
         for expected in data {
             let actual = samples
                 .next()
-                .ok_or_else(|| invalid("WAV ist kürzer als die Quelle"))?
+                .ok_or_else(|| {
+                    invalid(tr!(
+                        "WAV ist kürzer als die Quelle",
+                        "WAV is shorter than the source"
+                    ))
+                })?
                 .map_err(|error| invalid(error.to_string()))?;
             if actual != *expected {
-                return Err(invalid("WAV weicht von der Quelle ab"));
+                return Err(invalid(tr!(
+                    "WAV weicht von der Quelle ab",
+                    "WAV differs from the source"
+                )));
             }
         }
         Ok(())
     })
 }
 
-// ---------------------------------------------------------------- Ablauf
+// ---------------------------------------------------------------------------------------------------------
 
+/// Result of a source file.
 #[derive(Clone, Debug)]
 pub enum FileResult {
     Done { source: PathBuf, output: PathBuf },
@@ -775,21 +910,23 @@ pub enum FileResult {
 struct Shared {
     file: usize,
     files: usize,
-    /// Fortschritt innerhalb der aktuellen Datei, 0 bis 1.
+    /// Progress within the current file, 0 to 1.
     fraction: f32,
     current: String,
     results: Vec<FileResult>,
     finished: bool,
 }
 
+/// Conversion in its own thread; the sources are edited one after the other.
 pub struct Job {
     shared: Arc<Mutex<Shared>>,
     cancel: Arc<AtomicBool>,
-    /// Quellen in Bearbeitungsreihenfolge, für den Zustand je Zeile.
+    /// Sources in edit order, for the state per row.
     sources: Vec<PathBuf>,
 }
 
 impl Job {
+    /// Start the thread immediately.
     pub fn start(sources: Vec<PathBuf>, target: Target) -> Self {
         let shared = Arc::new(Mutex::new(Shared {
             files: sources.len(),
@@ -806,6 +943,9 @@ impl Job {
         }
     }
 
+    /// Request the termination. The thread checks this before each file and for WAV, MP3,
+    /// M4A, Opus and Vorbis also between the read blocks; files not yet started end as
+    /// “Canceled”.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
@@ -813,7 +953,7 @@ impl Job {
     fn lock(&self) -> std::sync::MutexGuard<'_, Shared> {
         self.shared
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -821,13 +961,13 @@ fn run(sources: Vec<PathBuf>, target: Target, shared: &Mutex<Shared>, cancel: &A
     let lock = || {
         shared
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
-    // SAFETY: COM und Media Foundation werden für diesen Thread gestartet
-    // und am Ende wieder beendet.
+    // SAFETY: COM and Media Foundation are started for this thread and ended again at the
+    // end.
     let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() };
     let started = match &com {
-        // SAFETY: COM ist für diesen Thread gestartet.
+        // SAFETY: COM is launched for this thread.
         Ok(()) => unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) },
         Err(error) => Err(error.clone()),
     };
@@ -839,14 +979,18 @@ fn run(sources: Vec<PathBuf>, target: Target, shared: &Mutex<Shared>, cancel: &A
             state.current = file_name(&source);
         }
         let result = if cancel.load(Ordering::Relaxed) {
-            Err(io::Error::new(io::ErrorKind::Interrupted, "Abgebrochen"))
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                tr!("Abgebrochen", "Cancelled"),
+            ))
         } else if let (Err(error), Target::Mp3 | Target::M4a) = (&started, target) {
-            Err(io::Error::other(format!(
-                "Media Foundation nicht verfügbar: {error}"
+            Err(io::Error::other(trf!(
+                "Media Foundation nicht verfügbar: {error}",
+                "Media Foundation not available: {error}"
             )))
         } else {
             convert_file(&source, target, cancel, |fraction| {
-                lock().fraction = fraction
+                lock().fraction = fraction;
             })
         };
         let entry = match result {
@@ -870,7 +1014,7 @@ fn run(sources: Vec<PathBuf>, target: Target, shared: &Mutex<Shared>, cancel: &A
         };
         lock().results.push(entry);
     }
-    // SAFETY: Gegenstücke zu den erfolgreichen Aufrufen oben.
+    // SAFETY: Counterparts to the successful calls above.
     unsafe {
         if started.is_ok() {
             let _ = MFShutdown();
@@ -889,14 +1033,14 @@ fn file_name(path: &Path) -> String {
         .into_owned()
 }
 
-/// Freier Zielname neben der Quelle: „Titel.mp3“, sonst „Titel (2).mp3“ usw.
+/// Free target name next to the source: “Track.mp3”, otherwise “Track (2).mp3”, etc.
 fn free_target(source: &Path, extension: &str) -> io::Result<PathBuf> {
     let directory = source
         .parent()
-        .ok_or_else(|| invalid("Quelle ohne Ordner"))?;
+        .ok_or_else(|| invalid(tr!("Quelle ohne Ordner", "Source without folder")))?;
     let stem = source
         .file_stem()
-        .ok_or_else(|| invalid("Quelle ohne Namen"))?
+        .ok_or_else(|| invalid(tr!("Quelle ohne Namen", "Source without name")))?
         .to_string_lossy();
     for number in 1..1000 {
         let name = if number == 1 {
@@ -909,7 +1053,10 @@ fn free_target(source: &Path, extension: &str) -> io::Result<PathBuf> {
             return Ok(candidate);
         }
     }
-    Err(invalid("Kein freier Dateiname gefunden"))
+    Err(invalid(tr!(
+        "Kein freier Dateiname gefunden",
+        "No free file name found"
+    )))
 }
 
 fn temp_path(directory: &Path, extension: &str) -> PathBuf {
@@ -920,7 +1067,7 @@ fn temp_path(directory: &Path, extension: &str) -> PathBuf {
     ))
 }
 
-/// Benennt um, ohne ein vorhandenes Ziel zu überschreiben.
+/// Renamed without overriding an existing target.
 fn publish(temp: &Path, target: &Path) -> io::Result<()> {
     crate::safe_fs::publish_no_replace(temp, target)
 }
@@ -938,23 +1085,30 @@ fn convert_file(
         target == Target::Wav
     };
     if same {
-        return Err(invalid("Die Datei liegt bereits in diesem Format vor"));
+        return Err(invalid(tr!(
+            "Die Datei liegt bereits in diesem Format vor",
+            "The file is already in this format"
+        )));
     }
     let output = free_target(source, target.extension())?;
-    // Fehlen oder fehlerhafte Angaben in der Quelle halten die Umwandlung
-    // nicht auf.
-    let tags = audio_tags::read(source).unwrap_or_else(|error| {
-        app_log::info(
-            app_log::Area::Output,
-            format!("Tags von {} nicht gelesen: {error}", source.display()),
-        );
-        audio_tags::Tags::default()
-    });
+    // The output shall contain all the information relating to the source. If they cannot be
+    // read or stored in the target format, the conversion is omitted instead of tacitly
+    // dropping information.
+    let tags = audio_tags::read(source).map_err(|error| {
+        invalid(trf!(
+            "Angaben der Quelle nicht lesbar: {error}",
+            "Source details not readable: {error}"
+        ))
+    })?;
+    audio_tags::check_representable(&tags, target.container())?;
     if target == Target::Flac {
-        // Vorhandener Weg mit samplegenauer Prüfung; schreibt nie über ein
-        // bestehendes Ziel.
+        // Existing path with sample-accurate examination; never writes about an existing
+        // goal.
         if info.float || info.bits != 16 {
-            return Err(invalid("FLAC wird nur aus 16-Bit-WAV erzeugt"));
+            return Err(invalid(tr!(
+                "FLAC wird nur aus 16-Bit-WAV erzeugt",
+                "FLAC is only created from 16-bit WAV"
+            )));
         }
         flac::convert_wav_tagged(source, &output, None, &tags)?;
         progress(1.0);
@@ -962,15 +1116,16 @@ fn convert_file(
     }
     let directory = source
         .parent()
-        .ok_or_else(|| invalid("Quelle ohne Ordner"))?;
+        .ok_or_else(|| invalid(tr!("Quelle ohne Ordner", "Source without folder")))?;
     let temp = temp_path(directory, target.extension());
     let result = encode_and_verify(source, &info, target, &temp, &tags, cancel, &progress)
         .and_then(|()| publish(&temp, &output));
     if let Err(error) = result {
         if temp.exists() {
             if let Err(cleanup) = std::fs::remove_file(&temp) {
-                return Err(io::Error::other(format!(
+                return Err(io::Error::other(trf!(
                     "{error}; Zwischendatei {} konnte nicht entfernt werden: {cleanup}",
+                    "{error}; intermediate file {} could not be removed: {cleanup}",
                     temp.display()
                 )));
             }
@@ -989,7 +1144,7 @@ fn encode_and_verify(
     cancel: &AtomicBool,
     progress: &impl Fn(f32),
 ) -> io::Result<()> {
-    let serial = (std::process::id() ^ NEXT_TEMP.fetch_add(1, Ordering::Relaxed) as u32) as i32;
+    let serial = (std::process::id() ^ NEXT_TEMP.fetch_add(1, Ordering::Relaxed)).cast_signed();
     let mut sink: Box<dyn Sink> = match target {
         Target::Wav => {
             let spec = hound::WavSpec {
@@ -1011,64 +1166,79 @@ fn encode_and_verify(
         }
         Target::Opus => {
             let file = File::options().write(true).create_new(true).open(temp)?;
-            Box::new(OpusSink::new(file, info, serial as u32, tags)?)
+            Box::new(OpusSink::new(file, info, serial.cast_unsigned(), tags)?)
         }
-        Target::Flac => return Err(invalid("FLAC läuft über einen eigenen Weg")),
+        Target::Flac => {
+            return Err(invalid(tr!(
+                "FLAC läuft über einen eigenen Weg",
+                "FLAC takes its own path"
+            )))
+        }
     };
     let mut done = 0u64;
     let mut source_peak = 0f32;
     read_source(source, info, |block| {
         if cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "Abgebrochen"));
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                tr!("Abgebrochen", "Cancelled"),
+            ));
         }
         source_peak = source_peak.max(block.peak());
         sink.write(&block)?;
         done += (block.len() / usize::from(info.channels)) as u64;
-        progress(0.9 * done as f32 / info.frames as f32);
+        progress(0.9 * numeric::fraction(done, info.frames));
         Ok(())
     })?;
     sink.finish()?;
     if done != info.frames {
-        return Err(invalid(format!(
+        return Err(invalid(trf!(
             "Quelle lieferte {done} statt {} Frames",
+            "Source delivered {done} instead of {} frames",
             info.frames
         )));
     }
     if target == Target::Wav {
         verify_wav(source, info, temp)?;
         audio_tags::append_to_wav(temp, tags)?;
+        audio_tags::verify(temp, tags)?;
         progress(1.0);
         return Ok(());
     }
-    // Vor der Prüfung, damit sie die fertige Datei mit Tags zurückliest.
+    // Before checking, so that it reads back the finished file with tags.
     match target {
         Target::Mp3 => audio_tags::prepend_id3(temp, tags)?,
         Target::M4a => audio_tags::append_to_mp4(temp, tags)?,
         _ => {}
     }
     let (frames, peak) = decode_lossy(temp, target, info)?;
-    // Gemessen: Vorbis und Opus liefern genau die Quelllänge zurück, die
-    // Windows-Encoder hängen Vor- und Nachlauf an (unter 0,1 s).
+    // Measured: Vorbis and Opus return exactly the source length, the Windows encoders
+    // attach pre- and post-run (below 0.1 s).
     let length_ok = match target {
         Target::Vorbis | Target::Opus => frames == info.frames,
         _ => frames >= info.frames && frames <= info.frames + u64::from(info.rate / 10),
     };
     if !length_ok {
-        return Err(invalid(format!(
+        return Err(invalid(trf!(
             "Prüfung: {frames} Frames zurückgelesen, Quelle hat {}",
+            "Check: {frames} frames read back, source has {}",
             info.frames
         )));
     }
     if source_peak > 1.0 / 32768.0 && peak == 0.0 {
-        return Err(invalid("Prüfung: Ausgabe ist stumm, die Quelle nicht"));
+        return Err(invalid(tr!(
+            "Prüfung: Ausgabe ist stumm, die Quelle nicht",
+            "Check: output is silent, the source is not"
+        )));
     }
+    audio_tags::verify(temp, tags)?;
     progress(1.0);
     Ok(())
 }
 
-// ---------------------------------------------------------------- Seite
+// Page
 
-/// Zustand einer Datei in der Liste während und nach einer Umwandlung.
+/// State of a file in the list during and after a conversion.
 enum RowState {
     Waiting,
     Running(f32),
@@ -1082,6 +1252,7 @@ struct ListedFile {
     selected: bool,
 }
 
+/// "Conversion" page: Files in the output folder, target format and ongoing conversion.
 pub struct ConvertPage {
     files: Vec<ListedFile>,
     scanned: Option<PathBuf>,
@@ -1089,7 +1260,7 @@ pub struct ConvertPage {
     target: Target,
     job: Option<Job>,
     results: Vec<FileResult>,
-    /// Originale erfolgreich umgewandelter Dateien, für die Löschabfrage.
+    /// Originals of successfully converted files, for deletion query.
     delete_prompt: Vec<PathBuf>,
     status: String,
 }
@@ -1118,14 +1289,13 @@ fn is_audio_source(path: &Path) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("wav") || ext.eq_ignore_ascii_case("flac"))
 }
 
-/// Tiefste durchsuchte Unterordnerebene. Die Aufnahme legt höchstens zwei
-/// Ebenen an (pro Playlist und pro Tag); die Grenze hält die Suche auch in
-/// fremden, tief verschachtelten Ordnern kurz.
+/// Lowest searched subfolder level. The recording has a maximum of two levels (per playlist
+/// and per day); the limit keeps the search short even in foreign, deeply nested folders.
 const MAX_DEPTH: usize = 8;
 
-/// WAV- und FLAC-Dateien im Ordner und in seinen Unterordnern, nach dem Pfad
-/// relativ zum Ordner sortiert. Verknüpfungen werden nicht verfolgt, damit
-/// die Suche den Ordner nicht verlässt und nicht im Kreis läuft.
+/// WAV and FLAC files in the folder and in its subfolders, sorted by path relative to the
+/// folder. Linkages are not tracked so that the search does not leave the folder and does
+/// not run in a circle.
 fn list_sources(folder: &Path) -> io::Result<Vec<(PathBuf, u64)>> {
     let mut files = Vec::new();
     collect_sources(folder, 0, &mut files)?;
@@ -1141,7 +1311,7 @@ fn list_sources(folder: &Path) -> io::Result<Vec<(PathBuf, u64)>> {
 fn collect_sources(folder: &Path, depth: usize, files: &mut Vec<(PathBuf, u64)>) -> io::Result<()> {
     for entry in std::fs::read_dir(folder)? {
         let entry = entry?;
-        // `DirEntry::file_type` folgt keiner Verknüpfung.
+        // `DirEntry::file_type` does not follow any linkage.
         let kind = entry.file_type()?;
         let path = entry.path();
         if kind.is_dir() && depth < MAX_DEPTH {
@@ -1154,14 +1324,13 @@ fn collect_sources(folder: &Path, depth: usize, files: &mut Vec<(PathBuf, u64)>)
 }
 
 impl ConvertPage {
-    /// `true`, solange die Umwandlung arbeitet. Das Ergebnis übernimmt erst
-    /// die Seite selbst; bis dahin gilt eine fertige Umwandlung nicht mehr
-    /// als laufend.
+    /// `true` as long as the conversion is working. The result is only taken over by the
+    /// side itself; until then, a finished conversion is no longer considered to be ongoing.
     pub fn running(&self) -> bool {
         self.job.as_ref().is_some_and(|job| !job.lock().finished)
     }
 
-    /// Bricht eine laufende Umwandlung ab; die aktuelle Datei wird nicht fertig.
+    /// Break off an ongoing conversion; the current file will not be finished.
     pub fn cancel(&self) {
         if let Some(job) = &self.job {
             job.cancel();
@@ -1189,7 +1358,10 @@ impl ConvertPage {
             }
             Err(error) => {
                 self.files.clear();
-                self.scan_error = Some(format!("Ordner konnte nicht gelesen werden: {error}"));
+                self.scan_error = Some(trf!(
+                    "Ordner konnte nicht gelesen werden: {error}",
+                    "Folder could not be read: {error}"
+                ));
             }
         }
         self.scanned = Some(folder.to_owned());
@@ -1224,6 +1396,11 @@ impl ConvertPage {
         }
     }
 
+    /// Draw the page. Without an output folder, only an indication appears.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Baut eine zusammenhängende egui-Ansicht von oben nach unten; Teilfunktionen müssten nur Zustand durchreichen"
+    )]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -1232,18 +1409,28 @@ impl ConvertPage {
         muted: egui::Color32,
     ) {
         self.poll(folder);
-        ui.heading("Konvertierung");
+        ui.heading(tr!("Konvertierung", "Conversion"));
         let Some(folder) = folder else {
-            ui.label("Bitte zuerst in den Einstellungen einen Ausgabeordner festlegen.");
+            ui.label(tr!(
+                "Bitte zuerst in den Einstellungen einen Ausgabeordner festlegen.",
+                "Please set an output folder in the settings first."
+            ));
             return;
         };
         if self.scanned.as_deref() != Some(folder) {
             self.rescan(folder);
         }
-        ui.label(egui::RichText::new(format!("Ausgabeordner: {}", folder.display())).color(muted));
+        ui.label(
+            egui::RichText::new(trf!(
+                "Ausgabeordner: {}",
+                "Output folder: {}",
+                folder.display()
+            ))
+            .color(muted),
+        );
         let running = self.job.is_some();
         ui.horizontal(|ui| {
-            ui.label("Zielformat:");
+            ui.label(tr!("Zielformat:", "Target format:"));
             ui.add_enabled_ui(!running, |ui| {
                 egui::ComboBox::from_id_salt("convert_target")
                     .selected_text(self.target.label())
@@ -1254,7 +1441,7 @@ impl ConvertPage {
                     });
             });
             if ui
-                .add_enabled(!running, egui::Button::new("Aktualisieren"))
+                .add_enabled(!running, egui::Button::new(tr!("Aktualisieren", "Refresh")))
                 .clicked()
             {
                 self.rescan(folder);
@@ -1279,7 +1466,10 @@ impl ConvertPage {
         ui.horizontal(|ui| {
             let mut all = !self.files.is_empty() && self.files.iter().all(|file| file.selected);
             if ui
-                .add_enabled(!running, egui::Checkbox::new(&mut all, "Alle auswählen"))
+                .add_enabled(
+                    !running,
+                    egui::Checkbox::new(&mut all, tr!("Alle auswählen", "Select all")),
+                )
                 .changed()
             {
                 for file in &mut self.files {
@@ -1289,10 +1479,13 @@ impl ConvertPage {
             let enabled = !running && !recording && selected > 0;
             let button = ui.add_enabled(
                 enabled,
-                egui::Button::new(format!("Konvertieren ({selected})")),
+                egui::Button::new(trf!("Konvertieren ({selected})", "Convert ({selected})")),
             );
             let button = if recording {
-                button.on_disabled_hover_text("Während einer Aufnahme gesperrt.")
+                button.on_disabled_hover_text(tr!(
+                    "Während einer Aufnahme gesperrt.",
+                    "Locked during a recording."
+                ))
             } else {
                 button
             };
@@ -1318,33 +1511,39 @@ impl ConvertPage {
         });
         if recording && !running {
             ui.label(
-                egui::RichText::new("Während einer Aufnahme ist die Konvertierung gesperrt.")
-                    .color(muted),
+                egui::RichText::new(tr!(
+                    "Während einer Aufnahme ist die Konvertierung gesperrt.",
+                    "Conversion is locked during a recording."
+                ))
+                .color(muted),
             );
         }
         if target == Target::Mp3 {
             ui.label(
-                egui::RichText::new(
+                egui::RichText::new(tr!(
                     "Der Windows-MP3-Encoder setzt etwa 14 ms Stille an den Anfang.",
-                )
+                    "The Windows MP3 encoder puts about 14 ms of silence at the start."
+                ))
                 .color(muted),
             );
         }
-        // Zustand je Quelle: laufend mit Anteil, wartend oder Ergebnis.
+        // Condition per source: continuous with share, waiting or result.
         let mut row_state: Vec<(PathBuf, RowState)> = Vec::new();
         if let Some(job) = &self.job {
             let state = job.lock();
             let files = state.files.max(1);
-            let overall = (state.file as f32 + state.fraction) / files as f32;
+            let overall = (numeric::f32_from_usize(state.file) + state.fraction)
+                / numeric::f32_from_usize(files);
             let current = state.fraction;
             let phase = if (0.9..1.0).contains(&current) {
-                "wird geprüft"
+                tr!("wird geprüft", "checking")
             } else {
-                "wird umgewandelt"
+                tr!("wird umgewandelt", "converting")
             };
             let file_text = format!("{} {phase} – {:.0} %", state.current, current * 100.0);
-            let overall_text = format!(
+            let overall_text = trf!(
                 "Gesamt: Datei {} von {} – {:.0} %",
+                "Total: file {} of {} – {:.0} %",
                 (state.file + 1).min(state.files),
                 state.files,
                 overall * 100.0
@@ -1372,7 +1571,7 @@ impl ConvertPage {
                         .text(file_text)
                         .desired_width(420.0),
                 );
-                if ui.button("Abbrechen").clicked() {
+                if ui.button(tr!("Abbrechen", "Cancel")).clicked() {
                     job.cancel();
                 }
             });
@@ -1395,19 +1594,26 @@ impl ConvertPage {
         for result in &self.results {
             match result {
                 FileResult::Done { output, .. } => {
-                    ui.label(format!("Fertig: {}", file_name(output)));
+                    ui.label(trf!("Fertig: {}", "Done: {}", file_name(output)));
                 }
                 FileResult::Failed { source, error } => {
                     ui.label(
-                        egui::RichText::new(format!("Fehler: {}: {error}", file_name(source)))
-                            .color(egui::Color32::LIGHT_RED),
+                        egui::RichText::new(trf!(
+                            "Fehler: {}: {error}",
+                            "Error: {}: {error}",
+                            file_name(source)
+                        ))
+                        .color(egui::Color32::LIGHT_RED),
                     );
                 }
             }
         }
         ui.separator();
         if self.files.is_empty() {
-            ui.label("Keine WAV- oder FLAC-Dateien im Ausgabeordner und seinen Unterordnern.");
+            ui.label(tr!(
+                "Keine WAV- oder FLAC-Dateien im Ausgabeordner und seinen Unterordnern.",
+                "No WAV or FLAC files in the output folder and its subfolders."
+            ));
         }
         egui::ScrollArea::vertical().show(ui, |ui| {
             for file in &mut self.files {
@@ -1422,17 +1628,23 @@ impl ConvertPage {
                         file.selected = checked;
                     }
                     if !usable {
-                        response.on_disabled_hover_text("Liegt bereits im Zielformat vor.");
+                        response.on_disabled_hover_text(tr!(
+                            "Liegt bereits im Zielformat vor.",
+                            "Already in the target format."
+                        ));
                     }
-                    // In Unterordnern steht der Pfad ab dem Ausgabeordner.
+                    // In subfolders, the path is from the output folder.
                     let shown = file.path.strip_prefix(folder).map_or_else(
                         |_| file_name(&file.path),
                         |relative| relative.display().to_string(),
                     );
                     ui.label(shown);
                     ui.label(
-                        egui::RichText::new(format!("{:.1} MB", file.size as f64 / 1_048_576.0))
-                            .color(muted),
+                        egui::RichText::new(format!(
+                            "{:.1} MB",
+                            numeric::f64_from_u64(file.size) / 1_048_576.0
+                        ))
+                        .color(muted),
                     );
                     let row = row_state
                         .iter()
@@ -1456,8 +1668,11 @@ impl ConvertPage {
                             );
                         }
                         Some(RowState::Failed(error)) => {
-                            ui.label(egui::RichText::new("Fehler").color(egui::Color32::LIGHT_RED))
-                                .on_hover_text(error);
+                            ui.label(
+                                egui::RichText::new(tr!("Fehler", "Error"))
+                                    .color(egui::Color32::LIGHT_RED),
+                            )
+                            .on_hover_text(error);
                         }
                         None => {}
                     }
@@ -1475,9 +1690,9 @@ impl ConvertPage {
         let mut delete = false;
         let response = egui::Modal::new(egui::Id::unique("convert_delete_originals")).show(ctx, |ui| {
             ui.set_max_width(480.0);
-            ui.heading("Originale löschen?");
-            ui.label(format!(
-                "{} Datei(en) wurden umgewandelt und geprüft. Sollen die Originale gelöscht werden?",
+            ui.heading(tr!("Originale löschen?", "Delete originals?"));
+            ui.label(trf!(
+                "{} Datei(en) wurden umgewandelt und geprüft. Sollen die Originale gelöscht werden?", "{} file(s) were converted and checked. Should the originals be deleted?",
                 self.delete_prompt.len()
             ));
             ui.add_space(6.0);
@@ -1488,12 +1703,12 @@ impl ConvertPage {
             });
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button("Originale behalten").clicked() {
+                if ui.button(tr!("Originale behalten", "Keep originals")).clicked() {
                     close = true;
                 }
                 if ui
-                    .button(egui::RichText::new("Originale löschen").color(egui::Color32::LIGHT_RED))
-                    .on_hover_text("Löscht die Originaldateien endgültig vom Datenträger.")
+                    .button(egui::RichText::new(tr!("Originale löschen", "Delete originals")).color(egui::Color32::LIGHT_RED))
+                    .on_hover_text(tr!("Löscht die Originaldateien endgültig vom Datenträger.", "Deletes the original files permanently from disk."))
                     .clicked()
                 {
                     delete = true;
@@ -1512,10 +1727,17 @@ impl ConvertPage {
                     Err(error) => errors.push(format!("{}: {error}", file_name(&path))),
                 }
             }
-            self.status = format!("{removed} Original(e) gelöscht.");
+            self.status = trf!(
+                "{removed} Original(e) gelöscht.",
+                "{removed} original(s) deleted."
+            );
             if let Some(first) = errors.first() {
-                self.status
-                    .push_str(&format!(" {} Fehler, zuerst: {first}", errors.len()));
+                self.status = trf!(
+                    "{} {} Fehler, zuerst: {first}",
+                    "{} {} error(s), first: {first}",
+                    self.status,
+                    errors.len()
+                );
             }
             app_log::info(app_log::Area::Output, &self.status);
             self.rescan(folder);
@@ -1526,6 +1748,14 @@ impl ConvertPage {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::items_after_statements,
+    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+)]
 mod tests {
     use super::*;
 
@@ -1539,7 +1769,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(!page.running());
-        // Das Ergebnis liegt noch bei der Seite, bis sie es abholt.
+        // The result is still on the side until she picks it up.
         assert!(page.job.is_some());
     }
 
@@ -1564,7 +1794,7 @@ mod tests {
 
     fn convert(source: &Path, target: Target) -> io::Result<PathBuf> {
         let cancel = AtomicBool::new(false);
-        // SAFETY: COM und Media Foundation für den Testthread.
+        // SAFETY: COM and Media Foundation for the test thread.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
@@ -1589,12 +1819,17 @@ mod tests {
             artist: Some("Minuit Machine".into()),
             album: Some("Infrarouge".into()),
             year: Some("2019".into()),
+            track: Some("3/12".into()),
+            genre: Some("Darkwave".into()),
+            comment: Some("Live, zweite Zugabe".into()),
             cover: Some(cover.clone()),
         };
         audio_tags::append_to_wav(&wav, &tags).unwrap();
         let contains = |bytes: &[u8], part: &[u8]| bytes.windows(part.len()).any(|w| w == part);
         for target in [Target::Mp3, Target::M4a, Target::Opus, Target::Vorbis] {
             let output = convert(&wav, target).unwrap();
+            // All fields including cover arrive.
+            audio_tags::verify(&output, &tags).unwrap();
             let bytes = std::fs::read(&output).unwrap();
             match target {
                 Target::Mp3 => {
@@ -1619,6 +1854,67 @@ mod tests {
     }
 
     #[test]
+    fn tags_that_cannot_be_kept_stop_the_conversion() {
+        let dir = tempfile::tempdir().unwrap();
+        let only_files = |dir: &Path| std::fs::read_dir(dir).unwrap().count();
+
+        // A track number that ID3 and M4A cannot carry as a number.
+        let wav = dir.path().join("Text.wav");
+        write_wav(&wav, 48_000, 4800);
+        let tags = audio_tags::Tags {
+            title: Some("Probe".into()),
+            track: Some("B2".into()),
+            ..audio_tags::Tags::default()
+        };
+        audio_tags::append_to_wav(&wav, &tags).unwrap();
+        for target in [Target::Mp3, Target::M4a] {
+            let error = convert(&wav, target).unwrap_err();
+            assert!(error.to_string().contains("Track"), "{target:?}: {error}");
+        }
+        assert_eq!(only_files(dir.path()), 1);
+        // Vorbis comments take the text unchanged.
+        let ogg = convert(&wav, Target::Vorbis).unwrap();
+        audio_tags::verify(&ogg, &tags).unwrap();
+        std::fs::remove_file(&ogg).unwrap();
+
+        // An ID3 tag that cannot be read (unsynchronization set).
+        let broken = dir.path().join("Defekt.wav");
+        write_wav(&broken, 48_000, 4800);
+        audio_tags::append_to_wav(&broken, &tags).unwrap();
+        let mut bytes = std::fs::read(&broken).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"ID3\x03").unwrap();
+        bytes[at + 5] |= 0x80;
+        std::fs::write(&broken, &bytes).unwrap();
+        for target in [Target::Mp3, Target::Flac, Target::Opus] {
+            let error = convert(&broken, target).unwrap_err();
+            assert!(
+                error.to_string().contains("nicht lesbar"),
+                "{target:?}: {error}"
+            );
+        }
+        assert_eq!(only_files(dir.path()), 2);
+    }
+
+    #[test]
+    fn long_paths_convert_or_are_rejected_with_a_clear_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("a".repeat(100)).join("b".repeat(100));
+        std::fs::create_dir_all(&deep).unwrap();
+        let wav = deep.join(format!("{}.wav", "t".repeat(60)));
+        assert!(wav.as_os_str().len() > 260);
+        write_wav(&wav, 48_000, 4800);
+        for target in [Target::Opus, Target::Vorbis, Target::Flac] {
+            convert(&wav, target).unwrap();
+        }
+        for target in [Target::Mp3, Target::M4a] {
+            let error = convert(&wav, target).unwrap_err();
+            assert!(error.to_string().contains("zu lang"), "{target:?}: {error}");
+        }
+        // Only the three results and the source, no intermediate files.
+        assert_eq!(std::fs::read_dir(&deep).unwrap().count(), 4);
+    }
+
+    #[test]
     fn every_target_round_trips_and_never_overwrites() {
         let dir = tempfile::tempdir().unwrap();
         let wav = dir.path().join("Titel.wav");
@@ -1638,10 +1934,10 @@ mod tests {
             );
             assert!(output.metadata().unwrap().len() > 0, "{target:?}");
         }
-        // Ein zweiter Lauf schreibt neben die vorhandene Datei.
+        // A second run writes next to the existing file.
         let second = convert(&wav, Target::Opus).unwrap();
         assert_eq!(second, dir.path().join("Titel (2).opus"));
-        // FLAC zurück nach WAV ist samplegenau und landet unter neuem Namen.
+        // FLAC back to WAV is sample accurate and lands under a new name.
         let back = convert(&dir.path().join("Titel.flac"), Target::Wav).unwrap();
         assert_eq!(back, dir.path().join("Titel (2).wav"));
         let mut a = hound::WavReader::open(&wav).unwrap();
@@ -1651,7 +1947,7 @@ mod tests {
             .map(Result::unwrap)
             .eq(b.samples::<i16>().map(Result::unwrap)));
         assert_eq!(std::fs::read(&wav).unwrap(), original);
-        // Keine Zwischendateien bleiben liegen.
+        // No intermediate files remain.
         assert!(std::fs::read_dir(dir.path())
             .unwrap()
             .all(|entry| !file_name(&entry.unwrap().path()).starts_with(TEMP_PREFIX)));
@@ -1718,8 +2014,8 @@ mod tests {
     }
 }
 
-/// Handprüfung mit einer echten Aufnahme: `AUDIO_CONVERT_SAMPLE` nennt eine
-/// WAV-Kopie in einem eigenen Ordner; alle Formate entstehen daneben.
+/// Hand check with a real recording: `AUDIO_CONVERT_SAMPLE` calls a WAV copy in its own
+/// folder; all formats are created next to it.
 #[cfg(test)]
 mod sample_check {
     use super::*;
@@ -1729,7 +2025,7 @@ mod sample_check {
     fn converts_a_real_recording_into_every_format() {
         let source = PathBuf::from(std::env::var("AUDIO_CONVERT_SAMPLE").unwrap());
         let cancel = AtomicBool::new(false);
-        // SAFETY: COM und Media Foundation für den Testthread.
+        // SAFETY: COM and Media Foundation for the test thread.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
@@ -1755,8 +2051,8 @@ mod sample_check {
         }
     }
 
-    /// Legt in `AUDIO_TAG_SAMPLE_DIR` eine getaggte WAV mit rotem Cover und
-    /// ihre Konvertierungen ab, um die Vorschaubilder im Explorer zu prüfen.
+    /// In `AUDIO_TAG_SAMPLE_DIR`, drop a red-cover tagged WAV and its conversions to check
+    /// the preview images in Explorer.
     #[test]
     #[ignore = "braucht AUDIO_TAG_SAMPLE_DIR"]
     fn writes_tagged_files_for_the_explorer() {
@@ -1787,10 +2083,11 @@ mod sample_check {
             album: Some("Probe".into()),
             year: None,
             cover: Some(cover),
+            ..audio_tags::Tags::default()
         };
         audio_tags::append_to_wav(&wav, &tags).unwrap();
         let cancel = AtomicBool::new(false);
-        // SAFETY: COM und Media Foundation für den Testthread.
+        // SAFETY: COM and Media Foundation for the test thread.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();

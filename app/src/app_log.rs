@@ -1,13 +1,12 @@
-//! Protokoll der App: Meldungen mit Zeitstempel, Stufe und Bereich.
+//! Application log with timestamps, levels and areas.
 //!
-//! Meldungen können in jedem Thread entstehen und laufen über einen Kanal zur
-//! Oberfläche, die sie im [`Logbook`] sammelt. Nach [`open_file`] schreibt
-//! ein eigener Thread sie zusätzlich in eine Datei (siehe [`crate::log_file`]);
-//! Meldungen von vor der ersten Datei werden dabei nachgetragen. Zeitstempel sind UTC und
-//! werden erst bei der Anzeige in Ortszeit umgerechnet.
+//! Messages can occur in any thread and run through a channel to the interface that collects
+//! them in the [`Logbook`]. After [`open_file`], a separate thread also writes it into a
+//! file (see [`crate::log_file`]); messages from before the first file are added. Time
+//! stamps are UTC and are only converted into local time when displayed.
 //!
-//! Zugangsdaten, Cookies, Adressen mit Parametern, Profilpfade und
-//! Audioinhalte gehören nicht in Meldungen.
+//! Access data, cookies, addresses with parameters, profile paths and audio content do not
+//! belong in messages.
 
 use std::collections::VecDeque;
 use std::io::{self, BufWriter, Write};
@@ -17,23 +16,23 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Höchstzahl gehaltener Meldungen; ältere fallen heraus.
+/// Maximum number of kept messages; older ones are excluded.
 pub const CAPACITY: usize = 5000;
 
-/// Stufe einer Meldung.
+/// Level of a notification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
-    /// Für Benutzer relevante Vorgänge und Fehler.
+    /// Processes and errors relevant to users.
     Info,
-    /// Wie `Info`, aber hervorgehoben, z. B. eine Lücke in der laufenden
-    /// Aufnahme. Der INFO-Filter blendet sie mit ein.
+    /// As `Info`, but highlighted, e.g. a gap in the ongoing recording. The INFO filter
+    /// hides them.
     Warn,
-    /// Einzelheiten zur Fehlersuche.
+    /// Details of troubleshooting.
     Debug,
 }
 
 impl Level {
-    /// Kurzbezeichnung für Anzeige und Kopie.
+    /// Short name for display and copy.
     pub fn label(self) -> &'static str {
         match self {
             Level::Info => "INFO",
@@ -43,27 +42,27 @@ impl Level {
     }
 }
 
-/// Bereich der App, aus dem eine Meldung stammt.
+/// Area of the app where a message comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Area {
-    /// Start, Einstellungen und Bedienung.
+    /// Start, settings and operation.
     App,
-    /// Eingebetteter Webplayer und Profile.
+    /// Embedded web player and profiles.
     Webplayer,
-    /// Titelerkennung und Titelgrenzen.
+    /// Track detection and track boundaries.
     Recognition,
-    /// Aufgabenliste.
+    /// List of tasks.
     Tasks,
-    /// Aufnahme.
+    /// Recording.
     Recording,
-    /// Ausgabeordner, Format und Konvertierung.
+    /// Output folder, format and conversion.
     Output,
-    /// Verlauf.
+    /// History.
     History,
 }
 
 impl Area {
-    /// Alle Bereiche in Anzeigereihenfolge.
+    /// All areas in display order.
     pub const ALL: [Area; 7] = [
         Area::App,
         Area::Webplayer,
@@ -74,7 +73,7 @@ impl Area {
         Area::History,
     ];
 
-    /// Bezeichnung für Anzeige und Kopie.
+    /// Designation of the advertisement and copy.
     pub fn label(self) -> &'static str {
         match self {
             Area::App => "App",
@@ -88,20 +87,20 @@ impl Area {
     }
 }
 
-/// Eine Meldung.
+/// One message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
-    /// Millisekunden seit 1970-01-01 UTC.
+    /// Milliseconds since 1970-01-01 UTC.
     pub utc_ms: u64,
-    /// Stufe.
+    /// Stage.
     pub level: Level,
-    /// Bereich.
+    /// Area.
     pub area: Area,
-    /// Text der Meldung.
+    /// Text of the message.
     pub text: String,
 }
 
-/// Ziel der Meldungen: Kanal zur Oberfläche und Aufruf, der sie weckt.
+/// Aim of the messages: channel to the surface and call that awakens them.
 struct Sink {
     sender: Sender<Entry>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -109,55 +108,51 @@ struct Sink {
 
 static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 
-/// Sperrt das Ziel. Eine Panik in einem anderen Thread hinterlässt hier
-/// keinen halben Zustand, weil nur ganze Werte eingesetzt werden; das
-/// Protokoll läuft deshalb auch nach einer Vergiftung weiter.
+/// Locks the target. A panic in another thread does not leave a half state here, because
+/// only whole values are used; the log therefore continues after a poisoning.
 fn sink() -> MutexGuard<'static, Option<Sink>> {
     SINK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Weg der Meldungen in die Protokolldatei.
+/// Path of the messages to the log file.
 enum FileTarget {
-    /// Noch keine Datei: Meldungen warten, höchstens [`CAPACITY`].
+    /// No file yet: messages waiting, maximum [`CAPACITY`].
     Pending(VecDeque<Entry>),
-    /// Der Schreibthread mit dieser Nummer nimmt Meldungen an.
+    /// The write thread with this number accepts messages.
     Writing(SyncSender<Entry>, u64),
-    /// Schreiben ist gescheitert; bis zur nächsten Datei geht nichts in eine
-    /// Datei.
+    /// Writing has failed; until the next file, nothing goes into a file.
     Off,
 }
 
 static FILE: Mutex<FileTarget> = Mutex::new(FileTarget::Pending(VecDeque::new()));
 
-/// Nummer der zuletzt begonnenen Datei; ein Schreibthread schaltet den
-/// Dateiweg nur ab, solange er noch der aktuelle ist.
+/// Number of the last started file; a write thread turns off the file path only as long as
+/// it is still the current one.
 static FILE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// Meldungen, die wegen voller Warteschlange nicht in die Datei kamen.
+/// Messages that did not enter the file due to a full queue.
 static FILE_DROPPED: AtomicU64 = AtomicU64::new(0);
 
-/// Sperrt den Dateiweg; wie bei [`sink`] werden nur ganze Werte eingesetzt.
+/// Blocks the file path; as with [`sink`], only whole values are used.
 fn file_target() -> MutexGuard<'static, FileTarget> {
     FILE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Schreibt das Protokoll ab jetzt in eine neue Datei in `dir`. Dort
-/// bleiben höchstens fünf Protokolldateien erhalten. Läuft schon eine Datei,
-/// wird sie abgeschlossen: Ihr Schreibthread schreibt alles bereits
-/// Übergebene und endet. Bei der ersten Datei kommen die bis dahin
-/// wartenden Meldungen zuerst.
+/// Write the log to a new file in `dir`. A maximum of five log files are retained there. If
+/// a file is already running, it is completed: Your write thread writes everything already
+/// handed over and ends. For the first file, the messages waiting until then come first.
 ///
 /// # Errors
 ///
-/// Ordner oder Datei lassen sich nicht anlegen, oder der Schreibthread
-/// startet nicht. Der bisherige Dateiweg bleibt dann unverändert.
+/// Folders or files cannot be created, or the write thread does not start. The previous file
+/// path then remains unchanged.
 pub fn open_file(dir: &Path) -> io::Result<PathBuf> {
     let mut target = file_target();
     let opened = crate::log_file::open(dir, &file_stamp(now_ms()))?;
     let (sender, receiver) = mpsc::sync_channel(CAPACITY);
     let generation = FILE_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
-    // Kopie statt Entnahme: Startet der Thread nicht, warten die Meldungen
-    // weiter auf die nächste Datei.
+    // Copy instead of extraction: If the thread does not start, the messages continue to
+    // wait for the next file.
     let backlog: Vec<Entry> = match &*target {
         FileTarget::Pending(pending) => pending.iter().cloned().collect(),
         _ => Vec::new(),
@@ -165,7 +160,7 @@ pub fn open_file(dir: &Path) -> io::Result<PathBuf> {
     let file = BufWriter::new(opened.file);
     let started = std::thread::Builder::new()
         .name("app-log-file".into())
-        .spawn(move || write_file(file, backlog, receiver, generation));
+        .spawn(move || write_file(file, &backlog, &receiver, generation));
     if let Err(error) = started {
         return Err(io::Error::new(
             error.kind(),
@@ -175,10 +170,9 @@ pub fn open_file(dir: &Path) -> io::Result<PathBuf> {
             ),
         ));
     }
-    // Der alte Sender fällt hier weg; sein Thread leert die Warteschlange
-    // und endet.
+    // The old transmitter falls away here; his thread empties the queue and ends.
     *target = FileTarget::Writing(sender, generation);
-    // Erst nach dem Freigeben melden, `record` sperrt denselben Mutex.
+    // Only after reporting release, `record` blocks the same Mutex.
     drop(target);
     info(
         Area::App,
@@ -202,16 +196,16 @@ pub fn open_file(dir: &Path) -> io::Result<PathBuf> {
     Ok(opened.path)
 }
 
-/// Schreibthread: eine Zeile je Meldung, nach jedem Schub ein `flush`, damit
-/// nach einem Absturz der App möglichst wenig fehlt.
+/// Write thread: one line per message, an `flush` after each push, so that as little as
+/// possible is missing after the app crashes.
 fn write_file(
     mut out: BufWriter<std::fs::File>,
-    backlog: Vec<Entry>,
-    receiver: Receiver<Entry>,
+    backlog: &[Entry],
+    receiver: &Receiver<Entry>,
     generation: u64,
 ) {
     let mut written = || -> io::Result<()> {
-        for entry in &backlog {
+        for entry in backlog {
             writeln!(out, "{}", line(entry, local_date_time))?;
         }
         out.flush()?;
@@ -223,8 +217,7 @@ fn write_file(
             if dropped > 0 {
                 writeln!(
                     out,
-                    "{} Meldungen fehlen hier, die Warteschlange war voll.",
-                    dropped
+                    "{dropped} Meldungen fehlen hier, die Warteschlange war voll."
                 )?;
             }
             out.flush()?;
@@ -246,7 +239,7 @@ fn write_file(
     }
 }
 
-/// Gibt eine Meldung an den Dateiweg weiter, ohne je zu warten.
+/// Gives a message to the file path without ever waiting.
 fn send_to_file(entry: &Entry) {
     let mut target = file_target();
     match &mut *target {
@@ -256,14 +249,14 @@ fn send_to_file(entry: &Entry) {
             Err(TrySendError::Full(_)) => {
                 FILE_DROPPED.fetch_add(1, Ordering::Relaxed);
             }
-            // Der Schreibthread ist beendet und hat sich schon abgemeldet.
+            // The write thread has ended and has already logged out.
             Err(TrySendError::Disconnected(_)) => *target = FileTarget::Off,
         },
         FileTarget::Off => {}
     }
 }
 
-/// Hängt `entry` an und hält die Höchstzahl [`CAPACITY`] ein.
+/// Hangs `entry` and holds the maximum number [`CAPACITY`].
 fn push_bounded(queue: &mut VecDeque<Entry>, entry: Entry) {
     if queue.len() >= CAPACITY {
         queue.pop_front();
@@ -279,9 +272,9 @@ fn now_ms() -> u64 {
         })
 }
 
-/// Verbindet das Protokoll mit einem neuen Empfänger. Nach jeder Meldung wird
-/// `wake` aufgerufen, damit die Oberfläche sie sofort abholt. Ein vorher
-/// verbundener Empfänger erhält danach keine Meldungen mehr.
+/// Connects the log to a new recipient. After each message, `wake` is called so that the
+/// interface picks it up immediately. A previously connected receiver will then no longer
+/// receive messages.
 pub fn connect(wake: impl Fn() + Send + Sync + 'static) -> Receiver<Entry> {
     let (sender, receiver) = mpsc::channel();
     *sink() = Some(Sink {
@@ -291,17 +284,17 @@ pub fn connect(wake: impl Fn() + Send + Sync + 'static) -> Receiver<Entry> {
     receiver
 }
 
-/// Meldung der Stufe INFO.
+/// Reporting of level INFO.
 pub fn info(area: Area, text: impl Into<String>) {
     record(Level::Info, area, text.into());
 }
 
-/// Hervorgehobene Meldung der Stufe WARN.
+/// Highlighted message of level WARN.
 pub fn warn(area: Area, text: impl Into<String>) {
     record(Level::Warn, area, text.into());
 }
 
-/// Meldung der Stufe DEBUG.
+/// DEBUG level reporting.
 pub fn debug(area: Area, text: impl Into<String>) {
     record(Level::Debug, area, text.into());
 }
@@ -318,10 +311,9 @@ fn record(level: Level, area: Area, text: String) {
 }
 
 fn send_to_ui(entry: Entry) {
-    // Ohne verbundenen Empfänger, etwa in Tests, geht die Meldung verloren;
-    // das Protokoll darf den eigentlichen Ablauf nie aufhalten.
-    // Senden und Wecken erst nach dem Freigeben der Sperre, damit eine
-    // Meldung aus dem Weckaufruf heraus nicht hängen bleibt.
+    // Logging must never block the caller. Drop messages if no receiver is connected, as in
+    // tests. Release the lock before sending and waking so the wake callback can log without
+    // deadlocking.
     let target = sink()
         .as_ref()
         .map(|sink| (sink.sender.clone(), Arc::clone(&sink.wake)));
@@ -332,30 +324,33 @@ fn send_to_ui(entry: Entry) {
     }
 }
 
-/// Gesammelte Meldungen samt Filter der Anzeige.
+/// Collected messages together with filters of the display.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Jeder Schalter ist eine eigene Einstellung des Protokollfensters"
+)]
 pub struct Logbook {
     entries: VecDeque<Entry>,
     receiver: Option<Receiver<Entry>>,
-    /// Meldungen der Stufe INFO anzeigen.
+    /// Show messages of the level INFO.
     pub show_info: bool,
-    /// Meldungen der Stufe DEBUG anzeigen.
+    /// Show messages of the DEBUG level.
     pub show_debug: bool,
-    /// Nur diesen Bereich anzeigen; `None` zeigt alle.
+    /// Show only this area; `None` shows all of them.
     pub area: Option<Area>,
-    /// Anzeige folgt neuen Meldungen.
+    /// The message follows new messages.
     pub follow: bool,
-    /// Zeit der letzten Bedienung (egui-Eingabezeit, Sekunden), solange
-    /// `follow` durch Blättern ausgeschaltet ist; `None`, wenn es an ist
-    /// oder von Hand ausgeschaltet wurde.
+    /// Time of last operation (egui input time, seconds) as long as `follow` is turned off
+    /// by browsing; `None` when it is on or has been turned off by hand.
     pub follow_paused_at: Option<f64>,
-    /// Protokollfenster ist geöffnet.
+    /// The log window is open.
     pub open: bool,
-    /// Das Protokollfenster bleibt über normalen Fenstern.
+    /// The log window remains above normal windows.
     pub pinned: bool,
 }
 
 impl Logbook {
-    /// Leeres Protokoll ohne Empfänger.
+    /// Empty log without receiver.
     pub fn new() -> Self {
         Self {
             entries: VecDeque::new(),
@@ -370,12 +365,12 @@ impl Logbook {
         }
     }
 
-    /// Übernimmt Meldungen künftig aus `receiver`.
+    /// Takes messages from `receiver` in the future.
     pub fn attach(&mut self, receiver: Receiver<Entry>) {
         self.receiver = Some(receiver);
     }
 
-    /// Holt alle wartenden Meldungen ab; liefert, ob neue dabei waren.
+    /// Receive all waiting messages; provide whether new ones were present.
     pub fn pull(&mut self) -> bool {
         let mut received = Vec::new();
         if let Some(receiver) = &self.receiver {
@@ -388,7 +383,7 @@ impl Logbook {
         any
     }
 
-    /// Fügt eine Meldung an und hält die Höchstzahl ein.
+    /// Add a message and comply with the maximum number.
     pub fn push(&mut self, entry: Entry) {
         if self.entries.len() >= CAPACITY {
             self.entries.pop_front();
@@ -396,17 +391,17 @@ impl Logbook {
         self.entries.push_back(entry);
     }
 
-    /// Entfernt alle Meldungen.
+    /// Remove all messages.
     pub fn clear(&mut self) {
         self.entries.clear();
     }
 
-    /// Anzahl aller gehaltenen Meldungen.
+    /// Number of all reports held.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Meldungen, die die aktuellen Filter durchlassen, neueste zuerst.
+    /// Messages that let the current filters through, latest first.
     pub fn visible(&self) -> impl Iterator<Item = &Entry> {
         self.entries.iter().rev().filter(|entry| {
             let level = match entry.level {
@@ -417,7 +412,7 @@ impl Logbook {
         })
     }
 
-    /// Sichtbare Meldungen als Text, eine Zeile je Meldung.
+    /// Visible messages in text, one line per message.
     pub fn visible_text(&self, clock: impl Fn(u64) -> String) -> String {
         self.visible()
             .map(|entry| line(entry, &clock))
@@ -432,7 +427,7 @@ impl Default for Logbook {
     }
 }
 
-/// Eine Zeile in der Form `Zeit  STUFE  Bereich  Text`.
+/// A line in the form `Zeit  STUFE  Bereich  Text`.
 pub fn line(entry: &Entry, clock: impl Fn(u64) -> String) -> String {
     format!(
         "{}  {:<5}  {:<9}  {}",
@@ -443,15 +438,15 @@ pub fn line(entry: &Entry, clock: impl Fn(u64) -> String) -> String {
     )
 }
 
-/// Kalenderdatum und Uhrzeit zu Millisekunden seit 1970 in UTC:
-/// (Jahr, Monat 1–12, Tag 1–31, Stunde, Minute, Sekunde, Millisekunde).
+/// Calendar date and time to milliseconds since 1970 in UTC: (year, month 1–12, day 1–31,
+/// hour, minute, second, millisecond).
 pub fn utc_parts(utc_ms: u64) -> (u64, u64, u64, u64, u64, u64, u64) {
     let millis = utc_ms % 1000;
     let seconds = utc_ms / 1000;
     let days = seconds / 86_400;
     let rest = seconds % 86_400;
-    // Umrechnung von Tagen in ein Datum des gregorianischen Kalenders
-    // über 400-Jahres-Zyklen, die Jahre beginnen dabei am 1. März.
+    // Conversion of days into a date of the Gregorian calendar over 400-year cycles, the
+    // years beginning on the 1st. March.
     let shifted = days + 719_468;
     let era = shifted / 146_097;
     let day_of_era = shifted % 146_097;
@@ -477,15 +472,15 @@ pub fn utc_parts(utc_ms: u64) -> (u64, u64, u64, u64, u64, u64, u64) {
     )
 }
 
-/// Uhrzeit `HH:MM:SS.mmm` in UTC mit Zusatz `UTC`. Das Protokoll braucht
-/// die Millisekunden, um dicht aufeinander folgende Meldungen zu trennen.
+/// Time `HH:MM:SS.mmm` in UTC with addition `UTC`. The log needs the milliseconds to
+/// separate closely successive messages.
 pub fn utc_clock(utc_ms: u64) -> String {
     let (_, _, _, hour, minute, second, millis) = utc_parts(utc_ms);
     format!("{hour:02}:{minute:02}:{second:02}.{millis:03} UTC")
 }
 
-/// Ortszeit zu Millisekunden seit 1970 in UTC, in denselben Teilen wie
-/// [`utc_parts`]; `None`, wenn die Umrechnung scheitert.
+/// Local time to milliseconds since 1970 in UTC, in the same parts as [`utc_parts`]; `None`
+/// if the conversion fails.
 #[cfg(target_os = "windows")]
 fn local_parts(utc_ms: u64) -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
     use windows::Win32::Foundation::SYSTEMTIME;
@@ -504,8 +499,8 @@ fn local_parts(utc_ms: u64) -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
         wMilliseconds: field(millis)?,
     };
     let mut local = SYSTEMTIME::default();
-    // SAFETY: Beide Zeiger zeigen auf gültige, lokale Strukturen; `None`
-    // wählt die aktuelle Zeitzone des Systems.
+    // SAFETY: Both pointers point to valid, local structures; `None` selects the current
+    // time zone of the system.
     unsafe { SystemTimeToTzSpecificLocalTime(None, &raw const universal, &raw mut local) }.ok()?;
     Some((
         u64::from(local.wYear),
@@ -518,14 +513,14 @@ fn local_parts(utc_ms: u64) -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
     ))
 }
 
-/// Ohne Windows-Zeitzonenumrechnung gibt es keine Ortszeit.
+/// Without Windows time zone conversion, there is no local time.
 #[cfg(not(target_os = "windows"))]
 fn local_parts(_utc_ms: u64) -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
     None
 }
 
-/// Uhrzeit `HH:MM:SS.mmm` in der Zeitzone des Systems. Scheitert die
-/// Umrechnung, wird die UTC-Zeit mit Zusatz angezeigt.
+/// Time `HH:MM:SS.mmm` in the time zone of the system. If the conversion fails, the UTC time
+/// with addition is displayed.
 pub fn local_clock(utc_ms: u64) -> String {
     match local_parts(utc_ms) {
         Some((_, _, _, hour, minute, second, millis)) => {
@@ -535,8 +530,8 @@ pub fn local_clock(utc_ms: u64) -> String {
     }
 }
 
-/// Datum und Uhrzeit `DD-MM-YYYY HH:MM:SS.mmm` in Ortszeit für die
-/// Protokolldatei; ohne Ortszeit in UTC mit Zusatz `UTC`.
+/// Date and time `DD-MM-YYYY HH:MM:SS.mmm` in local time for the log file; excluding local
+/// time in UTC with addition `UTC`.
 pub fn local_date_time(utc_ms: u64) -> String {
     let (parts, zone) = match local_parts(utc_ms) {
         Some(parts) => (parts, ""),
@@ -546,7 +541,7 @@ pub fn local_date_time(utc_ms: u64) -> String {
     format!("{day:02}-{month:02}-{year:04} {hour:02}:{minute:02}:{second:02}.{millis:03}{zone}")
 }
 
-/// Zeitanteil des Dateinamens, `DD-MM-YYYY HH-MM-SS` in Ortszeit, sonst UTC.
+/// Time share of the filename, `DD-MM-YYYY HH-MM-SS` in local time, otherwise UTC.
 fn file_stamp(utc_ms: u64) -> String {
     let (year, month, day, hour, minute, second, _) =
         local_parts(utc_ms).unwrap_or_else(|| utc_parts(utc_ms));
@@ -554,6 +549,14 @@ fn file_stamp(utc_ms: u64) -> String {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::items_after_statements,
+    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -616,7 +619,7 @@ mod tests {
         book.area = Some(Area::Webplayer);
         assert_eq!(texts(&book), ["c"]);
         book.show_debug = false;
-        assert!(texts(&book).is_empty());
+        assert_eq!(texts(&book), Vec::<String>::new());
     }
 
     #[test]
@@ -675,7 +678,7 @@ mod tests {
         info(Area::App, "Protokolltest INFO");
         debug(Area::History, "Protokolltest DEBUG");
         warn(Area::Recording, "Protokolltest WARN");
-        // Andere Tests laufen parallel und können ebenfalls Meldungen senden.
+        // Other tests run in parallel and can also send messages.
         let ours: Vec<Entry> = receiver
             .try_iter()
             .filter(|entry| entry.text.starts_with("Protokolltest"))
@@ -688,7 +691,7 @@ mod tests {
         assert_eq!(ours[1].level, Level::Debug);
         assert_eq!(ours[1].area, Area::History);
         assert!(ours.iter().all(|entry| entry.utc_ms >= before));
-        // Jede angekommene Meldung weckt die Oberfläche.
+        // Every message that arrives awakens the surface.
         assert!(wakes.load(Ordering::Relaxed) >= 2);
     }
 
@@ -705,8 +708,8 @@ mod tests {
         assert!(stamp.starts_with(date), "{stamp} / {date}");
     }
 
-    /// Wechselt den globalen Dateiweg. Die Dateien liegen unter `target`,
-    /// die Rotation hält dort je Ordner höchstens fünf.
+    /// Changes the global file path. The files are below `target`, the rotation holds there
+    /// per folder a maximum of five.
     #[test]
     fn switching_the_folder_closes_the_old_file_and_continues_in_the_new() {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-logs");
@@ -755,7 +758,7 @@ mod tests {
         let (sender, receiver) = mpsc::sync_channel(4);
         let backlog = vec![entry(1_798_720_496_000, Level::Info, Area::App, "vorher")];
         let writer =
-            std::thread::spawn(move || write_file(BufWriter::new(file), backlog, receiver, 0));
+            std::thread::spawn(move || write_file(BufWriter::new(file), &backlog, &receiver, 0));
         sender
             .send(entry(
                 1_798_720_497_000,

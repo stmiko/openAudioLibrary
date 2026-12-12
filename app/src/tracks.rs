@@ -1,13 +1,16 @@
 #![forbid(unsafe_code)]
 
+use crate::{tr, trf};
 use serde::{Deserialize, Serialize};
 
+/// Track of the web player with the track ID from the page.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Track {
     pub id: String,
     pub title: String,
 }
 
+/// Message of the page script to the app, as JSON with the field `type`.
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Message {
@@ -16,41 +19,39 @@ pub enum Message {
     },
     Add {
         track: Track,
-        /// Länge, wie die Seite sie in der Zeile des Titels anzeigt (`m:ss`),
-        /// falls dort eine steht.
+        /// Length as the page displays it in the line of the track (`m:ss`), if there is
+        /// one.
         #[serde(default)]
         duration: Option<String>,
-        /// Playlist, wenn der Titel eine Zeile der geöffneten Playlist ist.
+        /// Playlist if the track is a line of the open playlist.
         #[serde(default)]
         playlist: Option<Playlist>,
-        /// Künstler, Album und Jahr aus der Zeile des Titels, falls die
-        /// Seite sie zeigt.
+        /// Artist, album and year from the line of the track, if the page shows it.
         #[serde(default)]
         details: Option<TrackDetails>,
     },
     NowPlaying {
         title: Option<String>,
-        /// Künstler und Album aus den Medien-Metadaten der Seite.
+        /// Artist and album from the media metadata of the site.
         #[serde(default)]
         artist: Option<String>,
         #[serde(default)]
         album: Option<String>,
-        /// Adresse des Bildes aus den Medien-Metadaten, nur zur Diagnose.
+        /// Address of the image from the media metadata, for diagnosis only.
         #[serde(default)]
         artwork: Option<String>,
     },
-    /// Coverbild aus den Medien-Metadaten zum gemeldeten Titeltext.
+    /// Cover image from the media metadata for the reported track text.
     NowPlayingCover {
         title: String,
         bytes: Vec<u8>,
     },
-    /// Coverbild zu einem vorgemerkten Titel, aus seiner Zeile oder von der
-    /// Titelseite.
+    /// Cover image to a queued track, from its line or from the track page.
     TrackCover {
         track: String,
         bytes: Vec<u8>,
     },
-    /// Angaben von der Titelseite; kommt nach dem Cover desselben Titels.
+    /// Details from the track page; comes after the cover of the same track.
     TrackDetails {
         details: TrackDetails,
     },
@@ -87,18 +88,18 @@ pub enum Message {
     AnalysisResult {
         id: u32,
         tracks: Vec<Track>,
-        /// Nur für Playlist-Zeilen vorhanden; fehlt bei anderen Seiten.
+        /// Only available for playlist lines; missing for other sites.
         #[serde(default)]
         details: Vec<TrackDetails>,
-        /// Nur auf einer geöffneten Playlist vorhanden.
+        /// Only available on an open playlist.
         #[serde(default)]
         playlist: Option<Playlist>,
-        /// Gezählter Seitenaufbau, nur wenn höchstens ein Titel gefunden
-        /// wurde; geht unverändert ins Protokoll.
+        /// Counted page structure, only if at most one track was found; goes unchanged in
+        /// the log.
         #[serde(default)]
         structure: Option<serde_json::Value>,
     },
-    /// Coverbild eines Titels aus einer Seitenanalyse, als JPEG-Bytes.
+    /// Cover image of a track from a page analysis, as JPEG bytes.
     Cover {
         analysis: u32,
         track: String,
@@ -107,39 +108,40 @@ pub enum Message {
     OpenAnalysis,
 }
 
-/// Wahr, wenn die Nachricht von der Seite des Webplayers stammt.
+/// True, if the message comes from the page of the web player.
 pub fn from_webplayer(scheme: Option<&str>, host: Option<&str>) -> bool {
     scheme == Some("https") && host == Some("music.amazon.de")
 }
 
-/// Liest eine Nachricht der Seite.
+/// Read a message from the page.
 pub fn parse(body: &str) -> Result<Message, String> {
-    // Ein Coverbild bis 1 MiB kommt als Zahlenliste, also mit bis zu vier
-    // Zeichen je Byte.
+    // A cover image up to 1 MiB comes as a list of numbers, i.e. with up to four characters
+    // per byte.
     if body.len() > 4_500_000 {
-        return Err("Nachricht ist zu groß".into());
+        return Err(tr!("Nachricht ist zu groß", "Message is too large").into());
     }
-    serde_json::from_str(body).map_err(|error| format!("Ungültige Nachricht: {error}"))
+    serde_json::from_str(body)
+        .map_err(|error| trf!("Ungültige Nachricht: {error}", "Invalid message: {error}"))
 }
 
-/// Playlist, in der ein Titel vorgemerkt wird.
+/// Playlist in which a track is queued.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Playlist {
-    /// ID aus der Adresse `/user-playlists/<ID>` oder `/albums/<ID>`.
+    /// ID from the address `/user-playlists/<ID>` or `/albums/<ID>`.
     pub id: String,
-    /// Name, soweit die Seite ihn zeigt; Herkunft in `source`.
+    /// Name, as far as the page shows it; origin in `source`.
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
-    /// Titel-IDs der Zeilen; nur in der Seitenanalyse.
+    /// Track IDs of the lines; only in the page analysis.
     #[serde(default)]
     pub tracks: Vec<String>,
 }
 
 impl Playlist {
-    /// Name für den Unterordner: der gezeigte Name, sonst die ID. `None`,
-    /// wenn beides unbrauchbar ist.
+    /// Name for the subfolder: the shown name, otherwise the ID. `None` if both are
+    /// unusable.
     pub fn folder_name(&self) -> Option<String> {
         let usable = |text: &str| {
             !text.trim().is_empty()
@@ -159,7 +161,7 @@ impl Playlist {
     }
 }
 
-/// Zusatzangaben einer Playlist-Zeile für die Titelauswahl.
+/// Additional information of a playlist line for the track selection.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct TrackDetails {
     pub id: String,
@@ -169,15 +171,15 @@ pub struct TrackDetails {
     pub album: Option<String>,
     #[serde(default)]
     pub duration: Option<String>,
-    /// Erscheinungsjahr aus dem Kopf einer Album-Seite, vier Ziffern.
+    /// Release year from the header of an album page, four digits.
     #[serde(default)]
     pub year: Option<String>,
 }
 
 impl TrackDetails {
-    /// Verwirft eine ungültige ID ganz und einzelne Angaben, die zu lang
-    /// sind, Steuerzeichen enthalten oder bei der Dauer nicht die Form
-    /// `M:SS`, `MM:SS` oder `H:MM:SS` haben.
+    /// Rejects an invalid ID entirely and individual information that is too long, contains
+    /// control characters or does not have the form `M:SS`, `MM:SS` or `H:MM:SS` for the
+    /// duration.
     pub fn checked(self) -> Option<Self> {
         let id_ok = !self.id.is_empty()
             && self.id.len() <= 64
@@ -206,7 +208,7 @@ impl TrackDetails {
     }
 }
 
-/// Sekunden aus einer Dauer der Form `M:SS`, `MM:SS` oder `H:MM:SS`.
+/// Seconds from a duration of the form `M:SS`, `MM:SS` or `H:MM:SS`.
 pub fn duration_seconds(value: &str) -> Option<f64> {
     if !duration_form(value) {
         return None;
@@ -231,6 +233,7 @@ fn duration_form(value: &str) -> bool {
     }
 }
 
+/// Media event that triggered an interruption; times in seconds.
 #[derive(Clone, Debug, Deserialize)]
 pub struct InterruptionTrigger {
     pub event: String,
@@ -238,6 +241,7 @@ pub struct InterruptionTrigger {
     pub duration: Option<f64>,
 }
 
+/// Limit of a track that reports the page script.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrackBoundary {
@@ -246,6 +250,7 @@ pub enum TrackBoundary {
     Interrupted,
 }
 
+/// Reason the page script reports for an interruption.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum InterruptionReason {
@@ -273,34 +278,70 @@ pub enum InterruptionReason {
 
 #[cfg(target_os = "windows")]
 impl InterruptionReason {
+    /// German text for the advertisement.
     pub fn description(self) -> &'static str {
         match self {
-            Self::ElementRemoved => "Player wurde von der Seite entfernt",
-            Self::MultipleMedia => "mehrere Player auf der Seite, Zuordnung unklar",
-            Self::Seeking => "im Titel gesprungen",
-            Self::Loop => "Wiederholung ist eingeschaltet",
-            Self::PlaybackRate => "Wiedergabegeschwindigkeit ist nicht normal",
-            Self::InvalidTimes => "Player meldet keine gültige Zeit",
-            Self::Emptied => "Titel wurde aus dem Player entladen",
-            Self::Error => "Player meldet einen Wiedergabefehler",
-            Self::Loadstart => "Player hat neu geladen",
-            Self::Waiting => "Wiedergabe wartete auf Daten",
-            Self::Stalled => "Laden ist ins Stocken geraten",
-            Self::ClockRegression => "Zeitmessung lief rückwärts",
-            Self::BackwardProgress => "Wiedergabe ist zurückgesprungen",
-            Self::ForwardProgress => "Wiedergabe ist vorgesprungen",
-            Self::ClockMismatch => "Wiedergabe lief nicht gleichmäßig",
-            Self::DurationChanged => "gemeldete Titellänge hat sich geändert",
-            Self::EndUnconfirmed => "Titelende ließ sich nicht sicher zuordnen",
-            Self::TrackChanged => "anderer Titel wurde angezeigt",
-            Self::SourceChanged => "Player hat die Quelle gewechselt",
-            Self::Paused => "Wiedergabe angehalten",
+            Self::ElementRemoved => tr!(
+                "Player wurde von der Seite entfernt",
+                "player was removed from the page"
+            ),
+            Self::MultipleMedia => tr!(
+                "mehrere Player auf der Seite, Zuordnung unklar",
+                "several players on the page, assignment unclear"
+            ),
+            Self::Seeking => tr!("im Titel gesprungen", "jumped within the track"),
+            Self::Loop => tr!("Wiederholung ist eingeschaltet", "repeat is switched on"),
+            Self::PlaybackRate => tr!(
+                "Wiedergabegeschwindigkeit ist nicht normal",
+                "playback speed is not normal"
+            ),
+            Self::InvalidTimes => tr!(
+                "Player meldet keine gültige Zeit",
+                "player reports no valid time"
+            ),
+            Self::Emptied => tr!(
+                "Titel wurde aus dem Player entladen",
+                "track was unloaded from the player"
+            ),
+            Self::Error => tr!(
+                "Player meldet einen Wiedergabefehler",
+                "player reports a playback error"
+            ),
+            Self::Loadstart => tr!("Player hat neu geladen", "player reloaded"),
+            Self::Waiting => tr!("Wiedergabe wartete auf Daten", "playback waited for data"),
+            Self::Stalled => tr!("Laden ist ins Stocken geraten", "loading stalled"),
+            Self::ClockRegression => tr!(
+                "Zeitmessung lief rückwärts",
+                "time measurement ran backwards"
+            ),
+            Self::BackwardProgress => {
+                tr!("Wiedergabe ist zurückgesprungen", "playback jumped back")
+            }
+            Self::ForwardProgress => tr!("Wiedergabe ist vorgesprungen", "playback jumped forward"),
+            Self::ClockMismatch => tr!(
+                "Wiedergabe lief nicht gleichmäßig",
+                "playback did not run evenly"
+            ),
+            Self::DurationChanged => tr!(
+                "gemeldete Titellänge hat sich geändert",
+                "reported track length changed"
+            ),
+            Self::EndUnconfirmed => tr!(
+                "Titelende ließ sich nicht sicher zuordnen",
+                "track end could not be assigned reliably"
+            ),
+            Self::TrackChanged => tr!("anderer Titel wurde angezeigt", "another track was shown"),
+            Self::SourceChanged => tr!(
+                "Player hat die Quelle gewechselt",
+                "player changed the source"
+            ),
+            Self::Paused => tr!("Wiedergabe angehalten", "Playback paused"),
         }
     }
 }
 
-/// Ereignisse des Medienelements, die die Seite für das Protokoll meldet.
-/// Unbekannte Namen weist die Deserialisierung ab.
+/// Events of the media element reporting the page for the log. Unknown names reject
+/// deserialization.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum MediaEventKind {
@@ -321,7 +362,7 @@ pub enum MediaEventKind {
 
 #[cfg(target_os = "windows")]
 impl MediaEventKind {
-    /// Name des Ereignisses wie im Browser.
+    /// Name of the event as in the browser.
     pub fn name(self) -> &'static str {
         match self {
             Self::Play => "play",
@@ -341,6 +382,7 @@ impl MediaEventKind {
     }
 }
 
+/// State of the player as the page script reports it.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PlaybackState {
@@ -356,21 +398,33 @@ pub enum PlaybackState {
 
 #[cfg(target_os = "windows")]
 impl PlaybackState {
+    /// German text for the advertisement.
     pub fn description(self) -> &'static str {
         match self {
-            Self::NoMedia => "Kein Titel geladen",
-            Self::MultipleMedia => "Mehrere Player auf der Seite, Zuordnung unklar",
-            Self::Loading => "Titel wird geladen",
-            Self::DurationUnavailable => "Titellänge noch nicht bekannt",
-            Self::Seeking => "Springt zu einer anderen Stelle",
-            Self::Ended => "Titel zu Ende gespielt",
-            Self::Paused => "Wiedergabe angehalten",
-            Self::Playing => "Wiedergabe läuft",
+            Self::NoMedia => tr!("Kein Titel geladen", "No track loaded"),
+            Self::MultipleMedia => tr!(
+                "Mehrere Player auf der Seite, Zuordnung unklar",
+                "Several players on the page, assignment unclear"
+            ),
+            Self::Loading => tr!("Titel wird geladen", "Track loading"),
+            Self::DurationUnavailable => tr!(
+                "Titellänge noch nicht bekannt",
+                "Track length not known yet"
+            ),
+            Self::Seeking => tr!(
+                "Springt zu einer anderen Stelle",
+                "Jumping to another position"
+            ),
+            Self::Ended => tr!("Titel zu Ende gespielt", "Track played to the end"),
+            Self::Paused => tr!("Wiedergabe angehalten", "Playback paused"),
+            Self::Playing => tr!("Wiedergabe läuft", "Playing"),
         }
     }
 }
 
 impl Track {
+    /// Track ID from 1 to 64 ASCII letters or digits; track not empty, maximum 1024 bytes,
+    /// without control characters.
     pub fn valid(&self) -> bool {
         !self.id.is_empty()
             && self.id.len() <= 64
@@ -381,6 +435,7 @@ impl Track {
     }
 }
 
+/// Hangs a valid track if its ID is still missing; `true` if it was attached.
 pub fn add_unique(tasks: &mut Vec<Track>, track: Track) -> bool {
     if !track.valid() || tasks.iter().any(|existing| existing.id == track.id) {
         return false;
@@ -448,7 +503,7 @@ mod tests {
                 duration: Some("04:22".into()),
             })
         );
-        // Ältere Meldungen ohne Details bleiben gültig.
+        // Older messages without details remain valid.
         let message: Message =
             serde_json::from_str(r#"{"type":"analysis_result","id":1,"tracks":[]}"#).unwrap();
         assert!(matches!(message, Message::AnalysisResult { details, .. } if details.is_empty()));

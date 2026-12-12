@@ -1,21 +1,20 @@
-//! Öffnet eine aufgenommene Datei im Programm, das Windows für ihren
-//! Dateityp eingestellt hat.
+//! Opens a recorded file in the program that Windows has set for its file type.
 
 use std::path::Path;
 
 #[cfg(test)]
 thread_local! {
-    /// In Tests geöffnete Dateien; es startet kein Programm.
+    /// Files open in tests; it does not start a program.
     pub static OPENED: std::cell::RefCell<Vec<std::path::PathBuf>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Übergibt `path` an Windows zum Öffnen.
+/// Passes `path` to Windows to open.
 ///
 /// # Errors
 ///
-/// Windows meldet, dass sich die Datei nicht öffnen lässt, etwa weil kein
-/// Programm für den Dateityp eingestellt ist.
+/// Windows reports that the file cannot be opened, for example because no program is set for
+/// the file type.
 #[cfg(not(test))]
 pub fn open(path: &Path) -> Result<(), String> {
     use windows::core::{w, HSTRING, PCWSTR};
@@ -24,8 +23,8 @@ pub fn open(path: &Path) -> Result<(), String> {
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let file = HSTRING::from(path.as_os_str());
-    // SAFETY: Alle Zeichenketten leben bis nach dem Aufruf; ohne Fenster,
-    // Parameter und Arbeitsordner werden Nullwerte übergeben.
+    // SAFETY: All strings live until after the call; without windows, parameters and working
+    // folders, zero values are passed.
     let result = unsafe {
         ShellExecuteW(
             HWND::default(),
@@ -36,7 +35,7 @@ pub fn open(path: &Path) -> Result<(), String> {
             SW_SHOWNORMAL,
         )
     };
-    // Laut Dokumentation von ShellExecuteW bedeutet ein Wert über 32 Erfolg.
+    // According to documentation from ShellExecuteW, a value above 32 means success.
     let code = result.0 as isize;
     if code > 32 {
         Ok(())
@@ -48,6 +47,10 @@ pub fn open(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Testfassung mit derselben Signatur wie die Windows-Fassung"
+)]
 pub fn open(path: &Path) -> Result<(), String> {
     OPENED.with(|opened| opened.borrow_mut().push(path.to_path_buf()));
     Ok(())

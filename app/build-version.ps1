@@ -1,13 +1,11 @@
-# Gemeinsame Funktionen fuer build.ps1 und set-release-version.ps1.
-# Wird per Dot-Sourcing eingebunden.
+# Shared functions sourced by build.ps1 and set-release-version.ps1.
 
-# Mit $true bleibt die Version aus Cargo.toml stehen: build.ps1 ersetzt dann
-# die Build-Datei dieser Version, set-release-version.ps1 aendert nichts.
-# Mit $false zaehlt jeder Bau die Patch-Nummer hoch (0.4.1, 0.4.2, ...).
-# Bis zum Release 0.4.0 festgehalten, danach wieder auf $false setzen.
+# With $true, build.ps1 replaces the build for the version in Cargo.toml and
+# set-release-version.ps1 leaves it unchanged. With $false, each build increments the patch
+# number. Set this to $true before a release and back to $false afterwards.
 $HoldPackageVersion = $true
 
-# Liest die Version aus dem Abschnitt [package] von Cargo.toml.
+# Read the version from the [package] section of Cargo.toml.
 function Get-PackageVersion {
     param([string]$ManifestPath)
 
@@ -26,8 +24,8 @@ function Get-PackageVersion {
     }
 }
 
-# Hoechste Patch-Nummer der Build-Dateien openAudioLibrary-v<Prefix>.<n>.exe
-# in $OutputDir mit n >= $MinPatch; $null, wenn es keine gibt.
+# Highest patch number n >= $MinPatch among openAudioLibrary-v<Prefix>.<n>.exe files in
+# $OutputDir, or $null if none match.
 function Get-HighestBuildPatch {
     param([string]$OutputDir, [string]$Prefix, [int]$MinPatch)
 

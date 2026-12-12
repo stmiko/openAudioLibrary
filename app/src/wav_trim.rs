@@ -1,25 +1,24 @@
-//! Stille vor dem ersten Signal einer Prozessaufnahme finden und entfernen.
+//! Find and remove silence before the first signal of a process recording.
 //!
-//! Gemessen: Der stille Vorlauf der Prozessaufnahme enthält nur Werte
-//! zwischen −1 und +1 (Prüfung des stillen Vorlaufs in
-//! `investigation.cany/investigation/handoff-archiv-bis-07-12-2026.md`). Als Signal gilt deshalb
-//! der erste Abtastwert außerhalb dieses Bereichs; davor entfernt der
-//! Zuschnitt nur diese Werte.
+//! Measured: The silent lead of the process recording contains only values between −1 and
+//! +1. The first sample value outside this range is therefore considered a signal; before
+//! this, the blank removes only these values.
 
 #![forbid(unsafe_code)]
 
+use crate::{tr, trf};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-/// Lage der Abtastwerte in einer 16-Bit-PCM-WAV.
+/// Position of the samples in a 16-bit PCM WAV.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Layout {
     channels: u16,
     sample_rate: u32,
-    /// Byteposition des ersten Abtastwerts.
+    /// byte position of the first sample value.
     data_start: u64,
-    /// Länge der Abtastwerte in Bytes.
+    /// Length of samples in bytes.
     data_bytes: u64,
 }
 
@@ -41,7 +40,7 @@ fn layout(reader: &mut (impl Read + Seek)) -> io::Result<Layout> {
     let mut riff = [0_u8; 12];
     reader.read_exact(&mut riff)?;
     if riff.get(0..4) != Some(b"RIFF") || riff.get(8..12) != Some(b"WAVE") {
-        return Err(invalid("keine WAV-Datei"));
+        return Err(invalid(tr!("keine WAV-Datei", "not a WAV file")));
     }
     let mut format = None;
     loop {
@@ -65,7 +64,7 @@ fn layout(reader: &mut (impl Read + Seek)) -> io::Result<Layout> {
                 || channels == 0
                 || u32::from(align) != u32::from(channels) * 2
             {
-                return Err(invalid("kein 16-Bit-PCM"));
+                return Err(invalid(tr!("kein 16-Bit-PCM", "not 16-bit PCM")));
             }
             format = Some((channels, sample_rate));
         } else if &chunk[0..4] == b"data" {
@@ -81,22 +80,22 @@ fn layout(reader: &mut (impl Read + Seek)) -> io::Result<Layout> {
     }
 }
 
-/// Byteposition des ersten Abtastwerts einer 16-Bit-PCM-WAV.
+/// byte position of the first sample value of a 16-bit PCM WAV.
 ///
 /// # Errors
 ///
-/// Lesefehler und Dateien, die kein 16-Bit-PCM-WAV sind.
+/// Read errors and files that are not a 16-bit PCM WAV.
 pub fn data_start(reader: &mut (impl Read + Seek)) -> io::Result<u64> {
     reader.seek(SeekFrom::Start(0))?;
     Ok(layout(reader)?.data_start)
 }
 
-/// Erster Frame mit einem Abtastwert außerhalb von ±1; `None`, wenn es
-/// keinen gibt. Gelesen wird nur bis zu diesem Frame.
+/// First frame with a sample value outside ±1; `None` if none exists. It is read only up to
+/// this frame.
 ///
 /// # Errors
 ///
-/// Lesefehler und Dateien, die kein 16-Bit-PCM-WAV sind.
+/// Read errors and files that are not a 16-bit PCM WAV.
 pub fn first_signal_frame(path: &Path) -> io::Result<Option<u64>> {
     let mut reader = BufReader::new(File::open(path)?);
     let layout = layout(&mut reader)?;
@@ -135,37 +134,42 @@ fn header(layout: Layout, data_bytes: u32) -> [u8; 44] {
     h
 }
 
-/// Entfernt die ersten `skip` Frames von `path` und liefert die verbleibende
-/// Länge in Frames. Die gekürzte Fassung entsteht zuerst daneben und ersetzt
-/// das Original erst, wenn sie vollständig geschrieben ist; bei einem Fehler
-/// bleibt das Original unverändert. Aufgerufen wird das nur für eine noch
-/// nicht veröffentlichte Aufnahme, nie für eine Ausgabe unter ihrem Zielnamen.
+/// Removes the first `skip` frames from `path` and delivers the remaining length in frames.
+/// The abbreviated version is created first next to it and replaces the original only when
+/// it is completely written; in the event of an error, the original remains unchanged. This
+/// is only called for an unreleased recording, never for an output under its target name.
 ///
 /// # Errors
 ///
-/// Lese- und Schreibfehler, Dateien, die kein 16-Bit-PCM-WAV sind, und
-/// `skip`, das alle Frames entfernen würde.
+/// Read and write errors, files that are not a 16-bit PCM WAV, and `skip`, which would
+/// remove all frames.
 pub fn trim_leading(path: &Path, skip: u64) -> io::Result<u64> {
     let mut reader = BufReader::new(File::open(path)?);
     let layout = layout(&mut reader)?;
     let frames = layout.frames();
     if skip >= frames {
-        return Err(invalid("der Zuschnitt würde alle Frames entfernen"));
+        return Err(invalid(tr!(
+            "der Zuschnitt würde alle Frames entfernen",
+            "trimming would remove all frames"
+        )));
     }
     let remaining = frames - skip;
-    let data_bytes = u32::try_from(remaining * layout.frame_bytes())
-        .map_err(|_| invalid("Datenlänge passt nicht in den WAV-Kopf"))?;
+    let data_bytes = u32::try_from(remaining * layout.frame_bytes()).map_err(|_| {
+        invalid(tr!(
+            "Datenlänge passt nicht in den WAV-Kopf",
+            "data length does not fit into the WAV header"
+        ))
+    })?;
     reader.seek(SeekFrom::Start(
         layout.data_start + skip * layout.frame_bytes(),
     ))?;
     let mut temp_name = path
         .file_name()
-        .ok_or_else(|| invalid("Pfad ohne Dateinamen"))?
+        .ok_or_else(|| invalid(tr!("Pfad ohne Dateinamen", "path without file name")))?
         .to_os_string();
     temp_name.push(".zuschnitt.part");
     let temp: PathBuf = path.with_file_name(temp_name);
-    // Eine schon vorhandene Teildatei gehört nicht zu diesem Aufruf und
-    // bleibt unangetastet.
+    // An already existing partial file does not belong to this call and remains untouched.
     let file = File::options().write(true).create_new(true).open(&temp)?;
     let written = (|| {
         let mut writer = BufWriter::new(file);
@@ -176,30 +180,30 @@ pub fn trim_leading(path: &Path, skip: u64) -> io::Result<u64> {
         }
         writer
             .into_inner()
-            .map_err(|error| error.into_error())?
+            .map_err(std::io::IntoInnerError::into_error)?
             .sync_all()
     })();
     drop(reader);
     if let Err(error) = written {
-        // Die Teildatei ist ohne Wert; das Original bleibt maßgeblich.
+        // The partial file is without value; the original remains relevant.
         return Err(with_removal(error, &temp));
     }
-    // `std::fs::rename` ersetzt laut Dokumentation ein vorhandenes Ziel.
+    // `std::fs::rename` replaces an existing target, according to the documentation.
     if let Err(error) = std::fs::rename(&temp, path) {
         return Err(with_removal(error, &temp));
     }
     Ok(remaining)
 }
 
-/// Entfernt die Teildatei des Zuschnitts; scheitert auch das, nennt der
-/// Fehler beides.
+/// Remove the partial output after trimming fails. Report both errors if cleanup also fails.
 fn with_removal(error: io::Error, temp: &Path) -> io::Error {
     match std::fs::remove_file(temp) {
         Ok(()) => error,
         Err(removal) => io::Error::new(
             error.kind(),
-            format!(
+            trf!(
                 "{error}; Teildatei {} konnte nicht entfernt werden: {removal}",
+                "{error}; partial file {} could not be removed: {removal}",
                 temp.display()
             ),
         ),
@@ -207,6 +211,14 @@ fn with_removal(error: io::Error, temp: &Path) -> io::Error {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::items_after_statements,
+    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+)]
 mod tests {
     use super::*;
 
@@ -261,7 +273,7 @@ mod tests {
     fn first_signal_skips_values_of_one() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.wav");
-        // Frames 0–2 still (Werte −1 … 1), Frame 3 rechter Kanal mit 2.
+        // Frames 0–2 silent (values −1 ... 1), Frame 3 right channel with 2.
         std::fs::write(&path, wav(&[0, 1, -1, 0, 1, 1, 0, 2, 500, 500], false)).unwrap();
         assert_eq!(first_signal_frame(&path).unwrap(), Some(3));
         std::fs::write(&path, wav(&[0, 1, -1, 0], true)).unwrap();
@@ -294,7 +306,7 @@ mod tests {
         assert_eq!(trim_leading(&path, 2).unwrap(), 2);
         assert_eq!(samples_of(&path), [300, -300, 7, 8]);
         assert_eq!(first_signal_frame(&path).unwrap(), Some(0));
-        // Nichts bleibt neben der Datei liegen.
+        // Nothing remains next to the file.
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
@@ -315,8 +327,7 @@ mod tests {
         std::fs::write(&path, &original).unwrap();
         assert!(trim_leading(&path, 2).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);
-        // Eine vorhandene Teildatei wird weder überschrieben noch gelöscht;
-        // der Zuschnitt unterbleibt dann.
+        // Skip trimming if the partial file already exists. Leave that file untouched.
         let blocker = dir.path().join("Titel.wav.zuschnitt.part");
         std::fs::write(&blocker, b"alt").unwrap();
         assert!(trim_leading(&path, 1).is_err());

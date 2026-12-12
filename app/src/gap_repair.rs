@@ -1,20 +1,16 @@
-//! Füllt Lücken einer noch nicht veröffentlichten Aufnahme mit den Samples
-//! einer früheren Aufnahme desselben Titels.
+//! Fills gaps from an unreleased recording with samples from an earlier recording of the
+//! same track.
 //!
-//! Gemessen am 11-12-2026 an „God Is a DJ“ und „Empty Shell“ (je eine
-//! Aufnahme mit und eine ohne Lücke, Aufgabe 113 in
-//! `investigation.cany/investigation/handoff.md`):
-//! - In einer Lücke fehlen genau so viele Frames, wie Nullframes eingefügt
-//!   wurden; der Versatz beider Aufnahmen ist davor und danach gleich.
-//! - Die ersten [`LEFTOVER`] Frames hinter den Nullframes sind der Anfang des
-//!   verlorenen Stücks und stehen damit an der falschen Stelle.
-//! - Außerhalb davon weichen die Aufnahmen höchstens [`MAX_DEVIATION`]
-//!   PCM-Stufen voneinander ab.
+//! Measured on 11-12-2026 on "God Is a DJ" and "Empty Shell" (one recording with and one
+//! without gap): - In a gap, just as many frames are missing as zero frames were inserted;
+//! the offset of both recordings is the same before and after. - The first [`LEFTOVER`]
+//! frames behind the zero frames are the beginning of the lost piece and are therefore in
+//! the wrong place. - Outside of this, the recordings differ at most [`MAX_DEVIATION`] PCM
+//! levels from each other.
 //!
-//! Zwei Aufnahmen derselben Titel-ID können trotzdem verschieden sein
-//! (gemessen an „The Sound of Silence (CYRIL Remix)“). Ersetzt wird deshalb
-//! nur, wenn beide Seiten der Schadstelle eindeutig und mit demselben Versatz
-//! zur früheren Aufnahme passen.
+//! Two recordings of the same track ID can still be different (according to “The Sound of
+//! Silence (CYRIL Remix)”). It is therefore only replaced if both sides of the damaged area
+//! clearly and with the same offset match the earlier recording.
 
 #![forbid(unsafe_code)]
 
@@ -25,47 +21,48 @@ use std::path::{Path, PathBuf};
 
 use crate::pcm_file::{self, invalid, Frame};
 use crate::process_capture::{Gap, CHANNELS};
+use crate::{tr, trf};
 
-/// Frames hinter einer Lücke, die noch zum verlorenen Stück gehören.
+/// Frames behind a gap that still belong to the lost piece.
 pub const LEFTOVER: u64 = 64;
-/// Größte Abweichung je Sample zwischen zwei gleichen Aufnahmen, PCM-Stufen.
+/// Maximum deviation per sample between two identical recordings, PCM stages.
 const MAX_DEVIATION: u16 = 3;
-/// Verglichene Frames auf jeder Seite der Schadstelle (100 ms).
+/// Compared frames on each side of the damage site (100 ms).
 const WINDOW: u64 = 4800;
-/// Größter geprüfter Versatz der Aufnahmen in Frames (100 ms). Beide beginnen
-/// beim ersten Signal; gemessen wurden Versätze von 0 und 942 Frames.
+/// Largest verified offset of recordings in frames (100 ms). Both start at the first signal;
+/// offsets of 0 and 942 frames were measured.
 pub const MAX_SHIFT: u64 = 4800;
 
-/// Was für das Füllen gebraucht wird. Die Lücken stehen in Frames der
-/// jeweiligen Datei und fehlen, wenn sie nicht vollständig bekannt sind.
+/// What is needed for filling. The gaps are in frames of the respective file and are missing
+/// if they are not fully known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
-    /// Frühere, veröffentlichte Aufnahme (FLAC oder WAV); wird nur gelesen.
+    /// Previous, published recording (FLAC or WAV); is read only.
     pub donor: PathBuf,
-    /// Lücken der früheren Aufnahme.
+    /// Gaps from previous recording.
     pub donor_gaps: Option<Vec<Gap>>,
-    /// Lücken der neuen Aufnahme, die in der Musik liegen.
+    /// Gaps in the new recording that lie in the music.
     pub gaps: Option<Vec<Gap>>,
 }
 
-/// Ergebnis von [`Plan::apply`].
+/// Result of [`Plan::apply`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum Outcome {
-    /// Alle Lücken sind gefüllt und zurückgelesen.
+    /// All the gaps are filled and read back.
     Filled {
-        /// Zahl der ersetzten Stellen.
+        /// Number of posts replaced.
         places: usize,
-        /// Zahl der ersetzten Frames.
+        /// Number of frames replaced.
         frames: u64,
     },
-    /// Nichts ersetzt, die Aufnahme ist unverändert; mit Grund.
+    /// Nothing replaces, the recording is unchanged; with reason.
     Refused(String),
-    /// Die Aufnahme ist nach einem Schreibfehler nicht mehr verlässlich.
+    /// The recording is no longer reliable after a writing error.
     Damaged(String),
 }
 
-/// Ein Stück der neuen Aufnahme, das ersetzt wird.
+/// A piece of the new recording that will be replaced.
 struct Patch {
     at: u64,
     frames: Vec<Frame>,
@@ -73,7 +70,7 @@ struct Patch {
 }
 
 impl Plan {
-    /// Füllt alle Lücken der unveröffentlichten WAV `target` oder keine.
+    /// Fill all gaps in the unreleased WAV `target` or none.
     pub fn apply(&self, target: &Path) -> Outcome {
         let patches = match self.patches(target) {
             Ok(patches) => patches,
@@ -83,9 +80,13 @@ impl Plan {
             .and_then(|()| verify(target, &patches));
         if let Err(error) = written {
             return match write(target, patches.iter().map(|p| (p.at, &p.before))) {
-                Ok(()) => Outcome::Refused(format!("Schreiben fehlgeschlagen: {error}")),
-                Err(undo) => Outcome::Damaged(format!(
-                    "Füllen der Lücken fehlgeschlagen: {error}; nicht zurückgenommen: {undo}"
+                Ok(()) => Outcome::Refused(trf!(
+                    "Schreiben fehlgeschlagen: {error}",
+                    "Writing failed: {error}"
+                )),
+                Err(undo) => Outcome::Damaged(trf!(
+                    "Füllen der Lücken fehlgeschlagen: {error}; nicht zurückgenommen: {undo}",
+                    "Filling the gaps failed: {error}; not undone: {undo}"
                 )),
             };
         }
@@ -100,26 +101,33 @@ impl Plan {
             .gaps
             .as_deref()
             .filter(|gaps| !gaps.is_empty())
-            .ok_or("Die Stellen der Lücken sind nicht vollständig bekannt")?;
-        let donor_damage = damage(
-            self.donor_gaps
-                .as_deref()
-                .ok_or("Die Lücken der ersten Aufnahme sind nicht vollständig bekannt")?,
-        );
+            .ok_or(tr!(
+                "Die Stellen der Lücken sind nicht vollständig bekannt",
+                "The positions of the gaps are not fully known"
+            ))?;
+        let donor_damage = damage(self.donor_gaps.as_deref().ok_or(tr!(
+            "Die Lücken der ersten Aufnahme sind nicht vollständig bekannt",
+            "The gaps of the first recording are not fully known"
+        ))?);
         let damage = damage(gaps);
         let mut near = Vec::new();
         let mut wide = Vec::new();
         for place in &damage {
-            let start = place
-                .start
-                .checked_sub(WINDOW)
-                .ok_or("Eine Lücke liegt zu nah am Titelanfang")?;
+            let start = place.start.checked_sub(WINDOW).ok_or(tr!(
+                "Eine Lücke liegt zu nah am Titelanfang",
+                "A gap is too close to the start of the track"
+            ))?;
             near.push(start..place.end + WINDOW);
             wide.push(start.saturating_sub(MAX_SHIFT)..place.end + WINDOW + MAX_SHIFT);
         }
-        let own = read_ranges(target, &near).map_err(|e| format!("Aufnahme nicht lesbar: {e}"))?;
-        let other = read_ranges(&self.donor, &wide)
-            .map_err(|e| format!("Erste Aufnahme nicht lesbar: {e}"))?;
+        let own = read_ranges(target, &near)
+            .map_err(|e| trf!("Aufnahme nicht lesbar: {e}", "Recording not readable: {e}"))?;
+        let other = read_ranges(&self.donor, &wide).map_err(|e| {
+            trf!(
+                "Erste Aufnahme nicht lesbar: {e}",
+                "First recording not readable: {e}"
+            )
+        })?;
         damage
             .iter()
             .zip(own.iter().zip(wide.iter().zip(&other)))
@@ -130,7 +138,11 @@ impl Plan {
                     .iter()
                     .any(|bad| bad.start < source.end && source.start < bad.end)
                 {
-                    return Err("Die erste Aufnahme hat an derselben Stelle eine Lücke".into());
+                    return Err(tr!(
+                        "Die erste Aufnahme hat an derselben Stelle eine Lücke",
+                        "The first recording has a gap at the same place"
+                    )
+                    .into());
                 }
                 Ok(patch.0)
             })
@@ -138,8 +150,8 @@ impl Plan {
     }
 }
 
-/// Schadstellen zu den Lücken, aufsteigend. Liegen zwei so nah beieinander,
-/// dass dazwischen kein Vergleichsfenster passt, werden sie zu einer.
+/// Damage to the gaps, ascending. If two are so close together that no comparison window
+/// fits in between, they become one.
 fn damage(gaps: &[Gap]) -> Vec<Range<u64>> {
     let mut places: Vec<Range<u64>> = Vec::new();
     for gap in gaps {
@@ -152,35 +164,44 @@ fn damage(gaps: &[Gap]) -> Vec<Range<u64>> {
     places
 }
 
-/// Ersatz für `place` und dessen Anfang in der früheren Aufnahme. `own` ist
-/// die Schadstelle mit je einem Fenster davor und dahinter, `other` der
-/// Ausschnitt der früheren Aufnahme ab Frame `other_start`.
+/// Replacement for `place` and its beginning in the earlier recording. `own` is the damaged
+/// area with a window in front of and behind each, `other` is the section of the earlier
+/// recording from Frame `other_start`.
 fn patch(
     place: &Range<u64>,
     own: &[Frame],
     other_start: u64,
     other: &[Frame],
 ) -> Result<(Patch, u64), String> {
-    let window = WINDOW as usize;
-    let length = (place.end - place.start) as usize;
+    let window = usize::try_from(WINDOW).map_err(|error| error.to_string())?;
+    let length = usize::try_from(place.end - place.start).map_err(|error| error.to_string())?;
     let after_start = window + length;
     let (Some(before), Some(damaged), Some(after)) = (
         own.get(..window),
         own.get(window..after_start),
         own.get(after_start..after_start + window),
     ) else {
-        return Err("Eine Lücke liegt zu nah am Titelende".into());
+        return Err(tr!(
+            "Eine Lücke liegt zu nah am Titelende",
+            "A gap is too close to the end of the track"
+        )
+        .into());
     };
     let left = only_match(before, other)?;
     let right = only_match(after, other)?;
     if right != left + after_start {
-        return Err(
-            "Die Aufnahmen sind vor und nach der Lücke verschieden gegeneinander versetzt".into(),
-        );
+        return Err(tr!(
+            "Die Aufnahmen sind vor und nach der Lücke verschieden gegeneinander versetzt",
+            "The recordings are offset differently before and after the gap"
+        )
+        .into());
     }
     let frames = other
         .get(left + window..right)
-        .ok_or("Das Ersatzstück fehlt in der ersten Aufnahme")?
+        .ok_or(tr!(
+            "Das Ersatzstück fehlt in der ersten Aufnahme",
+            "The replacement piece is missing in the first recording"
+        ))?
         .to_vec();
     Ok((
         Patch {
@@ -199,8 +220,8 @@ fn alike(a: &[Frame], b: &[Frame]) -> bool {
         .all(|(x, y)| x.abs_diff(*y) <= MAX_DEVIATION)
 }
 
-/// Die einzige Stelle in `other`, an der `part` vorkommt. Stille und
-/// gleichförmige Töne passen an mehreren Stellen und belegen keinen Versatz.
+/// The only place in `other` where `part` occurs. Silent and uniform tones fit in several
+/// places and occupy no offset.
 fn only_match(part: &[Frame], other: &[Frame]) -> Result<usize, String> {
     let mut places = other
         .windows(part.len())
@@ -209,15 +230,21 @@ fn only_match(part: &[Frame], other: &[Frame]) -> Result<usize, String> {
         .map(|(index, _)| index);
     match (places.next(), places.next()) {
         (Some(place), None) => Ok(place),
-        (None, _) => Err("Beide Aufnahmen stimmen neben der Lücke nicht überein".into()),
-        (Some(_), Some(_)) => {
-            Err("Der Versatz beider Aufnahmen ist neben der Lücke nicht eindeutig".into())
-        }
+        (None, _) => Err(tr!(
+            "Beide Aufnahmen stimmen neben der Lücke nicht überein",
+            "Both recordings do not match next to the gap"
+        )
+        .into()),
+        (Some(_), Some(_)) => Err(tr!(
+            "Der Versatz beider Aufnahmen ist neben der Lücke nicht eindeutig",
+            "The offset of both recordings next to the gap is not unique"
+        )
+        .into()),
     }
 }
 
-/// Liest aus einer FLAC oder WAV die Frames aller `ranges`. Über das
-/// Dateiende hinaus bleiben die Ausschnitte kürzer.
+/// Read from a FLAC or WAV the frames of all `ranges`. Beyond the end of the file, the
+/// sections remain shorter.
 fn read_ranges(path: &Path, ranges: &[Range<u64>]) -> io::Result<Vec<Vec<Frame>>> {
     let mut parts = vec![Vec::new(); ranges.len()];
     let end = ranges.iter().map(|range| range.end).max().unwrap_or(0);
@@ -253,13 +280,16 @@ fn write<'a>(target: &Path, pieces: impl Iterator<Item = (u64, &'a Vec<Frame>)>)
         let mut stored = vec![0; bytes.len()];
         file.read_exact(&mut stored)?;
         if stored != bytes {
-            return Err(invalid("zurückgelesene Samples weichen ab"));
+            return Err(invalid(tr!(
+                "zurückgelesene Samples weichen ab",
+                "samples read back differ"
+            )));
         }
     }
     file.sync_all()
 }
 
-/// Liest die ersetzten Stellen über den WAV-Leser zurück.
+/// Read the replaced positions back via the WAV reader.
 fn verify(target: &Path, patches: &[Patch]) -> io::Result<()> {
     let ranges: Vec<_> = patches
         .iter()
@@ -269,15 +299,26 @@ fn verify(target: &Path, patches: &[Patch]) -> io::Result<()> {
     if stored.iter().eq(patches.iter().map(|p| &p.frames)) {
         Ok(())
     } else {
-        Err(invalid("ersetzte Stelle liest sich anders zurück"))
+        Err(invalid(tr!(
+            "ersetzte Stelle liest sich anders zurück",
+            "replaced section reads back differently"
+        )))
     }
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::items_after_statements,
+    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+)]
 mod tests {
     use super::*;
 
-    /// Rauschen mit festem Startwert, damit jeder Versatz eindeutig ist.
+    /// noise with a fixed starting value so that each offset is unambiguous.
     fn music(frames: usize) -> Vec<Frame> {
         let mut state = 0x2545_F491_4F6C_DD1D_u64;
         (0..frames)
@@ -290,8 +331,7 @@ mod tests {
             .collect()
     }
 
-    /// Schaden wie gemessen: Nullframes, danach die ersten 64 Frames des
-    /// verlorenen Stücks.
+    /// Damage as measured: zero frames, then the first 64 frames of the lost piece.
     fn with_gap(clean: &[Frame], gap: Gap) -> Vec<Frame> {
         let mut frames = clean.to_vec();
         let (start, length) = (gap.start as usize, gap.frames as usize);
@@ -325,8 +365,8 @@ mod tests {
         Gap { start, frames }
     }
 
-    /// Wendet den Plan an und liefert Ergebnis und Samples danach. Die
-    /// frühere Aufnahme darf sich nie ändern.
+    /// Apply the plan and deliver results and samples afterwards. The previous recording
+    /// must never change.
     fn run(
         target: &[Frame],
         donor: &[Frame],
@@ -352,8 +392,8 @@ mod tests {
         let clean = music(80_000);
         let gaps = vec![gap(20_000, 1440), gap(50_000, 960)];
         let target = gaps.iter().fold(clean.clone(), |f, g| with_gap(&f, *g));
-        // Die erste Aufnahme beginnt 942 Frames früher und weicht überall um
-        // bis zu drei Stufen ab; ihre eigene Lücke liegt woanders.
+        // The first recording begins 942 frames earlier and deviates by up to three levels
+        // everywhere; its own gap lies elsewhere.
         let mut donor = vec![[0, 1]; 942];
         donor.extend(clean.iter().enumerate().map(|(i, [l, r])| {
             let noise = (i % 7) as i16 - 3;
@@ -371,7 +411,7 @@ mod tests {
         );
         assert_eq!(result.len(), clean.len());
         assert!(alike(&result, &clean), "überall wieder die Musik");
-        // Außerhalb der Schadstellen bleibt jedes Sample unverändert.
+        // Outside the damaged areas, each sample remains unchanged.
         assert_eq!(result[..20_000], target[..20_000]);
         assert_eq!(result[21_504..50_000], target[21_504..50_000]);
         assert_eq!(result[51_024..], target[51_024..]);
@@ -401,15 +441,15 @@ mod tests {
             assert_eq!(result, target, "{reason}");
         };
         let known = || Some(vec![g]);
-        // Andere Fassung: ein einziges Sample über der Grenze genügt.
+        // Other version: a single sample above the border is sufficient.
         let mut other = clean.clone();
         other[19_000][1] += 4;
         refused(&other, known(), Some(Vec::new()), "stimmen neben der Lücke");
-        // Nach der Lücke anders versetzt: Dort wurde Zeit eingefügt.
+        // After the gap differently offset: Time was inserted there.
         let mut shifted = clean.clone();
         shifted.drain(20_100..20_200);
         refused(&shifted, known(), Some(Vec::new()), "verschieden");
-        // Beide Aufnahmen an derselben Stelle beschädigt.
+        // Both recordings are damaged in the same place.
         refused(&target, known(), known(), "an derselben Stelle");
         refused(&clean, None, Some(Vec::new()), "nicht vollständig bekannt");
         refused(&clean, known(), None, "ersten Aufnahme sind nicht");
@@ -451,9 +491,8 @@ mod tests {
         assert!(matches!(outcome, Outcome::Refused(text) if text.contains("nicht lesbar")));
     }
 
-    /// Echte Aufnahmen: `GAP_REPAIR_DIR` enthält `God Is a DJ.flac` und
-    /// `Empty Shell.flac` (mit Lücke) sowie beide als „ (2)“ (ohne Lücke im
-    /// Titel). Die Dateien werden nur gelesen.
+    /// Real recordings: `GAP_REPAIR_DIR` includes `God Is a DJ.flac` and `Empty Shell.flac`
+    /// (with gap) and both as "(2)" (with no gap in the track). The files are only read.
     #[test]
     #[ignore = "braucht echte Aufnahmen in GAP_REPAIR_DIR"]
     fn real_recordings_are_repaired_sample_by_sample() {
@@ -481,8 +520,8 @@ mod tests {
                 }
             );
             let (repaired, whole) = (load(&path), load(&donor));
-            // Ganzer Titel gegen die zweite Aufnahme, ab der ersten vollen
-            // Sekunde und bis eine Sekunde vor dem Ende.
+            // Complete track against the second recording, from the first full second and
+            // until one second before the end.
             let probe = 48_000..52_800;
             let shift = only_match(&repaired[probe.clone()], &whole[..62_400]).unwrap() - 48_000;
             let end = repaired.len().min(whole.len() - shift) - 48_000;

@@ -1,15 +1,17 @@
 (() => {
   if (location.protocol !== "https:" || location.hostname !== "music.amazon.de" || window !== window.top) return;
 
-  // Ansicht zum Stöbern während einer Aufnahme: Sie teilt Anmeldung und
-  // Browserprozess mit dem aufnehmenden Webplayer und darf deshalb nichts
-  // abspielen. Die App setzt die Kennung vor diesem Skript.
+  // The browsing view shares the recording player's login and browser process, so it must
+  // block playback. The app sets the flag before this script runs.
   const browseOnly = window.__audioLibraryBrowseOnly === true;
+  // Texts of the own controls follow the app's language, which the app sets before this
+  // script runs and again through `__audioLibrarySetLanguage`.
+  const say = (german, english) => (window.__audioLibraryLanguage === "en" ? english : german);
   if (browseOnly) blockPlayback();
-  // Knöpfe, die eine Wiedergabe auslösen. Gemessen am 11-12-2026 ohne
-  // Anmeldung: „Spielen“, „<Name> spielen“, „Im Shufflemodus
-  // wiedergeben“ und „Vorschau“ mit `Toolbar_Play_Button`. Ein Klick darauf lädt den Titel schon vor `play()`.
-  // „Playlist“ und „Player“ in einer Kennung gehören nicht dazu.
+  // Buttons that trigger a playback. Measured on 11-12-2026 without registration: "Play",
+  // "Play <Name>", "Replay in Shuffle Mode" and "Preview" with `Toolbar_Play_Button`. A
+  // click on it loads the track before `play()`. „Playlist“ and „Player“ in an identifier
+  // are not part of it.
   const PLAY_LABEL = /(^|\s)(ab)?spielen$|wiedergeben$|shuffle|^(vorschau|wiedergabe|zufallswiedergabe|play)/i;
   const PLAY_TESTID = /play(?!list|er)|shuffle/i;
   function isPlayControl(path) {
@@ -28,7 +30,7 @@
         return Promise.reject(new DOMException("Abspielen ist in dieser Ansicht gesperrt", "NotAllowedError"));
       };
     }
-    // Für Elemente, die ohne `play()` starten, etwa über `autoplay`.
+    // For elements that start without `play()`, for example, above `autoplay`.
     for (const type of ["play", "playing"]) {
       window.addEventListener(type, event => {
         if (event.target && typeof event.target.pause === "function") event.target.pause();
@@ -36,7 +38,7 @@
     }
   }
 
-  // Leichtes Glanzlicht, drei Farbflecken und ein heller Grund.
+  // Light shining light, three color spots and a bright background.
   const ANALYSIS_LAYERS = [
     "radial-gradient(circle at 32% 24%, rgba(255,255,255,.35), rgba(255,255,255,0) 32%)",
     "radial-gradient(circle, rgba(255,105,200,.95), rgba(255,105,200,0) 60%)",
@@ -45,8 +47,8 @@
     "linear-gradient(140deg, #f08ad8, #8ec5f5)"
   ].join(", ");
 
-  // Mittelpunkte der Farbflecken auf einer Kreisbahn, je um ein Drittel
-  // versetzt. Glanzlicht und Grund bleiben stehen.
+  // midpoints of the color spots on a circular path, offset by one third each. The shining
+  // light and the reason remain.
   function orbit(step) {
     const spots = [0, 1, 2].map(spot => {
       const angle = 2 * Math.PI * (step / 8 + spot / 3);
@@ -55,8 +57,8 @@
     return ["0% 0%", ...spots, "0% 0%"].join(", ");
   }
 
-  // Ein Zyklus dauert 7,2 s: Ring läuft aus (0–0,7 s), Ruhe, Anschwellen auf
-  // 120 % (5,3–6,0 s), Halten bis 6,6 s, Zurückgehen bis 7,1 s.
+  // A cycle lasts 7.2 s: ring runs out (0–0.7 s), rest, swelling to 120 % (5.3–6.0 s),
+  // holding to 6.6 s, going back to 7.1 s.
   const PULSE_MS = 7200;
   function pulseFrame(offset, scale, ringAlpha, ringOffset, easing) {
     return {
@@ -117,16 +119,15 @@
     target.addEventListener("pointerup", () => { target.style.filter = hovered; });
   }
 
-  // Der Knopf steht über dem Titel und überlappt ihn nur mit
-  // BUTTON_OVERLAP Pixeln, damit der Name lesbar bleibt. Die Überlappung
-  // muss bleiben: Verlässt der Zeiger den Bereich auf etwas anderes als den
-  // Knopf, verschwindet dieser.
+  // The button is above the track and only overlaps it with BUTTON_OVERLAP pixels to keep
+  // the name legible. The overlap must remain: If the pointer leaves the area on something
+  // other than the button, it disappears.
   const BUTTON_HEIGHT = 30;
   const BUTTON_OVERLAP = 4;
   const button = document.createElement("button");
   button.type = "button";
-  button.textContent = "+ Hinzufügen";
-  button.setAttribute("aria-label", "Titel zur Aufgabenliste hinzufügen");
+  button.textContent = say("+ Hinzufügen", "+ Add");
+  button.setAttribute("aria-label", say("Titel zur Aufgabenliste hinzufügen", "Add track to the task list"));
   Object.assign(button.style, {
     position: "fixed", zIndex: "2147483647", display: "none", padding: "0 12px",
     height: `${BUTTON_HEIGHT}px`, lineHeight: "16px", boxSizing: "border-box",
@@ -138,14 +139,18 @@
   const analysisButton = document.createElement("button");
   analysisButton.type = "button";
   analysisButton.textContent = "+";
-  analysisButton.setAttribute("aria-label", "Seite analysieren und Titel auswählen");
-  analysisButton.title = "Seite analysieren und Titel auswählen";
+  function labelAnalysisButton() {
+    const label = say("Seite analysieren und Titel auswählen", "Analyse page and choose tracks");
+    analysisButton.setAttribute("aria-label", label);
+    analysisButton.title = label;
+  }
+  labelAnalysisButton();
   Object.assign(analysisButton.style, {
     position: "fixed", zIndex: "2147483646", right: "34px", bottom: "108px",
     width: "64px", height: "64px", borderRadius: "50%", cursor: "pointer", padding: "0"
   });
   styleAnalysisButton(analysisButton);
-  // Sichtbar nur bei eingeschalteter Erkennung (`__audioLibrarySetRecognition`).
+  // Visible only when detection (`__audioLibrarySetRecognition`) is switched on.
   analysisButton.style.display = "none";
   analysisButton.addEventListener("click", event => {
     event.preventDefault();
@@ -157,17 +162,17 @@
   let activeRegion;
   let recognitionEnabled = false;
 
-  // Eigene Playlists haben Adressen der Form /user-playlists/<ID>. Andere
-  // Playlist-Adressen sind nicht belegt und werden deshalb nicht erkannt.
+  // Own playlists have addresses of the form /user-playlists/<ID>. Other playlist addresses
+  // are not occupied and are therefore not recognized.
   const PLAYLIST_PATH = /^\/user-playlists\/([a-z0-9-]+)\/?$/i;
   function playlistId(anchor) {
     const url = new URL(anchor.href, location.href);
     const match = url.origin === location.origin && url.pathname.match(/^\/user-playlists\/([a-z0-9-]+)\/?$/i);
     return match ? match[1] : null;
   }
-  // Nach dem Klick auf eine Playlist: Seitenanalyse, sobald deren Titel
-  // geladen sind und sich zwei Prüfungen lang nicht mehr ändern. Die Angabe
-  // überlebt ein Neuladen der Seite über sessionStorage.
+  // After clicking on a playlist: Page analysis as soon as their track is loaded and does
+  // not change for two checks. The specification survives a reload of the page via
+  // sessionStorage.
   const PLAYLIST_WAIT_MS = 20000;
   const PENDING_KEY = "audioLibraryPendingPlaylist";
   let pendingPlaylist;
@@ -179,7 +184,7 @@
       if (value) sessionStorage.setItem(PENDING_KEY, JSON.stringify(value));
       else sessionStorage.removeItem(PENDING_KEY);
     } catch (error) {
-      // Ohne sessionStorage gilt die Angabe nur bis zum nächsten Neuladen.
+      // Without sessionStorage, the specification only applies until the next reload.
     }
   }
   function restorePending() {
@@ -195,15 +200,15 @@
     const match = (location.pathname || "").match(PLAYLIST_PATH);
     const onPlaylist = Boolean(match) && match[1] === pendingPlaylist.id;
     if (Date.now() > pendingPlaylist.until) {
-      // Zeigt nach Ablauf, was bis dahin geladen ist; wer inzwischen eine
-      // andere Seite geöffnet hat, bekommt kein Auswahlfenster.
+      // After expiration, show what is loaded until then; who has opened another page in the
+      // meantime, does not get a selection window.
       storePending(undefined);
       if (onPlaylist) window.ipc.postMessage(JSON.stringify({ type: "open_analysis" }));
       return;
     }
     if (!onPlaylist) return;
-    // Gezählt werden nur Playlist-Zeilen: Beim Laden steht zuerst allein
-    // der Titel des Mini-Players auf der Seite, die Zeilen folgen danach.
+    // Only playlist lines are counted: When loading, only the track of the mini-player is on
+    // the page, the lines follow afterwards.
     const count = playlistRowTracks().length;
     if (count > 0 && count === pendingCount) {
       storePending(undefined);
@@ -213,10 +218,9 @@
     }
   }
 
-  // Name einer Playlist für den Unterordner. Wo die Seite ihn zeigt, ist
-  // nicht gemessen: Genommen wird die einzige sichtbare Überschrift erster
-  // Ordnung, sonst der Text der Kachel, über die die Playlist geöffnet wurde.
-  // Die Quelle geht mit, damit das Protokoll sie zeigt.
+  // Name of a playlist for the subfolder. Where the page shows it is not measured: the only
+  // visible heading of first order is taken, otherwise the text of the tile over which the
+  // playlist was opened. The source goes along so that the log shows it.
   const NAMES_KEY = "audioLibraryPlaylistNames";
   function cleanName(text) {
     const name = (text || "").replace(/\s+/g, " ").trim();
@@ -237,7 +241,7 @@
       names[id] = name;
       sessionStorage.setItem(NAMES_KEY, JSON.stringify(names));
     } catch (error) {
-      // Ohne sessionStorage bleibt nur die Überschrift der Seite.
+      // Without sessionStorage, only the title of the page remains.
     }
   }
   function allHeadings(root, result) {
@@ -257,7 +261,7 @@
     const remembered = cleanName(rememberedNames()[id]);
     return remembered ? { name: remembered, source: "Kachel" } : null;
   }
-  // Die geöffnete Playlist mit den Titel-IDs ihrer Zeilen, sonst null.
+  // The open playlist with the track IDs of their lines, otherwise zero.
   function currentPlaylist() {
     const album = currentAlbum();
     if (album) return album;
@@ -268,7 +272,7 @@
     const found = playlistName(match[1]);
     return { id: match[1], name: found ? found.name : null, source: found ? found.source : null, tracks };
   }
-  // Playlist eines Titels, wenn er eine Zeile der geöffneten Playlist ist.
+  // Playlist of a track if it is a line of the open playlist.
   function playlistOf(id) {
     const playlist = currentPlaylist();
     if (!playlist || !playlist.tracks.includes(id)) return null;
@@ -296,9 +300,9 @@
       if (element.shadowRoot) allAnchors(element.shadowRoot, result);
     });
   }
-  // Zeilen einer Playlist verlinken auf das Album, nicht auf den Titel. Den
-  // Titel tragen sie am Knopf für das Zeilenmenü: `id` ist die Titel-ID,
-  // `aria-label` lautet „Weitere Optionen für <Titel>“.
+  // Lines of a playlist link to the album, not to the track. They carry the track on the
+  // button for the line menu: `id` is the track ID, `aria-label` is "More options for
+  // <track>".
   const ROW_MENU = "button[data-testid*='PlaylistTrack_ContextMenu']";
   const ROW_MENU_LABEL = "Weitere Optionen für ";
   function allRowMenus(root, result) {
@@ -314,9 +318,9 @@
     const title = label.slice(ROW_MENU_LABEL.length).replace(/\s+/g, " ").trim();
     return title && title.length <= 1024 ? { id, title } : null;
   }
-  // Die Zeile ist der nächste Vorfahre des Menüknopfs mit genau einem
-  // Album-Link. Gemessen enthält sie genau einen Künstler-Link, ein
-  // Coverbild und die Dauer als eigenes Textstück (MM:SS).
+  // The line is the next ancestor of the menu button with exactly one album link. Measured,
+  // it contains exactly one artist link, one cover image and the duration as a separate
+  // piece of text (MM:SS).
   const ALBUM_LINK = "a[href*='/albums/']";
   const COVER_HOST = "m.media-amazon.com";
   function rowOf(button) {
@@ -375,19 +379,17 @@
   function playlistRowTracks() {
     return playlistRows().map(row => row.track);
   }
-  // Songlisten eines Albums, gemessen am 07-12-2026 auf der Album-Seite
-  // (Zeile „ListItem,album-descriptive-row-item“) und auf einer Titelseite
-  // (Zeile „ListItem,track-detail-album-tracklist-track-<n>“). Direkt zur
-  // Zeile gehören Nummer, Titel und Dauer; Kennzeichen wie „HD“ liegen in einer
-  // eigenen „Box“. Die Titel-ID steht nur am Menüknopf
-  // „AlbumTrackEdge_ContextMenu“; er liegt nicht in der Zeile. Übernommen wird
-  // ein Titel nur, wenn der erste Vorfahr des Knopfs, der eine Zeile enthält,
-  // genau eine Zeile und genau einen Knopf umfasst und die Zeile einen
-  // Titeltext hat.
+  // Song lists of an album, measured on 07-12-2026 on the album page (line "ListItem,
+  // album-descriptive-row-item") and on a track page (line
+  // "ListItem,track-detail-album-tracklist-track-<n>"). Directly to the line belong number,
+  // track and duration; plates such as "HD" are in their own "box". The track ID is only on
+  // the “AlbumTrackEdge_ContextMenu” menu button; it is not in the line. A track is only
+  // taken over if the first ancestor of the button containing a line includes exactly one
+  // line and exactly one button and the line has track text.
   //
-  // Lage gemessen am 07-12-2026 auf der Album-Seite: Sechs Ebenen über dem
-  // Knopf liegt ein Element mit genau einer Zeile und genau einem Knopf; die
-  // Zeile steht dort direkt, der Knopf unter einem „ListItemStack“.
+  // Location measured on 07-12-2026 on the album page: Six levels above the button is an
+  // element with exactly one line and exactly one button; the line is directly there, the
+  // button under a “ListItemStack”.
   const EDGE_MENU = "AlbumTrackEdge_ContextMenu";
   const EDGE_ROW = /^ListItem,(album-descriptive-row-item|track-detail-album-tracklist-track-\d+)$/;
   const RELEASE_DATE = "[data-testid='PageHeaderMetadata_TertiaryBox_ReleaseDate']";
@@ -409,14 +411,13 @@
     const match = (text || "").match(/\b(19|20)\d{2}\b/);
     return match ? match[0] : null;
   }
-  // Album-Seite: Datum im Seitenkopf („04. MAI 2012“).
+  // Album page: Date in the page header (“04”). MAI 2012’.
   function headerYear() {
     const element = document.querySelector(RELEASE_DATE);
     return element ? yearIn(element.textContent) : null;
   }
-  // Titelseite: Der Seitenkopf nennt das Datum des Titels; die Songliste
-  // gehört zu einem Album mit eigenem Datum („31. Oktober 1986“) in ihrem
-  // Infokasten, neben einer Zeile mit ℗/©.
+  // The track page header shows the track date. The song list belongs to an album with its
+  // own date (“31 October 1986”) in the info box next to the ℗/© line.
   function tracklistYear() {
     const box = document.querySelector(TRACKLIST_ALBUM_INFO);
     if (!box) return null;
@@ -434,8 +435,8 @@
     }
     return null;
   }
-  // Erster Vorfahr des Knopfs, der eine Zeile enthält; nur gültig mit genau
-  // einer Zeile und genau einem Knopf darin.
+  // First ancestor of the button containing a line; only valid with exactly one line and
+  // exactly one button in it.
   function entryOf(menu) {
     let node = menu;
     for (let depth = 0; node && depth < 12; depth++) {
@@ -450,9 +451,9 @@
     }
     return null;
   }
-  // Seitenkopf einer Album-Seite, gemessen am 07-12-2026: Albumname in
-  // „PageHeaderMetadata_Headline“, Künstler in „PageHeaderMetadata_Primary“.
-  // Eine Angabe gilt nur, wenn ihre Kennung genau einmal vorkommt.
+  // Sidehead of an album page, measured on 07-12-2026: album name in
+  // "PageHeaderMetadata_Headline", artist in "PageHeaderMetadata_Primary". An indication
+  // shall be valid only if its identifier is present exactly once.
   const ALBUM_PATH = /^\/albums\/([a-z0-9]+)\/?$/i;
   const ALBUM_ROW = "ListItem,album-descriptive-row-item";
   function headerText(testid) {
@@ -463,17 +464,16 @@
     const text = (found[0].textContent || "").replace(/\s+/g, " ").trim();
     return text && text.length <= 200 ? text : null;
   }
-  // Albumcover: Das Hintergrundbild der Album-Seite
-  // („DetailPage_BackgroundImage“, z. B. „…._UR1280,688_.jpg“) trägt laut
-  // Messung vom 07-12-2026 dieselbe Bild-ID wie das Miniplayer-Bild
-  // („…._UR64,64_.jpg“), wenn ein Titel des Albums läuft. Angefragt wird
-  // dieselbe ID mit der ebenfalls gemessenen Größenangabe „_UR256,256_“.
-  // Die Medien-Metadaten tragen „_SS512_“ (gemessen am 11-12-2026); auch
-  // diese Bild-ID gibt es in der Größe „_UR256,256_“.
+  // Album cover: The background image of the album page (“DetailPage_BackgroundImage”), e.g.
+  // “...._UR1280,688_.jpg” according to the measurement from 07-12-2026 bears the same image
+  // ID as the miniplayer image (“...._UR64,64_.jpg”) when a track of the album is running.
+  // The same ID is requested with the also measured size specification “_UR256,256_”. The
+  // media metadata bear “_SS512_” (measured on 11-12-2026); this image ID is also available
+  // in the size “_UR256,256_”.
   const COVER_SIZE = /\._(?:UR\d+,\d+|S[SL]\d+)_\.jpg$/;
-  // Die Kennung sitzt laut Messung nicht am Bild, sondern an einem Element
-  // darüber („über: DetailPage_BackgroundImage < ImageDimensionWrapper …“).
-  // Gesucht wird deshalb das Bild, dessen nächste Kennung darüber diese ist.
+  // According to the measurement, the identifier does not sit on the image, but on an
+  // element above it ("about: DetailPage_BackgroundImage < ImageDimensionWrapper ...").
+  // Therefore, the image is sought whose next identifier about it is this.
   function nearestTestid(element) {
     let node = element;
     for (let depth = 0; node && depth < 20; depth++) {
@@ -506,15 +506,13 @@
       cover: albumCover()
     };
   }
-  // Titelseite, gemessen am 07-12-2026 („/tracks/<id>“, „Ecuador“ von
-  // Sash!): Titel in „PageHeaderMetadata_Headline“, sein Album in
-  // „PageHeaderMetadata_Album“, Künstler in „PageHeaderMetadata_Primary“.
-  // Darunter steht die Songliste des Albums
-  // („ListItem,track-detail-album-tracklist-track-<n>“), deren erste Zeile
-  // der Titel aus der Überschrift war. Das Hintergrundbild zeigte das Cover
-  // dieses Albums. Die Angaben gelten für die Liste nur, wenn der Titel der
-  // Überschrift genau eine ihrer Zeilen ist; das belegt, dass die Liste zu
-  // diesem Album gehört.
+  // Track page, measured on 07-12-2026 ("/tracks/<id>", "Ecuador" by Sash!): track in
+  // "PageHeaderMetadata_Headline", his album in "PageHeaderMetadata_Album", artist in
+  // "PageHeaderMetadata_Primary". Below is the song list of the album
+  // (“ListItem,track-detail-album-tracklist-track-<n>”), whose first line was the track from
+  // the heading. The background picture showed the cover of this album. The information only
+  // applies to the list if the track of the heading is exactly one of its lines; this proves
+  // that the list belongs to this album.
   const TRACK_PATH = /^\/tracks\/([a-z0-9]+)\/?$/i;
   function trackPageAlbum(listTitles) {
     if (!TRACK_PATH.test(location.pathname || "")) return null;
@@ -523,9 +521,9 @@
     if (!headline || !name || listTitles.filter(title => title === headline).length !== 1) return null;
     return { name, artist: headerText("PageHeaderMetadata_Primary"), cover: albumCover() };
   }
-  // Das geöffnete Album wie eine Playlist: ID aus der Adresse, Name aus dem
-  // Seitenkopf, Titel aus den Zeilen der Songliste. Ohne Namen null. Auf
-  // einer Titelseite ist die ID die des Titels in der Adresse.
+  // The open album like a playlist: ID from the address, name from the page header, track
+  // from the lines of the song list. With no name zero. On a track page, the ID is that of
+  // the track in the address.
   function currentAlbum() {
     const path = location.pathname || "";
     const match = path.match(ALBUM_PATH);
@@ -541,7 +539,7 @@
     if (!rows.length) return null;
     return { id: track[1], name: rows[0].details.album, source: "Titelseite", tracks: rows.map(row => row.track.id) };
   }
-  // `skipped` sammelt auf Wunsch, welcher Knopf warum keinen Titel ergibt.
+  // `skipped` collects on request, which button why does not give a track.
   function edgeRows(skipped) {
     const elements = [];
     allElements(document, elements);
@@ -569,11 +567,10 @@
         .map(element => (element.textContent || "").replace(/\s+/g, " ").trim())
         .filter(text => text);
       const albumRow = testidOfElement(row) === ALBUM_ROW;
-      // Nach Nummer und Dauer ist der erste Text der Titel. Ein zweiter ist
-      // der Künstler der Zeile, gemessen am 07-12-2026 etwa „Faithless [feat.
-      // Dido]“ auf einer Album-Seite und „Bebe Rexha & David Guetta“ in der
-      // Albumliste einer Titelseite. Bei der Aufnahme gilt ohnehin der Titel,
-      // den der Webplayer zur ID meldet.
+      // After number and duration, the first text is the track. A second is the artist of
+      // the line, measured on 07-12-2026 about “Faithless [feat]. Dido]" on an album page
+      // and "Bebe Rexha & David Guetta" on the album list of a track page. When recording
+      // the audio, the track that the web player reports to the ID applies anyway.
       const texts = own.filter(text => !/^\d+$/.test(text) && !DURATION_TEXT.test(text));
       if (!texts.length || texts[0].length > 1024) {
         if (skipped) skipped.push(`${menu.id} | kein Titeltext | ${own.join(" / ").slice(0, 200)}`);
@@ -606,8 +603,8 @@
   function listRows() {
     return [...playlistRows(), ...edgeRows()];
   }
-  // Künstler, Album und Jahr aus der Zeile des Titels, wie bei der
-  // Seitenanalyse; ohne Zeile oder ohne jede Angabe `null`.
+  // Artist, album and year from the line of the track, as in the page analysis; without line
+  // or without any indication `null`.
   function detailsFor(id) {
     const row = listRows().find(entry => entry.track.id === id);
     if (!row || !row.details) return null;
@@ -621,8 +618,8 @@
     const found = [];
     anchors.forEach(anchor => {
       if (!anchor.getClientRects().length) return;
-      // Auf einer Playlist zählt nur die Liste. Gehört der laufende Titel
-      // dazu, kommt er über seine Zeile.
+      // On a playlist, only the list counts. If the running track belongs to it, it comes
+      // over his line.
       if (rows.length && anchor.getAttribute("data-testid") === "MiniPlayer_Title") return;
       found.push(trackFrom(anchor));
     });
@@ -655,14 +652,15 @@
       window.ipc.postMessage(JSON.stringify({ type: "detected", tracks: [] }));
     }
   };
-  // Während einer automatischen Aufnahme sperrt die App die Bedienung der
-  // Seite: Echte Klicks und Tasten erreichen den Webplayer nicht, damit kein
-  // anderer Titel startet. Blättern bleibt möglich, ebenso die eigenen Knöpfe
-  // zum Hinzufügen. Ausgelöste Klicks der App selbst (isTrusted false), etwa
-  // der Wiedergabestart, laufen weiter durch.
+  // During an automatic recording, the app blocks the operation of the page: Real clicks and
+  // buttons do not reach the web player, so that no other track starts. Scrolling remains
+  // possible, as well as the own buttons to add. Triggered clicks of the app itself
+  // (isTrusted false), such as the playback start, continue to run through.
   let pageLocked = false;
   const lockBanner = document.createElement("div");
-  lockBanner.textContent = "Aufnahme läuft – der Webplayer ist gesperrt. Hinzufügen bleibt möglich.";
+  const LOCKED_TEXT = () => say("Aufnahme läuft – der Webplayer ist gesperrt. Hinzufügen bleibt möglich.",
+    "Recording – the web player is locked. Adding is still possible.");
+  lockBanner.textContent = LOCKED_TEXT();
   const BANNER_AT_TOP = { top: "0", left: "50%", borderRadius: "0 0 8px 8px" };
   Object.assign(lockBanner.style, BANNER_AT_TOP, {
     position: "fixed", zIndex: "2147483647", transform: "translateX(-50%)",
@@ -670,11 +668,10 @@
     background: "rgba(196,43,28,.92)", color: "white", font: "bold 13px sans-serif",
     pointerEvents: "none"
   });
-  // Abstand des Hinweises zum angeklickten Element und zum Fensterrand.
+  // Distance of the note to the clicked element and to the window edge.
   const BANNER_GAP = 8;
-  // Setzt den Hinweis nach einem abgefangenen Klick unter das angeklickte
-  // Bedienelement; passt er dort nicht ins Fenster, darüber. Ohne Element
-  // dient die Klickposition.
+  // Sets the note after an intercepted click under the clicked control element; does not fit
+  // there in the window, above it. Without element, the click position serves.
   function placeBanner(event) {
     const target = event.target;
     const control = target && typeof target.closest === "function"
@@ -698,15 +695,15 @@
       top: `${Math.max(BANNER_GAP, top)}px`, left: `${left}px`, borderRadius: "8px"
     });
   }
-  // In der Ansicht zum Stöbern sind nur Abspielknöpfe und Doppelklicks auf
-  // Titelzeilen gesperrt.
+  // In the view for browsing, only play buttons and double clicks on track lines are locked.
   let bannerTimer;
   function blockPlayClicks(event) {
     if (ownControl(event)) return;
     if (event.type !== "dblclick" && !isPlayControl(event.composedPath())) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    lockBanner.textContent = "Abspielen ist in dieser Ansicht nicht möglich. Hinzufügen geht.";
+    lockBanner.textContent = say("Abspielen ist in dieser Ansicht nicht möglich. Hinzufügen geht.",
+      "Playing is not possible in this view. Adding works.");
     lockBanner.style.display = "block";
     placeBanner(event);
     clearTimeout(bannerTimer);
@@ -729,10 +726,9 @@
     "auxclick", "contextmenu", "touchstart", "touchend", "keydown", "keypress", "keyup"]) {
     window.addEventListener(type, blockWhileLocked, true);
   }
-  // Nach dem Ende einer automatischen Aufnahme soll der Webplayer nicht von
-  // selbst weiterspielen. Wird die Sperre aufgehoben, hält die Seite jede neu
-  // startende Wiedergabe an, bis der Benutzer selbst klickt oder eine Taste
-  // drückt; danach spielt er wie gewohnt.
+  // After the end of an automatic recording, the web player should not continue playing by
+  // itself. If the lock is unlocked, the page will stop any restarting playback until the
+  // user clicks or presses a button; then he plays as usual.
   let holdPlayback = false;
   function releaseHold(event) {
     if (holdPlayback && !pageLocked && event.isTrusted && !ownControl(event)) holdPlayback = false;
@@ -749,30 +745,36 @@
   for (const type of ["play", "playing"]) {
     window.addEventListener(type, pauseWhileHeld, true);
   }
+  window.__audioLibrarySetLanguage = code => {
+    window.__audioLibraryLanguage = code;
+    labelAnalysisButton();
+  };
   window.__audioLibrarySetLocked = locked => {
     const wasLocked = pageLocked;
     pageLocked = locked === true;
     if (pageLocked) holdPlayback = false;
     else if (wasLocked) holdPlayback = true;
-    if (pageLocked && !wasLocked) Object.assign(lockBanner.style, BANNER_AT_TOP);
+    if (pageLocked && !wasLocked) {
+      Object.assign(lockBanner.style, BANNER_AT_TOP);
+      lockBanner.textContent = LOCKED_TEXT();
+    }
     lockBanner.style.display = pageLocked ? "block" : "none";
   };
-  // Coverbilder werden nach dem Ergebnis einzeln gelesen und gemeldet; ein
-  // fehlendes Bild lässt die Zeile ohne Cover.
+  // Cover images are read and reported individually after the result; a missing image leaves
+  // the line without the cover.
   const COVER_MAX_BYTES = 64 * 1024;
-  // Das Bild des laufenden Titels kommt in die Audiodatei und wird dafür in
-  // höchstens 1000 Pixeln angefragt. Gemessen am 11-12-2026: „_SL1000_“ lässt
-  // kleinere Originale (500×500), wie sie sind; „_SS1000_“ füllt sie mit einem
-  // weißen Rand auf.
+  // The image of the running track comes into the audio file and is requested for it in a
+  // maximum of 1000 pixels. Measured on 11-12-2026: “_SL1000_” leaves smaller originals
+  // (500×500) as they are; “_SS1000_” fills them up with a white border.
   const ARTWORK_MAX_BYTES = 1024 * 1024;
-  // Lädt ein Coverbild; nur JPEG bis `limit`, sonst `null`.
+  // Loads a cover image; only JPEG to `limit`, otherwise `null`.
   async function loadCover(url, limit = COVER_MAX_BYTES) {
     const response = await fetch(url, { mode: "cors", credentials: "omit" });
     const blob = await response.blob();
     if (!response.ok || blob.type !== "image/jpeg" || blob.size > limit) return null;
     return Array.from(new Uint8Array(await blob.arrayBuffer()));
   }
-  // Cover eines Titels, der über „+ Hinzufügen“ kam, aus seiner Zeile.
+  // Cover of a track that came over “+ Add” from its line.
   async function sendTrackCover(id) {
     if (typeof fetch !== "function") return;
     const row = listRows().find(entry => entry.track.id === id);
@@ -781,13 +783,12 @@
       const bytes = await loadCover(row.cover);
       if (bytes) window.ipc.postMessage(JSON.stringify({ type: "track_cover", track: id, bytes }));
     } catch (error) {
-      // Ohne Bild bleibt die Datei ohne Cover.
+      // Without an image, the file remains without a cover.
     }
   }
   async function sendCovers(id, rows) {
     if (typeof fetch !== "function") return;
-    // Alle Zeilen eines Albums teilen ein Bild; jede Adresse wird nur einmal
-    // geladen.
+    // All lines of an album share a picture; each address is loaded only once.
     const loaded = new Map();
     const load = loadCover;
     for (const row of rows.slice(0, 500)) {
@@ -798,14 +799,13 @@
         if (!bytes) continue;
         window.ipc.postMessage(JSON.stringify({ type: "cover", analysis: id, track: row.track.id, bytes }));
       } catch (error) {
-        // Ohne Bild bleibt der Platz in der Liste leer.
+        // Without a picture, the space in the list remains empty.
       }
     }
   }
-  // Findet die Analyse höchstens einen Titel, liegt die Liste der Seite in
-  // einer Form vor, die noch nicht gemessen ist. Für das Protokoll wird dann
-  // der Aufbau gezählt: Elemente, deren `id` die Form einer Titel-ID hat,
-  // gruppiert nach Tag, `data-testid` und Anfang des `aria-label`.
+  // If the analysis finds at most one track, the list of the page is in a form that has not
+  // yet been measured. For the log, the setup is then counted: elements whose `id` is in the
+  // form of a track ID, grouped by day, `data-testid` and beginning of the `aria-label`.
   function allElements(root, result) {
     root.querySelectorAll("*").forEach(element => {
       result.push(element);
@@ -826,9 +826,8 @@
       const key = [String(element.tagName || "").toLowerCase(), testid || "-", label || "-"].join(" | ");
       groups.set(key, (groups.get(key) || 0) + 1);
     });
-    // Textstücke mit einer Jahreszahl, mit der nächsten `data-testid`
-    // darüber: Daraus soll sich ablesen lassen, ob und wo die Seite ein
-    // Erscheinungsjahr zeigt.
+    // Text pieces with a year, with the next `data-testid` about it: From this it should be
+    // possible to read whether and where the page shows a publication year.
     const years = [];
     elements.forEach(element => {
       if (years.length >= 15 || element.children === undefined || element.children.length) return;
@@ -843,10 +842,9 @@
       const testid = owner && owner.getAttribute ? owner.getAttribute("data-testid") : null;
       years.push(`${text} | ${testid || "-"}`);
     });
-    // Inhalt der ersten drei Listenzeilen (`data-testid` beginnt mit
-    // „ListItem,“): Textstücke mit der nächsten `data-testid`, Kennungen in
-    // Titel-ID-Form und Links. Daran soll sich ablesen lassen, wo eine Zeile
-    // ihren Titel trägt.
+    // Contents of the first three list lines (`data-testid` begins with “ListItem”): Text
+    // pieces with the next `data-testid`, identifiers in track ID form and links. This
+    // should indicate where a line carries its track.
     const testidOf = (element, row) => {
       let owner = element;
       while (owner && owner !== row && !(owner.getAttribute && owner.getAttribute("data-testid"))) {
@@ -877,8 +875,8 @@
             .map(element => `${element.getAttribute("href").split("?")[0]} | ${testidOf(element, row)}`)
         };
       });
-    // Vorfahren der ersten zwei Album-Menüknöpfe bis zur zehnten Stufe, über
-    // Shadow-Roots hinweg: zeigt, wo der Knopf zur Zeile steht.
+    // Ancestors of the first two album menu buttons up to the tenth level, across Shadow
+    // roots: shows where the button is to the line.
     const menuPaths = elements
       .filter(element => testidOfElement(element).includes(EDGE_MENU))
       .slice(0, 2)
@@ -898,11 +896,11 @@
         const rows = inside.filter(element => /^ListItem,/.test(testidOfElement(element))).map(testidOfElement);
         return `${path.join(" < ")} | Zeilen im ListItemStack: ${stack ? rows.join(", ") || "keine" : "kein Stapel"}`;
       });
-    // Umgebung des ersten Album-Menüknopfs: vom Knopf aufwärts bis zum ersten
-    // Vorfahren, der auch eine Zeile „ListItem,…“ enthält. Gemeldet werden
-    // dessen Ebene, die Zahl der Zeilen und Knöpfe darunter, ihre Reihenfolge
-    // im Dokument (Z<n> = Zeile n, M = Knopf, die ersten 16) und die Wege vom
-    // Vorfahren hinab zur ersten Zeile und zum ersten Knopf.
+    // Environment of the first album menu button: from the button up to the first ancestor,
+    // which also contains a line “ListItem,...”. It reports its level, the number of lines
+    // and buttons below it, their order in the document (Z<n> = line n, M = button, the
+    // first 16) and the paths from the ancestor down to the first line and to the first
+    // button.
     const isRow = element => /^ListItem,/.test(testidOfElement(element));
     const isMenu = element => testidOfElement(element).includes(EDGE_MENU);
     const describe = node => `${String(node.tagName || "").toLowerCase()}:${testidOfElement(node) || "-"}`;
@@ -943,10 +941,9 @@
         break;
       }
     }
-    // Seitenkopf: sichtbare Überschriften, kurze Textstücke unter Kennungen
-    // des Kopfs und Bilder vom Cover-Server, jeweils mit der nächsten
-    // `data-testid`. Daran soll sich ablesen lassen, wo eine Album-Seite
-    // ihren Namen, den Künstler und das Cover zeigt.
+    // Page header: visible headings, short pieces of text under header identifiers and
+    // images from the cover server, each with the next `data-testid`. This should be visible
+    // where an album page shows its name, the artist and the cover.
     const header = [];
     elements.forEach(element => {
       if (header.length >= 30 || !element.getAttribute) return;
@@ -958,7 +955,7 @@
         try {
           host = new URL(element.currentSrc || element.src, location.href).hostname;
         } catch (error) {
-          // Ungültige Adresse: nur der Platzhalter.
+          // Invalid address: only the placeholder.
         }
         if (host === COVER_HOST) {
           const chain = [];
@@ -980,8 +977,8 @@
       const heading = /^h[1-3]$/.test(tag) || (element.closest && element.closest("h1, h2, h3"));
       if (heading || /PageHeader|ItemMetadata/.test(testid)) header.push(`${tag} | ${text} | ${testid}`);
     });
-    // Knöpfe der Album-Songliste, die keinen Titel ergeben, mit Grund; dazu
-    // Titel-IDs, die mit verschiedenen Titeln vorkommen und deshalb wegfallen.
+    // Buttons of the album song list that do not result in a track, with reason; Track IDs
+    // that occur with different tracks and therefore disappear.
     const skipped = [];
     const listed = [...playlistRows(), ...edgeRows(skipped)].map(row => row.track);
     const anchors = [];
@@ -1016,8 +1013,8 @@
   window.__audioLibraryAnalyze = id => {
     const rows = listRows();
     const result = { type: "analysis_result", id, tracks: collectTracks() };
-    // Auf Album- und Titelseiten wird der Aufbau immer mitgeschickt, bis der
-    // Seitenkopf gemessen ist.
+    // On album and track pages, the setup is always sent along until the page header is
+    // measured.
     if (result.tracks.length <= 1 || /^\/(albums|tracks)\//.test(location.pathname)) {
       result.structure = pageStructure();
     }
@@ -1029,8 +1026,8 @@
     sendCovers(id, rows);
   };
   let lastNowPlaying;
-  // Bild aus den Medien-Metadaten: nur vom Cover-Server über https; trägt die
-  // Adresse eine Größenangabe, werden höchstens 1000 Pixel angefragt.
+  // Image from the media metadata: only from the cover server via https; if the address has
+  // a size, a maximum of 1000 pixels are requested.
   function artworkOf(metadata) {
     const list = metadata && Array.isArray(metadata.artwork) ? metadata.artwork.slice(0, 8) : [];
     for (const entry of list) {
@@ -1040,14 +1037,13 @@
         url.pathname = url.pathname.replace(COVER_SIZE, "._SL1000_.jpg");
         return url.href;
       } catch (error) {
-        // Unbrauchbare Adresse überspringen.
+        // Skip the unusable address.
       }
     }
     return null;
   }
-  // Titel, Künstler, Album und Bild, wie der Webplayer sie für die
-  // Medientasten von Windows einträgt. Gemeldet wird jede Änderung; ein
-  // neues Bild wird geladen und zum Titeltext geschickt.
+  // Track, artist, album and image as the web player enters them for the media buttons of
+  // Windows. Every change is reported; a new image is loaded and sent to the track text.
   function reportNowPlaying() {
     const metadata = navigator.mediaSession && navigator.mediaSession.metadata;
     const field = name => metadata && typeof metadata[name] === "string"
@@ -1112,10 +1108,9 @@
     activePlayback = undefined;
     pendingStart = undefined;
   }
-  // Ereignisse des Medienelements für das Protokoll der App, ohne Adresse
-  // oder Quelle. Den Fortschritt meldet erst eine neue 10-s-Marke, damit
-  // nicht jedes timeupdate ankommt; Sprünge und Neuladen setzen die Marke
-  // zurück.
+  // Events of the media element for the log of the app, without address or source. The
+  // progress is only reported by a new 10-s mark, so that not every timeupdate arrives;
+  // jumps and reloads reset the mark.
   let lastProgressMark;
   function reportMediaEvent(event) {
     const element = event.target;
@@ -1286,8 +1281,8 @@
     }
     if (!anchor) {
       active = undefined;
-      // Gesperrt öffnet der Knopf keine Playlist: Das wäre ein Seitenwechsel
-      // mitten in der Aufnahme.
+      // Locked, the button does not open a playlist: that would be a change of sides in the
+      // middle of the recording.
       const playlist = pageLocked ? null : findPlaylist(path);
       activePlaylist = playlist && playlist.anchor;
       activeRegion = playlist && playlist.region;
@@ -1295,7 +1290,7 @@
         button.style.display = "none";
         return;
       }
-      showButton(playlist.region, "+ Playlist", "Titel aus dieser Playlist auswählen");
+      showButton(playlist.region, "+ Playlist", say("Titel aus dieser Playlist auswählen", "Choose tracks from this playlist"));
       return;
     }
     activePlaylist = undefined;
@@ -1308,7 +1303,7 @@
     }
     active = track;
     activeRegion = region;
-    showButton(region, "+ Hinzufügen", "Titel zur Aufgabenliste hinzufügen");
+    showButton(region, say("+ Hinzufügen", "+ Add"), say("Titel zur Aufgabenliste hinzufügen", "Add track to the task list"));
   }, true);
   function showButton(region, text, label) {
     button.textContent = text;
@@ -1316,12 +1311,12 @@
     const rect = region.getBoundingClientRect();
     button.style.left = `${Math.max(0, Math.min(rect.left, innerWidth - 120))}px`;
     const above = rect.top - BUTTON_HEIGHT + BUTTON_OVERLAP;
-    // Ohne Platz darüber, etwa in der obersten Zeile, bleibt er am Bereich.
+    // Without space above it, for example in the top line, it remains in the area.
     button.style.top = `${Math.max(0, above >= 0 ? above : rect.top)}px`;
     button.style.display = "block";
   }
-  // Eine Playlist-Kachel: der Link selbst oder ein kleiner Bereich, dessen
-  // Links alle auf dieselbe Playlist zeigen.
+  // A playlist tile: the link itself or a small area whose links all point to the same
+  // playlist.
   function findPlaylist(path) {
     const direct = path.find(node => node instanceof HTMLAnchorElement && playlistId(node));
     if (direct) return { anchor: direct, region: direct };
@@ -1356,8 +1351,8 @@
       }));
       sendTrackCover(active.id);
     } else if (activePlaylist) {
-      // Öffnet die Playlist über ihren eigenen Link, damit der Webplayer
-      // selbst navigiert; die Auswahl folgt, sobald die Titel geladen sind.
+      // Opens the playlist via its own link so that the web player himself navigates; the
+      // selection follows as soon as the tracks are loaded.
       const id = playlistId(activePlaylist);
       rememberName(id, cleanName(activePlaylist.innerText) || cleanName(activePlaylist.getAttribute("aria-label")));
       storePending({ id, until: Date.now() + PLAYLIST_WAIT_MS });
@@ -1365,11 +1360,10 @@
     }
     button.style.display = "none";
   });
-  // Ansicht, die nur die Angaben einer Titelseite liest. Gemessen am
-  // 11-12-2026: Der Dienst liefert zwei Oberflächen. Beide beschreiben den
-  // Titel als JSON-LD „MusicRecording“ mit Künstler, Album und Datum, die eine
-  // dort mit Entitäten („&quot;“) und nur mit dem ersten Künstler. Deren
-  // Seitenkopf nennt alle, deshalb hat er Vorrang.
+  // View that reads only the specifications of a track page. Measured on 11-12-2026: The
+  // service provides two surfaces. Both describe the track as JSON-LD "MusicRecording" with
+  // artist, album and date, the one there with entities ("&quot;") and only with the first
+  // artist. Their sidehead names everyone, so he has priority.
   function plainText(value) {
     if (typeof value !== "string") return null;
     const text = value
@@ -1389,12 +1383,12 @@
           year: yearIn((/^\d{4}/.exec(data.datePublished) || [])[0])
         };
       } catch (error) {
-        // Andere Beschreibungen der Seite gehören nicht zum Titel.
+        // Other descriptions of the page do not belong to the track.
       }
     }
     return {};
   }
-  // Mehrere Künstler stehen einzeln im Kopf: „Bebe Rexha“, „&“, „Faithless“.
+  // Several artists are individually in the header: “Bebe Rexha”, “&”, “Faithless”.
   function headerArtists() {
     const single = headerText("PageHeaderMetadata_Primary");
     if (single) return single;
@@ -1405,7 +1399,7 @@
       .map(element => (element.textContent || "").trim());
     return parts.includes("&") ? plainText(parts.join(" ").replace(/ ,/g, ",")) : null;
   }
-  // Die andere Oberfläche nennt das Bild ohne Größenangabe im Seitenkopf.
+  // The other surface names the image without size in the page header.
   function recordingCover() {
     const cover = albumCover();
     if (cover) return cover;
@@ -1426,7 +1420,7 @@
         bytes = await loadCover(cover.replace(COVER_SIZE, "._SL1000_.jpg"), ARTWORK_MAX_BYTES) || await loadCover(cover);
       }
     } catch (error) {
-      // Ohne Bild bleiben die übrigen Angaben brauchbar.
+      // Without a picture, the other information remains usable.
     }
     if (bytes) window.ipc.postMessage(JSON.stringify({ type: "track_cover", track: details.id, bytes }));
     window.ipc.postMessage(JSON.stringify({ type: "track_details", details }));
@@ -1440,14 +1434,14 @@
     setInterval(() => {
       if (done) return;
       checks += 1;
-      // Kopf und Songliste kommen später als das JSON-LD; nach 5 s reicht es.
+      // Head and song list come later than the JSON-LD; after 5 s it is enough.
       const late = checks > 10 || Boolean(document.querySelector("music-detail-header[image-src]"));
       const recording = recordingOf(id);
       const details = {
         id,
         artist: headerArtists() || (late ? recording.artist : null) || null,
         album: headerText("PageHeaderMetadata_Album") || recording.album || null,
-        // Das Album kann ein anderes Jahr haben als der Titel; es hat Vorrang.
+        // The album may have a different year than the track; it takes precedence.
         year: tracklistYear() || (late ? recording.year || headerYear() : null) || null
       };
       const cover = recordingCover();
@@ -1475,7 +1469,7 @@
     setInterval(reportPlayback, 1000);
     restorePending();
     setInterval(checkPendingPlaylist, 500);
-    // Automatische Aufnahmen setzen die Erkennung voraus; hier ist sie immer an.
+    // Automatic recordings presuppose recognition; here it is always on.
     if (browseOnly) window.__audioLibrarySetRecognition(true);
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true });

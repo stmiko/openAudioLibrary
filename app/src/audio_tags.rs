@@ -1,14 +1,17 @@
-//! Angaben zum Titel in gespeicherten Aufnahmen.
+//! Information about the track in stored recordings.
 //!
-//! WAV bekommt am Dateiende einen `LIST`-Chunk vom Typ `INFO` (Titel,
-//! Künstler, Album) und einen `id3 `-Chunk mit ID3v2.3 (dieselben Angaben und
-//! das Cover). Die Audiodaten bleiben unverändert. FLAC bekommt hinter
-//! `STREAMINFO` einen `VORBIS_COMMENT`- und gegebenenfalls einen
-//! `PICTURE`-Block (RFC 9639, Abschnitte 8.6 und 8.8). Für die Seite
-//! „Konvertierung“ liest [`read`] diese Angaben wieder und schreibt sie in
-//! MP3 (ID3v2.3 vorn), M4A (`moov/udta/meta/ilst`), Ogg Opus (`OpusTags`) und
-//! Ogg Vorbis (Kommentarkopf); das Cover in Ogg als
-//! `METADATA_BLOCK_PICTURE`.
+//! At the end of the file, WAV gets an `LIST` chunk of the type `INFO` and an `id3 ` chunk
+//! with `ID3v2`.3 (all details and the cover). The audio data remains unchanged. FLAC gets
+//! behind `STREAMINFO` an `VORBIS_COMMENT` and possibly an `PICTURE` block (RFC 9639,
+//! sections 8.6 and 8.8). For the “Conversion” page, [`read`] reads this information about
+//! the readers of the tag editor and writes it in MP3 (`ID3v2`.3 front), M4A
+//! (`moov/udta/meta/ilst`), Ogg Opus (`OpusTags`) and Ogg Vorbis (Comment header); the cover
+//! in Ogg as `METADATA_BLOCK_PICTURE`. [`verify`] reads back a written file and reports any
+//! missing or different information.
+//!
+//! Field names and identifiers are the same as in the tag editor (`tag_editor::vorbis`,
+//! `tag_editor::id3`, `tag_editor::wav`, `tag_editor::mp4`); [`verify`] reads with its
+//! readers and thus reveals any deviation.
 
 #![forbid(unsafe_code)]
 
@@ -18,30 +21,54 @@ use std::{
     path::Path,
 };
 
-/// Was über einen Titel bekannt ist.
+use crate::tag_editor::fields::{parse_track, Field, Fields, ImageKind, Picture};
+use crate::{tr, trf};
+
+/// What is known about a track.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tags {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub album: Option<String>,
-    /// Erscheinungsjahr, vier Ziffern.
+    /// Year of publication or date as it is in the source.
     pub year: Option<String>,
-    /// Coverbild als JPEG.
+    /// Track number, “n” or “n/total”.
+    pub track: Option<String>,
+    pub genre: Option<String>,
+    pub comment: Option<String>,
+    /// Cover image as JPEG or PNG.
     pub cover: Option<Vec<u8>>,
 }
+
+/// ID3 frame for the comment; it is written separately (language and description before the
+/// text).
+const COMMENT_FRAME: &[u8; 4] = b"COMM";
 
 impl Tags {
     pub fn is_empty(&self) -> bool {
         self.text_fields().next().is_none() && self.cover.is_none()
     }
 
-    /// Belegte Textfelder als (Vorbis-Name, RIFF-Kennung, ID3-Kennung, Wert).
-    fn text_fields(&self) -> impl Iterator<Item = (&'static str, &[u8; 4], &[u8; 4], &str)> {
+    /// Used text fields as (Vorbis name, RIFF identifier, ID3 identifier, value). There is
+    /// no RIFF identifier for the track number; it is only in the `id3 ` chunk.
+    fn text_fields(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &'static str,
+            Option<&'static [u8; 4]>,
+            &'static [u8; 4],
+            &str,
+        ),
+    > {
         [
-            ("TITLE", b"INAM", b"TIT2", &self.title),
-            ("ARTIST", b"IART", b"TPE1", &self.artist),
-            ("ALBUM", b"IPRD", b"TALB", &self.album),
-            ("DATE", b"ICRD", b"TYER", &self.year),
+            ("TITLE", Some(b"INAM"), b"TIT2", &self.title),
+            ("ARTIST", Some(b"IART"), b"TPE1", &self.artist),
+            ("ALBUM", Some(b"IPRD"), b"TALB", &self.album),
+            ("DATE", Some(b"ICRD"), b"TYER", &self.year),
+            ("TRACKNUMBER", None, b"TRCK", &self.track),
+            ("GENRE", Some(b"IGNR"), b"TCON", &self.genre),
+            ("DESCRIPTION", Some(b"ICMT"), COMMENT_FRAME, &self.comment),
         ]
         .into_iter()
         .filter_map(|(vorbis, riff, id3, value)| {
@@ -49,26 +76,190 @@ impl Tags {
             (!value.is_empty()).then_some((vorbis, riff, id3, value))
         })
     }
+
+    /// The information as the tag editor reads it: blank space at the edge removed, blank
+    /// fields `None`.
+    fn fields(&self) -> io::Result<Fields> {
+        let mut fields = Fields::default();
+        for (field, value) in [
+            (Field::Title, &self.title),
+            (Field::Artist, &self.artist),
+            (Field::Album, &self.album),
+            (Field::Year, &self.year),
+            (Field::Track, &self.track),
+            (Field::Genre, &self.genre),
+            (Field::Comment, &self.comment),
+        ] {
+            fields.set(field, value.clone());
+        }
+        fields.cover = match &self.cover {
+            Some(bytes) => Some(cover_picture(bytes)?),
+            None => None,
+        };
+        Ok(fields)
+    }
+}
+
+impl From<Fields> for Tags {
+    fn from(fields: Fields) -> Self {
+        Tags {
+            title: fields.title,
+            artist: fields.artist,
+            album: fields.album,
+            year: fields.year,
+            track: fields.track,
+            genre: fields.genre,
+            comment: fields.comment,
+            cover: fields.cover.map(|picture| picture.data),
+        }
+    }
+}
+
+fn cover_picture(bytes: &[u8]) -> io::Result<Picture> {
+    let kind = ImageKind::detect(bytes).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            tr!(
+                "Cover ist weder JPEG noch PNG",
+                "Cover is neither JPEG nor PNG"
+            ),
+        )
+    })?;
+    Ok(Picture {
+        kind,
+        data: bytes.to_vec(),
+    })
+}
+
+/// Target format in which information is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Container {
+    Wav,
+    Flac,
+    Mp3,
+    Mp4,
+    Ogg,
+}
+
+impl Container {
+    fn label(self) -> &'static str {
+        match self {
+            Container::Wav => "WAV",
+            Container::Flac => "FLAC",
+            Container::Mp3 => "MP3",
+            Container::Mp4 => "M4A",
+            Container::Ogg => "Ogg",
+        }
+    }
+}
+
+/// Before writing, check that each item in the target format has space without loss.
+/// `ID3v2`.3 (MP3 and the `id3 ` chunk in WAV) requires four digits for `TYER` and “n” or
+/// “n/total” for `TRCK` (`ID3v2`.3, Section 4.2.1); M4A stores the track number as two
+/// 16-bit numbers (`trkn`, source code of mutagen).
+///
+/// # Errors
+///
+/// Names the first field that cannot be displayed in the target format.
+pub fn check_representable(tags: &Tags, container: Container) -> io::Result<()> {
+    let refuse = |field: &str, value: &str| {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            trf!(
+                "{field} „{value}“ lässt sich in {} nicht ohne Verlust speichern",
+                "{field} “{value}” cannot be stored in {} without loss",
+                container.label()
+            ),
+        ))
+    };
+    let id3 = matches!(container, Container::Wav | Container::Mp3);
+    if let Some(year) = tags
+        .year
+        .as_deref()
+        .map(str::trim)
+        .filter(|y| !y.is_empty())
+    {
+        if id3 && !(year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit())) {
+            return refuse(tr!("Jahr", "Year"), year);
+        }
+    }
+    if let Some(track) = tags
+        .track
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        if (id3 || container == Container::Mp4) && parse_track(track).is_none() {
+            return refuse(tr!("Tracknummer", "Track number"), track);
+        }
+    }
+    if let Some(cover) = &tags.cover {
+        cover_picture(cover)?;
+    }
+    Ok(())
+}
+
+/// Read `path` back and compare with `tags`. The track number is considered the same if its
+/// numbers are the same (M4A stores “03” as 3).
+///
+/// # Errors
+///
+/// Unreadable, or missing or deviating; the message specifies the fields, not their content.
+pub fn verify(path: &Path, tags: &Tags) -> io::Result<()> {
+    let expected = tags.fields()?;
+    let found = crate::tag_editor::load(path)?.fields;
+    let mut differing: Vec<&str> = Field::ALL
+        .into_iter()
+        .filter(|&field| {
+            let (want, got) = (expected.get(field), found.get(field));
+            if field == Field::Track {
+                match (want.and_then(parse_track), got.and_then(parse_track)) {
+                    (Some(a), Some(b)) => a != b,
+                    _ => want != got,
+                }
+            } else {
+                want != got
+            }
+        })
+        .map(Field::label)
+        .collect();
+    if expected.cover != found.cover {
+        differing.push("Cover");
+    }
+    if differing.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            trf!(
+                "Prüfung der Angaben fehlgeschlagen, abweichend: {}",
+                "Check of the details failed, differing: {}",
+                differing.join(", ")
+            ),
+        ))
+    }
 }
 
 fn too_large() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, "Tag ist zu groß")
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        tr!("Tag ist zu groß", "Tag is too large"),
+    )
 }
 
 fn u32_len(length: usize) -> io::Result<u32> {
     u32::try_from(length).map_err(|_| too_large())
 }
 
-/// Hängt die Tags als `LIST/INFO`- und `id3 `-Chunk an eine WAV-Datei an und
-/// passt die RIFF-Länge an. Ohne Angaben bleibt die Datei unverändert.
+/// Hangs the tags as `LIST/INFO` and `id3 ` chunk to a WAV file and adjusts the RIFF length.
+/// Without details, the file remains unchanged.
 ///
-/// Scheitert das Schreiben, wird die Datei auf ihre alte Länge und ihren
-/// alten Kopf zurückgesetzt.
+/// If the writing fails, the file is reset to its original length and header.
 ///
 /// # Errors
 ///
-/// Keine RIFF/WAVE-Datei, zu große Tags, Schreibfehler; scheitert auch das
-/// Zurücksetzen, nennt der Fehler beides.
+/// No RIFF/WAVE file, too large tags, spelling errors; if the reset fails, the error calls
+/// both.
 pub fn append_to_wav(path: &Path, tags: &Tags) -> io::Result<()> {
     if tags.is_empty() {
         return Ok(());
@@ -79,12 +270,12 @@ pub fn append_to_wav(path: &Path, tags: &Tags) -> io::Result<()> {
     if header.get(0..4) != Some(b"RIFF") || header.get(8..12) != Some(b"WAVE") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Keine RIFF/WAVE-Datei",
+            tr!("Keine RIFF/WAVE-Datei", "Not a RIFF/WAVE file"),
         ));
     }
     let original_riff = [header[4], header[5], header[6], header[7]];
     let original_end = file.seek(SeekFrom::End(0))?;
-    // Chunks beginnen auf geraden Positionen.
+    // Chunks start in straight positions.
     let mut chunks = if original_end % 2 == 1 {
         vec![0]
     } else {
@@ -121,7 +312,10 @@ pub fn append_to_wav(path: &Path, tags: &Tags) -> io::Result<()> {
         Ok(()) => error,
         Err(restore) => io::Error::new(
             error.kind(),
-            format!("{error}; Datei konnte nicht zurückgesetzt werden: {restore}"),
+            trf!(
+                "{error}; Datei konnte nicht zurückgesetzt werden: {restore}",
+                "{error}; file could not be restored: {restore}"
+            ),
         ),
     })
 }
@@ -129,6 +323,9 @@ pub fn append_to_wav(path: &Path, tags: &Tags) -> io::Result<()> {
 fn info_chunk(tags: &Tags) -> io::Result<Option<Vec<u8>>> {
     let mut body = b"INFO".to_vec();
     for (_, id, _, value) in tags.text_fields() {
+        let Some(id) = id else {
+            continue;
+        };
         let mut text = value.as_bytes().to_vec();
         text.push(0);
         body.extend_from_slice(id);
@@ -148,13 +345,13 @@ fn info_chunk(tags: &Tags) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(chunk))
 }
 
-/// ID3v2.3-Tag: Textrahmen in UTF-16 mit BOM, Cover als `APIC`
-/// (Bildtyp 3, Vorderseite).
+/// `ID3v2`.3 tag: Text frame in UTF-16 with BOM, comment as `COMM` with language "and" and
+/// empty description (as in the tag editor), cover as `APIC` (image type 3, front).
 fn id3_tag(tags: &Tags) -> io::Result<Vec<u8>> {
     id3_tag_with(tags, &[])
 }
 
-/// Wie [`id3_tag`], mit weiteren fertigen ID3v2.3-Rahmen dahinter.
+/// Like [`id3_tag`], with other finished `ID3v2`.3 frames behind it.
 fn id3_tag_with(tags: &Tags, kept: &[u8]) -> io::Result<Vec<u8>> {
     let mut frames = Vec::new();
     let mut frame = |id: &[u8; 4], body: Vec<u8>| -> io::Result<()> {
@@ -165,7 +362,11 @@ fn id3_tag_with(tags: &Tags, kept: &[u8]) -> io::Result<Vec<u8>> {
         Ok(())
     };
     for (_, _, id, value) in tags.text_fields() {
-        let mut body = vec![1, 0xFF, 0xFE];
+        let mut body = vec![1];
+        if id == COMMENT_FRAME {
+            body.extend_from_slice(b"und\xFF\xFE\0\0");
+        }
+        body.extend_from_slice(&[0xFF, 0xFE]);
         for unit in value.encode_utf16() {
             body.extend_from_slice(&unit.to_le_bytes());
         }
@@ -173,14 +374,15 @@ fn id3_tag_with(tags: &Tags, kept: &[u8]) -> io::Result<Vec<u8>> {
     }
     if let Some(cover) = &tags.cover {
         let mut body = vec![0];
-        body.extend_from_slice(b"image/jpeg\0");
+        body.extend_from_slice(cover_picture(cover)?.kind.mime().as_bytes());
+        body.push(0);
         body.push(3);
         body.push(0);
         body.extend_from_slice(cover);
         frame(b"APIC", body)?;
     }
     frames.extend_from_slice(kept);
-    // Die Größe steht „synchsafe“: je Byte 7 Bit.
+    // The size is “synchsafe”: 7 bits per byte.
     let size = u32_len(frames.len())?;
     if size >= 1 << 28 {
         return Err(too_large());
@@ -195,30 +397,32 @@ fn id3_tag_with(tags: &Tags, kept: &[u8]) -> io::Result<Vec<u8>> {
     Ok(tag)
 }
 
-/// Herstellerkennung im Kommentarblock, z. B. „openAudioLibrary 0.2.7“.
+/// Manufacturer identifier in the comment block, e.g. ‘openAudioLibrary 0.2.7’.
 fn vendor() -> String {
     format!("openAudioLibrary {}", crate::app_version())
 }
 
-/// Inhalt eines FLAC-`PICTURE`-Blocks (Vorderseite, JPEG); in Ogg derselbe
-/// Inhalt base64-kodiert als `METADATA_BLOCK_PICTURE`.
+/// Contents of a FLAC-`PICTURE` block (front, JPEG or PNG); in Ogg the same content is
+/// base64 encoded as `METADATA_BLOCK_PICTURE`.
 fn picture_body(cover: &[u8]) -> io::Result<Vec<u8>> {
-    let (width, height) = jpeg_size(cover)?;
+    let picture_info = cover_picture(cover)?;
+    let (width, height, depth) = picture_info.dimensions()?;
+    let mime = picture_info.kind.mime().as_bytes();
     let mut picture = Vec::new();
     picture.extend_from_slice(&3u32.to_be_bytes());
-    picture.extend_from_slice(&10u32.to_be_bytes());
-    picture.extend_from_slice(b"image/jpeg");
+    picture.extend_from_slice(&u32_len(mime.len())?.to_be_bytes());
+    picture.extend_from_slice(mime);
     picture.extend_from_slice(&0u32.to_be_bytes());
     picture.extend_from_slice(&width.to_be_bytes());
     picture.extend_from_slice(&height.to_be_bytes());
-    picture.extend_from_slice(&24u32.to_be_bytes());
+    picture.extend_from_slice(&depth.to_be_bytes());
     picture.extend_from_slice(&0u32.to_be_bytes());
     picture.extend_from_slice(&u32_len(cover.len())?.to_be_bytes());
     picture.extend_from_slice(cover);
     Ok(picture)
 }
 
-/// Kommentare im Vorbis-Stil (`NAME`, Wert), mit Cover für Ogg.
+/// Vorbis-style comments (`NAME`, value), with cover for Ogg.
 pub fn vorbis_comments(tags: &Tags, with_picture: bool) -> io::Result<Vec<(String, String)>> {
     let mut comments: Vec<(String, String)> = tags
         .text_fields()
@@ -233,8 +437,8 @@ pub fn vorbis_comments(tags: &Tags, with_picture: bool) -> io::Result<Vec<(Strin
     Ok(comments)
 }
 
-/// Kommentarblock: Hersteller und Felder, Längen in Little Endian
-/// (Vorbis-I-Spezifikation, Abschnitt 5; RFC 7845, Abschnitt 5.2).
+/// Comment block: Manufacturers and fields, lengths in Little Endian (Vorbis I
+/// specification, Section 5; RFC 7845, Section 5.2).
 fn comment_block(comments: &[(String, String)]) -> io::Result<Vec<u8>> {
     let mut block = Vec::new();
     let vendor = vendor();
@@ -249,7 +453,7 @@ fn comment_block(comments: &[(String, String)]) -> io::Result<Vec<u8>> {
     Ok(block)
 }
 
-/// `OpusTags`-Paket (RFC 7845, Abschnitt 5.2).
+/// `OpusTags` packet (RFC 7845, Section 5.2).
 pub fn opus_tags_packet(tags: &Tags) -> io::Result<Vec<u8>> {
     let mut packet = b"OpusTags".to_vec();
     packet.extend(comment_block(&vorbis_comments(tags, true)?)?);
@@ -260,14 +464,12 @@ fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
-        let value = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
+        let byte = |index: usize| u32::from(chunk.get(index).copied().unwrap_or(0));
+        let value = (byte(0) << 16) | (byte(1) << 8) | byte(2);
         for index in 0..4 {
-            if index <= chunk.len() {
-                text.push(char::from(
-                    ALPHABET[(value >> (18 - 6 * index)) as usize & 63],
-                ));
+            let digit = ALPHABET.get((value >> (18 - 6 * index)) as usize & 63);
+            if let (true, Some(&digit)) = (index <= chunk.len(), digit) {
+                text.push(char::from(digit));
             } else {
                 text.push('=');
             }
@@ -276,8 +478,7 @@ fn base64(bytes: &[u8]) -> String {
     text
 }
 
-/// Metadatenblöcke für FLAC hinter `STREAMINFO`; der letzte trägt das
-/// Endkennzeichen.
+/// Metadata blocks for FLAC behind `STREAMINFO`; the last one bears the end mark.
 pub fn flac_blocks(tags: &Tags) -> io::Result<Vec<u8>> {
     let mut blocks: Vec<(u8, Vec<u8>)> = vec![(4, comment_block(&vorbis_comments(tags, false)?)?)];
     if let Some(cover) = &tags.cover {
@@ -298,11 +499,11 @@ pub fn flac_blocks(tags: &Tags) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Schreibt die Tags als ID3v2.3 vor eine MP3-Datei (Datei wird neu
-/// geschrieben). Ohne Angaben bleibt sie unverändert. Gemessen: Der
-/// Windows-MP3-Encoder legt selbst einen ID3v2.3-Tag an (`TFLT` und `COMM`
-/// mit `iTunSMPB`, den Angaben zu Vor- und Nachlauf). Dessen Rahmen bleiben
-/// erhalten, nur Titel, Künstler, Album, Jahr und Cover werden ersetzt.
+/// Writes the tags as `ID3v2`.3 in front of an MP3 file (file is rewritten). Without
+/// information, it remains unchanged. Measured: The Windows MP3 encoder itself creates an
+/// `ID3v2`.3 tag (`TFLT` and `COMM` with `iTunSMPB`, the information on pre- and post-run).
+/// Its framework is preserved; only the frameworks of the specifications and `COMM` without
+/// description are replaced.
 pub fn prepend_id3(path: &Path, tags: &Tags) -> io::Result<()> {
     if tags.is_empty() {
         return Ok(());
@@ -312,58 +513,92 @@ pub fn prepend_id3(path: &Path, tags: &Tags) -> io::Result<()> {
         let unsupported = || {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Vorhandener ID3-Tag ist nicht v2.3 ohne Zusatzkopf",
+                tr!(
+                    "Vorhandener ID3-Tag ist nicht v2.3 ohne Zusatzkopf",
+                    "Existing ID3 tag is not v2.3 without extended header"
+                ),
             )
         };
-        if file.len() < 10 || file[3] != 3 || file[5] != 0 {
+        let Some([_, _, _, 3, _, 0, size @ ..]) = file.get(..10) else {
             return Err(unsupported());
-        }
-        let size = file[6..10]
+        };
+        let size = size
             .iter()
             .fold(0usize, |size, &byte| (size << 7) | usize::from(byte & 0x7F));
         let end = 10 + size;
         let frames = file.get(10..end).ok_or_else(unsupported)?;
+        let audio = file.get(end..).unwrap_or_default();
         let mut kept = Vec::new();
         let mut at = 0;
-        while at + 10 <= frames.len() && frames[at] != 0 {
-            let length =
-                u32::from_be_bytes(frames[at + 4..at + 8].try_into().unwrap_or_default()) as usize;
+        while let Some([id @ .., l0, l1, l2, l3, _, _]) = frames.get(at..at + 10) {
+            if id.first() == Some(&0) {
+                break;
+            }
+            let length = u32::from_be_bytes([*l0, *l1, *l2, *l3]) as usize;
             let frame = frames.get(at..at + 10 + length).ok_or_else(unsupported)?;
-            if !matches!(&frame[..4], b"TIT2" | b"TPE1" | b"TALB" | b"TYER" | b"APIC") {
+            let ours = matches!(
+                id,
+                b"TIT2" | b"TPE1" | b"TALB" | b"TYER" | b"TDRC" | b"TRCK" | b"TCON" | b"APIC"
+            ) || (id == COMMENT_FRAME
+                && frame.get(10..).is_some_and(comment_without_description));
+            if !ours {
                 kept.extend_from_slice(frame);
             }
             at += 10 + length;
         }
-        (kept, &file[end..])
+        (kept, audio)
     } else {
-        (Vec::new(), &file[..])
+        (Vec::new(), file.as_slice())
     };
     let mut bytes = id3_tag_with(tags, &kept)?;
     bytes.extend_from_slice(audio);
     std::fs::write(path, bytes)
 }
 
-fn mp4_box(kind: &[u8; 4], body: &[u8]) -> io::Result<Vec<u8>> {
+/// `COMM` with blank short description: coding, language (3 bytes), then immediately the end
+/// character of the coding, in the case of UTF-16 also after a BOM (`ID3v2`.3, Section
+/// 4.11).
+fn comment_without_description(body: &[u8]) -> bool {
+    let Some((&encoding, rest)) = body.split_first() else {
+        return false;
+    };
+    let description = rest.get(3..).unwrap_or_default();
+    if matches!(encoding, 1 | 2) {
+        matches!(
+            description,
+            [0, 0, ..] | [0xFF, 0xFE, 0, 0, ..] | [0xFE, 0xFF, 0, 0, ..]
+        )
+    } else {
+        description.first() == Some(&0)
+    }
+}
+
+fn mp4_box(kind: [u8; 4], body: &[u8]) -> io::Result<Vec<u8>> {
     let mut bytes = u32_len(8 + body.len())?.to_be_bytes().to_vec();
-    bytes.extend_from_slice(kind);
+    bytes.extend_from_slice(&kind);
     bytes.extend_from_slice(body);
     Ok(bytes)
 }
 
-/// Kinder eines MP4-Containers als (Art, Inhalt).
+/// Children of an MP4 container as (type, content).
 fn mp4_children(mut body: &[u8]) -> io::Result<Vec<([u8; 4], Vec<u8>)>> {
     let mut children = Vec::new();
     while !body.is_empty() {
-        let header = body
-            .get(..8)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "MP4-Box abgeschnitten"))?;
-        let size = u32::from_be_bytes(header[..4].try_into().unwrap_or_default()) as usize;
-        let child = body
-            .get(8..size)
-            .filter(|_| size >= 8)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "MP4-Box ungültig"))?;
-        children.push((header[4..8].try_into().unwrap_or_default(), child.to_vec()));
-        body = &body[size..];
+        let Some(&[s0, s1, s2, s3, k0, k1, k2, k3]) = body.get(..8) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MP4-Box abgeschnitten",
+            ));
+        };
+        let size = u32::from_be_bytes([s0, s1, s2, s3]) as usize;
+        let (Some(child), Some(rest)) = (body.get(8..size), body.get(size..)) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                tr!("MP4-Box ungültig", "MP4 box invalid"),
+            ));
+        };
+        children.push(([k0, k1, k2, k3], child.to_vec()));
+        body = rest;
     }
     Ok(children)
 }
@@ -371,30 +606,82 @@ fn mp4_children(mut body: &[u8]) -> io::Result<Vec<([u8; 4], Vec<u8>)>> {
 fn mp4_join(children: &[([u8; 4], Vec<u8>)]) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     for (kind, body) in children {
-        bytes.extend(mp4_box(kind, body)?);
+        bytes.extend(mp4_box(*kind, body)?);
     }
     Ok(bytes)
 }
 
-/// Ersetzt das Kind `kind` oder hängt es an; `change` bekommt den bisherigen
-/// Inhalt (leer, wenn es fehlte).
+/// Replace the child `kind` or attach it; `change` gets the previous content (empty if it
+/// was missing).
 fn mp4_update(
     children: &mut Vec<([u8; 4], Vec<u8>)>,
-    kind: &[u8; 4],
+    kind: [u8; 4],
     change: impl FnOnce(Vec<u8>) -> io::Result<Vec<u8>>,
 ) -> io::Result<()> {
-    match children.iter_mut().find(|(found, _)| found == kind) {
+    match children.iter_mut().find(|(found, _)| *found == kind) {
         Some((_, body)) => *body = change(std::mem::take(body))?,
-        None => children.push((*kind, change(Vec::new())?)),
+        None => children.push((kind, change(Vec::new())?)),
     }
     Ok(())
 }
 
-/// iTunes-Angaben in `moov/udta/meta/ilst`; vorhandene Boxen werden
-/// ergänzt, andere Einträge bleiben. Nur möglich, wenn `moov` die letzte Box
-/// der Datei ist: Dann verschiebt sich keine Mediendaten-Position (`stco`).
-/// Gemessen: Der Windows-Encoder schreibt `ftyp`, `uuid`, `mdat`, `moov`;
-/// in `moov` steht `udta` mit `meta` (`hdlr` `mdir`, leere `ilst`) und `Xtra`.
+/// The `ilst` entries for `tags`, each with an `data` box.
+fn mp4_items(tags: &Tags) -> io::Result<Vec<([u8; 4], Vec<u8>)>> {
+    let mut items: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+    for (name, value) in [
+        (b"\xA9nam", &tags.title),
+        (b"\xA9ART", &tags.artist),
+        (b"\xA9alb", &tags.album),
+        (b"\xA9day", &tags.year),
+        (b"\xA9gen", &tags.genre),
+        (b"\xA9cmt", &tags.comment),
+    ] {
+        let Some(value) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let mut data = vec![0, 0, 0, 1, 0, 0, 0, 0];
+        data.extend_from_slice(value.as_bytes());
+        items.push((*name, mp4_box(*b"data", &data)?));
+    }
+    if let Some(track) = tags
+        .track
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        // Type 0, then two null bytes, number, total number and two null bytes (mutagen:
+        // `struct.pack(">4H", 0, track, total, 0)`).
+        let Some((number, total)) = parse_track(track) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                tr!(
+                    "Tracknummer lässt sich in M4A nicht speichern",
+                    "Track number cannot be stored in M4A"
+                ),
+            ));
+        };
+        let mut data = vec![0u8; 10];
+        data.extend_from_slice(&number.to_be_bytes());
+        data.extend_from_slice(&total.to_be_bytes());
+        data.extend_from_slice(&[0, 0]);
+        items.push((*b"trkn", mp4_box(*b"data", &data)?));
+    }
+    if let Some(cover) = &tags.cover {
+        let kind: u8 = match cover_picture(cover)?.kind {
+            ImageKind::Jpeg => 13,
+            ImageKind::Png => 14,
+        };
+        let mut data = vec![0, 0, 0, kind, 0, 0, 0, 0];
+        data.extend_from_slice(cover);
+        items.push((*b"covr", mp4_box(*b"data", &data)?));
+    }
+    Ok(items)
+}
+
+/// iTunes data in `moov/udta/meta/ilst`; existing boxes will be added, other entries will
+/// remain. Only possible if `moov` is the last box of the file: Then no media data position
+/// (`stco`) is shifted. Measured: The Windows encoder writes `ftyp`, `uuid`, `mdat`, `moov`;
+/// in `moov` is `udta` with `meta` (`hdlr` `mdir`, empty `ilst`) and `Xtra`.
 pub fn append_to_mp4(path: &Path, tags: &Tags) -> io::Result<()> {
     if tags.is_empty() {
         return Ok(());
@@ -413,7 +700,10 @@ pub fn append_to_mp4(path: &Path, tags: &Tags) -> io::Result<()> {
         if size < 8 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "MP4-Box mit 64-Bit- oder offener Größe wird nicht bearbeitet",
+                tr!(
+                    "MP4-Box mit 64-Bit- oder offener Größe wird nicht bearbeitet",
+                    "MP4 box with 64-bit or open size is not edited"
+                ),
             ));
         }
         if &header[4..] == b"moov" {
@@ -425,44 +715,32 @@ pub fn append_to_mp4(path: &Path, tags: &Tags) -> io::Result<()> {
     else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "moov ist nicht die letzte Box; Tags würden Datenpositionen verschieben",
+            tr!(
+                "moov ist nicht die letzte Box; Tags würden Datenpositionen verschieben",
+                "moov is not the last box; tags would move data positions"
+            ),
         ));
     };
     let mut body = vec![0u8; usize::try_from(size - 8).map_err(|_| too_large())?];
     file.seek(SeekFrom::Start(start + 8))?;
     file.read_exact(&mut body)?;
 
-    let mut items: Vec<([u8; 4], Vec<u8>)> = Vec::new();
-    for (name, value) in [
-        (b"\xA9nam", &tags.title),
-        (b"\xA9ART", &tags.artist),
-        (b"\xA9alb", &tags.album),
-        (b"\xA9day", &tags.year),
-    ] {
-        let Some(value) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
-            continue;
-        };
-        let mut data = vec![0, 0, 0, 1, 0, 0, 0, 0];
-        data.extend_from_slice(value.as_bytes());
-        items.push((*name, mp4_box(b"data", &data)?));
-    }
-    if let Some(cover) = &tags.cover {
-        let mut data = vec![0, 0, 0, 13, 0, 0, 0, 0];
-        data.extend_from_slice(cover);
-        items.push((*b"covr", mp4_box(b"data", &data)?));
-    }
+    let items = mp4_items(tags)?;
 
     let mut moov_children = mp4_children(&body)?;
-    mp4_update(&mut moov_children, b"udta", |udta| {
+    mp4_update(&mut moov_children, *b"udta", |udta| {
         let mut udta = mp4_children(&udta)?;
-        mp4_update(&mut udta, b"meta", |meta| {
-            // `meta` ist eine Full Box: vier Bytes Version und Flags vorweg.
+        mp4_update(&mut udta, *b"meta", |meta| {
+            // `meta` is a full box: four bytes version and flags in advance.
             let (version, rest) = if meta.is_empty() {
                 (vec![0u8; 4], Vec::new())
-            } else if meta.len() >= 4 {
-                (meta[..4].to_vec(), meta[4..].to_vec())
+            } else if let Some((version, rest)) = meta.split_first_chunk::<4>() {
+                (version.to_vec(), rest.to_vec())
             } else {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "meta ungültig"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    tr!("meta ungültig", "meta invalid"),
+                ));
             };
             let mut meta = mp4_children(&rest)?;
             if !meta.iter().any(|(kind, _)| kind == b"hdlr") {
@@ -471,10 +749,14 @@ pub fn append_to_mp4(path: &Path, tags: &Tags) -> io::Result<()> {
                 handler.extend_from_slice(&[0u8; 9]);
                 meta.insert(0, (*b"hdlr", handler));
             }
-            mp4_update(&mut meta, b"ilst", |ilst| {
+            mp4_update(&mut meta, *b"ilst", |ilst| {
                 let mut list: Vec<([u8; 4], Vec<u8>)> = mp4_children(&ilst)?
                     .into_iter()
-                    .filter(|(kind, _)| !items.iter().any(|(ours, _)| ours == kind))
+                    .filter(|(kind, _)| {
+                        // A genre as text also replaces the genre number.
+                        let replaced_genre = kind == b"gnre" && tags.genre.is_some();
+                        !replaced_genre && !items.iter().any(|(ours, _)| ours == kind)
+                    })
                     .collect();
                 list.extend(items.iter().cloned());
                 mp4_join(&list)
@@ -485,260 +767,21 @@ pub fn append_to_mp4(path: &Path, tags: &Tags) -> io::Result<()> {
         })?;
         mp4_join(&udta)
     })?;
-    let moov = mp4_box(b"moov", &mp4_join(&moov_children)?)?;
+    let moov = mp4_box(*b"moov", &mp4_join(&moov_children)?)?;
     file.set_len(start)?;
     file.seek(SeekFrom::Start(start))?;
     file.write_all(&moov)?;
     file.sync_all()
 }
 
-/// Liest Titel, Künstler, Album, Jahr und Cover aus einer WAV (`LIST/INFO`,
-/// `id3 `) oder FLAC (`VORBIS_COMMENT`, `PICTURE`). Andere Dateien und
-/// Dateien ohne Angaben ergeben leere Tags.
+/// Read the specifications of a WAV, FLAC, MP3, M4A or Ogg file with the readers of the tag
+/// editor.
+///
+/// # Errors
+///
+/// File unreadable, format unknown or tags unreadable.
 pub fn read(path: &Path) -> io::Result<Tags> {
-    let mut file = std::fs::File::open(path)?;
-    let mut magic = [0u8; 12];
-    if file.read(&mut magic)? < 12 {
-        return Ok(Tags::default());
-    }
-    if &magic[..4] == b"RIFF" && &magic[8..] == b"WAVE" {
-        read_wav(&mut file)
-    } else if &magic[..4] == b"fLaC" {
-        read_flac(&mut file)
-    } else {
-        Ok(Tags::default())
-    }
-}
-
-/// Größter Chunk oder Block, der für Tags gelesen wird.
-const MAX_TAG_BYTES: u64 = 16 * 1024 * 1024;
-
-fn read_wav(file: &mut std::fs::File) -> io::Result<Tags> {
-    let length = file.seek(SeekFrom::End(0))?;
-    let mut tags = Tags::default();
-    let mut id3 = None;
-    let mut at = 12u64;
-    while at + 8 <= length {
-        let mut header = [0u8; 8];
-        file.seek(SeekFrom::Start(at))?;
-        file.read_exact(&mut header)?;
-        let size = u64::from(u32::from_le_bytes(
-            header[4..].try_into().unwrap_or_default(),
-        ));
-        let kind = &header[..4];
-        if (kind == b"LIST" || kind == b"id3 " || kind == b"ID3 ") && size <= MAX_TAG_BYTES {
-            let mut body = vec![0u8; size as usize];
-            file.read_exact(&mut body)?;
-            if kind == b"LIST" && body.starts_with(b"INFO") {
-                read_info(&body[4..], &mut tags);
-            } else if kind != b"LIST" {
-                id3 = Some(body);
-            }
-        }
-        at += 8 + size + size % 2;
-    }
-    if let Some(body) = id3 {
-        let found = read_id3(&body);
-        tags.title = tags.title.or(found.title);
-        tags.artist = tags.artist.or(found.artist);
-        tags.album = tags.album.or(found.album);
-        tags.year = tags.year.or(found.year);
-        tags.cover = found.cover;
-    }
-    Ok(tags)
-}
-
-fn clean(text: String) -> Option<String> {
-    let text = text.trim_matches(char::from(0)).trim().to_owned();
-    (!text.is_empty()).then_some(text)
-}
-
-fn read_info(mut body: &[u8], tags: &mut Tags) {
-    while body.len() >= 8 {
-        let size = u32::from_le_bytes(body[4..8].try_into().unwrap_or_default()) as usize;
-        let Some(value) = body.get(8..8 + size) else {
-            return;
-        };
-        let text = clean(String::from_utf8_lossy(value).into_owned());
-        match &body[..4] {
-            b"INAM" => tags.title = text,
-            b"IART" => tags.artist = text,
-            b"IPRD" => tags.album = text,
-            b"ICRD" => tags.year = text,
-            _ => {}
-        }
-        body = body.get(8 + size + size % 2..).unwrap_or_default();
-    }
-}
-
-/// Text eines ID3-Rahmens nach seinem Kodierungsbyte.
-fn id3_text(encoding: u8, bytes: &[u8]) -> Option<String> {
-    let utf16 = |bytes: &[u8], big: bool| {
-        let units: Vec<u16> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| {
-                if big {
-                    u16::from_be_bytes([pair[0], pair[1]])
-                } else {
-                    u16::from_le_bytes([pair[0], pair[1]])
-                }
-            })
-            .collect();
-        String::from_utf16_lossy(&units)
-    };
-    let text = match encoding {
-        0 => bytes.iter().map(|&b| char::from(b)).collect(),
-        1 => match bytes {
-            [0xFE, 0xFF, rest @ ..] => utf16(rest, true),
-            [0xFF, 0xFE, rest @ ..] => utf16(rest, false),
-            _ => utf16(bytes, false),
-        },
-        2 => utf16(bytes, true),
-        3 => String::from_utf8_lossy(bytes).into_owned(),
-        _ => return None,
-    };
-    clean(text.replace('\u{feff}', ""))
-}
-
-fn read_id3(tag: &[u8]) -> Tags {
-    let mut tags = Tags::default();
-    // Nur v2.3 und v2.4 ohne Unsynchronisation und erweiterten Kopf.
-    if tag.len() < 10 || &tag[..3] != b"ID3" || !matches!(tag[3], 3 | 4) || tag[5] & 0xC0 != 0 {
-        return tags;
-    }
-    let synchsafe = |b: &[u8]| {
-        b.iter()
-            .fold(0usize, |size, &byte| (size << 7) | usize::from(byte & 0x7F))
-    };
-    let end = (10 + synchsafe(&tag[6..10])).min(tag.len());
-    let mut at = 10;
-    while at + 10 <= end {
-        let id = &tag[at..at + 4];
-        if id == [0, 0, 0, 0] {
-            break;
-        }
-        let size = if tag[3] == 4 {
-            synchsafe(&tag[at + 4..at + 8])
-        } else {
-            u32::from_be_bytes(tag[at + 4..at + 8].try_into().unwrap_or_default()) as usize
-        };
-        let Some(body) = tag.get(at + 10..at + 10 + size) else {
-            break;
-        };
-        if let Some((&encoding, rest)) = body.split_first() {
-            match id {
-                b"TIT2" => tags.title = id3_text(encoding, rest),
-                b"TPE1" => tags.artist = id3_text(encoding, rest),
-                b"TALB" => tags.album = id3_text(encoding, rest),
-                // ID3v2.4 nennt den Zeitpunkt statt des Jahres.
-                b"TYER" | b"TDRC" => tags.year = id3_text(encoding, rest),
-                b"APIC" if tags.cover.is_none() => tags.cover = apic_jpeg(encoding, rest),
-                _ => {}
-            }
-        }
-        at += 10 + size;
-    }
-    tags
-}
-
-/// Bilddaten eines `APIC`-Rahmens, wenn es ein JPEG ist.
-fn apic_jpeg(encoding: u8, body: &[u8]) -> Option<Vec<u8>> {
-    let mime_end = body.iter().position(|&b| b == 0)?;
-    let mime = &body[..mime_end];
-    // Bildtyp, dann die Beschreibung bis zum Endzeichen der Kodierung.
-    let rest = body.get(mime_end + 2..)?;
-    let description_end = if matches!(encoding, 1 | 2) {
-        rest.as_chunks::<2>()
-            .0
-            .iter()
-            .position(|pair| pair == &[0, 0])?
-            * 2
-            + 2
-    } else {
-        rest.iter().position(|&b| b == 0)? + 1
-    };
-    let data = rest.get(description_end..)?;
-    let jpeg = mime.eq_ignore_ascii_case(b"image/jpeg") || mime.eq_ignore_ascii_case(b"image/jpg");
-    (jpeg && data.starts_with(&[0xFF, 0xD8])).then(|| data.to_vec())
-}
-
-fn read_flac(file: &mut std::fs::File) -> io::Result<Tags> {
-    let mut tags = Tags::default();
-    let mut at = 4u64;
-    loop {
-        let mut header = [0u8; 4];
-        file.seek(SeekFrom::Start(at))?;
-        file.read_exact(&mut header)?;
-        let size = u64::from(u32::from_be_bytes([0, header[1], header[2], header[3]]));
-        let kind = header[0] & 0x7F;
-        if matches!(kind, 4 | 6) && size <= MAX_TAG_BYTES {
-            let mut body = vec![0u8; size as usize];
-            file.read_exact(&mut body)?;
-            if kind == 4 {
-                read_comments(&body, &mut tags);
-            } else if tags.cover.is_none() {
-                tags.cover = picture_jpeg(&body);
-            }
-        }
-        at += 4 + size;
-        if header[0] & 0x80 != 0 {
-            return Ok(tags);
-        }
-    }
-}
-
-fn read_comments(body: &[u8], tags: &mut Tags) {
-    let number = |at: usize| {
-        body.get(at..at + 4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap_or_default()) as usize)
-    };
-    let Some(vendor) = number(0) else {
-        return;
-    };
-    let mut at = 4 + vendor;
-    let Some(count) = number(at) else {
-        return;
-    };
-    at += 4;
-    for _ in 0..count {
-        let Some(length) = number(at) else {
-            return;
-        };
-        let Some(field) = body.get(at + 4..at + 4 + length) else {
-            return;
-        };
-        at += 4 + length;
-        let field = String::from_utf8_lossy(field);
-        let Some((name, value)) = field.split_once('=') else {
-            continue;
-        };
-        let value = clean(value.to_owned());
-        match name.to_ascii_uppercase().as_str() {
-            "TITLE" if tags.title.is_none() => tags.title = value,
-            "ARTIST" if tags.artist.is_none() => tags.artist = value,
-            "ALBUM" if tags.album.is_none() => tags.album = value,
-            "DATE" if tags.year.is_none() => tags.year = value,
-            _ => {}
-        }
-    }
-}
-
-fn picture_jpeg(body: &[u8]) -> Option<Vec<u8>> {
-    let number = |at: usize| {
-        body.get(at..at + 4)
-            .map(|b| u32::from_be_bytes(b.try_into().unwrap_or_default()) as usize)
-    };
-    let mime_length = number(4)?;
-    let mime = body.get(8..8 + mime_length)?;
-    let description_at = 8 + mime_length;
-    let description_length = number(description_at)?;
-    let data_at = description_at + 4 + description_length + 16;
-    let data_length = number(data_at)?;
-    let data = body.get(data_at + 4..data_at + 4 + data_length)?;
-    let jpeg = mime.eq_ignore_ascii_case(b"image/jpeg") || mime.eq_ignore_ascii_case(b"image/jpg");
-    (jpeg && data.starts_with(&[0xFF, 0xD8])).then(|| data.to_vec())
+    Ok(Tags::from(crate::tag_editor::load(path)?.fields))
 }
 
 pub(crate) fn jpeg_size(bytes: &[u8]) -> io::Result<(u32, u32)> {
@@ -749,6 +792,14 @@ pub(crate) fn jpeg_size(bytes: &[u8]) -> io::Result<(u32, u32)> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::items_after_statements,
+    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+)]
 mod tests {
     use super::*;
 
@@ -758,8 +809,19 @@ mod tests {
             artist: Some("Künstler & Co".into()),
             album: Some(" Ein Album ".into()),
             year: Some("1998".into()),
+            track: Some("3/12".into()),
+            genre: Some("Pop".into()),
+            comment: Some("Ein Kommentar".into()),
             cover,
         }
+    }
+
+    fn png() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 4]))
+            .write_to(&mut io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        bytes
     }
 
     fn jpeg() -> Vec<u8> {
@@ -784,7 +846,7 @@ mod tests {
         writer.finalize().unwrap();
     }
 
-    /// Chunks hinter dem RIFF-Kopf als (Kennung, Inhalt).
+    /// Chunks behind the RIFF header as (identification, content).
     fn chunks(bytes: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
         let mut result = Vec::new();
         let mut at = 12;
@@ -822,7 +884,7 @@ mod tests {
         assert!(id3.starts_with(b"ID3\x03\x00"));
         assert!(id3.windows(4).any(|w| w == b"APIC"));
         assert!(id3.windows(cover.len()).any(|w| w == cover.as_slice()));
-        // Die Audiodaten sind unverändert lesbar.
+        // The audio data can be read unchanged.
         let decoded: Vec<i16> = hound::WavReader::open(&path)
             .unwrap()
             .samples::<i16>()
@@ -848,7 +910,7 @@ mod tests {
     fn flac_blocks_are_well_formed() {
         let cover = jpeg();
         let bytes = flac_blocks(&tags(Some(cover.clone()))).unwrap();
-        // VORBIS_COMMENT, dann PICTURE als letzter Block.
+        // VORBIS_COMMENT, then PICTURE as the last block.
         assert_eq!(bytes[0], 4);
         let first = u32::from_be_bytes([0, bytes[1], bytes[2], bytes[3]]) as usize;
         let second = 4 + first;
@@ -858,11 +920,11 @@ mod tests {
                 as usize;
         assert_eq!(second + 4 + length, bytes.len());
         let picture = &bytes[second + 4..];
-        // Breite und Höhe aus dem JPEG.
+        // Width and height from the JPEG.
         assert_eq!(&picture[22..26], &3u32.to_be_bytes());
         assert_eq!(&picture[26..30], &2u32.to_be_bytes());
         assert!(picture.ends_with(&cover));
-        // Ohne Cover nur der Kommentarblock, als letzter markiert.
+        // Without cover only the comment block, marked last.
         let only = flac_blocks(&tags(None)).unwrap();
         assert_eq!(only[0], 0x80 | 4);
         let text = String::from_utf8_lossy(&only);
@@ -880,14 +942,50 @@ mod tests {
         let cover = jpeg();
         let mut written = tags(Some(cover.clone()));
         append_to_wav(&path, &written).unwrap();
-        // Gelesen wird ohne die Leerzeichen am Rand.
+        // It is read without the spaces on the edge.
         written.album = Some("Ein Album".into());
         assert_eq!(read(&path).unwrap(), written);
         let flac = dir.path().join("a.flac");
         crate::flac::convert_wav_tagged(&path, &flac, None, &written).unwrap();
         assert_eq!(read(&flac).unwrap(), written);
-        // Nur der ID3-Teil (z. B. aus einer fremden WAV) genügt auch.
-        assert_eq!(read_id3(&id3_tag(&written).unwrap()), written);
+        verify(&flac, &written).unwrap();
+        // A PNG cover comes back as well.
+        let png_wav = dir.path().join("b.wav");
+        wav(&png_wav, &[1, 2, 3, 4]);
+        let with_png = Tags {
+            cover: Some(png()),
+            ..written.clone()
+        };
+        append_to_wav(&png_wav, &with_png).unwrap();
+        assert_eq!(read(&png_wav).unwrap(), with_png);
+        // A deviation is called the field.
+        let mut other = written.clone();
+        other.genre = Some("Jazz".into());
+        let error = verify(&flac, &other).unwrap_err().to_string();
+        assert!(error.contains("Genre"), "{error}");
+        assert!(!error.contains("Jazz"), "{error}");
+    }
+
+    #[test]
+    fn values_that_a_format_cannot_hold_are_refused() {
+        let mut date = tags(None);
+        date.year = Some("2001-05-03".into());
+        for container in [Container::Mp3, Container::Wav] {
+            assert!(check_representable(&date, container).is_err());
+        }
+        for container in [Container::Flac, Container::Ogg, Container::Mp4] {
+            check_representable(&date, container).unwrap();
+        }
+        let mut track = tags(None);
+        track.track = Some("A1".into());
+        for container in [Container::Mp3, Container::Wav, Container::Mp4] {
+            assert!(check_representable(&track, container).is_err());
+        }
+        check_representable(&track, Container::Ogg).unwrap();
+        let mut gif = tags(None);
+        gif.cover = Some(b"GIF89a".to_vec());
+        assert!(check_representable(&gif, Container::Flac).is_err());
+        check_representable(&tags(Some(png())), Container::Mp3).unwrap();
     }
 
     #[test]
@@ -902,15 +1000,24 @@ mod tests {
         let names: Vec<&str> = comments.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(
             names,
-            ["TITLE", "ARTIST", "ALBUM", "DATE", "METADATA_BLOCK_PICTURE"]
+            [
+                "TITLE",
+                "ARTIST",
+                "ALBUM",
+                "DATE",
+                "TRACKNUMBER",
+                "GENRE",
+                "DESCRIPTION",
+                "METADATA_BLOCK_PICTURE"
+            ]
         );
-        assert_eq!(comments[4].1, base64(&picture_body(&cover).unwrap()));
+        assert_eq!(comments[7].1, base64(&picture_body(&cover).unwrap()));
         let packet = opus_tags_packet(&tags(None)).unwrap();
         assert!(packet.starts_with(b"OpusTags"));
-        let mut parsed = Tags::default();
-        read_comments(&packet[8..], &mut parsed);
-        assert_eq!(parsed.title.as_deref(), Some("Club Bizarre"));
-        assert_eq!(parsed.album.as_deref(), Some("Ein Album"));
+        let text = String::from_utf8_lossy(&packet);
+        assert!(text.contains("TITLE=Club Bizarre"));
+        assert!(text.contains("ALBUM=Ein Album"));
+        assert!(text.contains("TRACKNUMBER=3/12"));
     }
 
     #[test]
@@ -922,7 +1029,7 @@ mod tests {
         let bytes = std::fs::read(&mp3).unwrap();
         assert!(bytes.starts_with(b"ID3\x03"));
         assert!(bytes.ends_with(&[0xFF, 0xFB, 0x90, 0x00]));
-        // Ein vorhandener Tag behält fremde Rahmen; eigene werden ersetzt.
+        // An existing tag retains foreign frames; own ones are replaced.
         let mut other = tags(None);
         other.title = Some("Neu".into());
         let mut existing = b"COMM\x00\x00\x00\x04\x00\x00\x00eng".to_vec();
@@ -932,30 +1039,33 @@ mod tests {
         std::fs::write(&mp3, &file).unwrap();
         prepend_id3(&mp3, &other).unwrap();
         let bytes = std::fs::read(&mp3).unwrap();
-        let read_back = read_id3(&bytes);
+        let read_back = read(&mp3).unwrap();
         assert_eq!(read_back.title.as_deref(), Some("Neu"));
+        assert_eq!(read_back.comment.as_deref(), Some("Ein Kommentar"));
+        assert_eq!(read_back.track.as_deref(), Some("3/12"));
         assert_eq!(bytes.windows(4).filter(|w| w == b"TIT2").count(), 1);
-        assert!(bytes.windows(4).any(|w| w == b"COMM"));
+        // The foreign COMM frame with description remains next to your own.
+        assert_eq!(bytes.windows(4).filter(|w| w == b"COMM").count(), 2);
         assert!(bytes.ends_with(&[0xFF, 0xFB, 0x90, 0x00]));
-        // ID3v2.4 wird nicht angefasst.
+        // ID3v2.4 is not touched.
         let mut v4 = b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec();
         v4.extend_from_slice(&[0xFF, 0xFB]);
         std::fs::write(&mp3, &v4).unwrap();
         assert!(prepend_id3(&mp3, &other).is_err());
         assert_eq!(std::fs::read(&mp3).unwrap(), v4);
-        // moov vor mdat: Tags würden Datenpositionen verschieben.
+        // moov before mdat: Tags would move data positions.
         let mp4 = dir.path().join("a.m4a");
-        let mut layout = mp4_box(b"ftyp", b"M4A ").unwrap();
-        layout.extend(mp4_box(b"moov", &mp4_box(b"mvhd", &[0; 4]).unwrap()).unwrap());
-        layout.extend(mp4_box(b"mdat", &[1, 2, 3]).unwrap());
+        let mut layout = mp4_box(*b"ftyp", b"M4A ").unwrap();
+        layout.extend(mp4_box(*b"moov", &mp4_box(*b"mvhd", &[0; 4]).unwrap()).unwrap());
+        layout.extend(mp4_box(*b"mdat", &[1, 2, 3]).unwrap());
         std::fs::write(&mp4, &layout).unwrap();
         assert!(append_to_mp4(&mp4, &tags(None)).is_err());
         assert_eq!(std::fs::read(&mp4).unwrap(), layout);
-        // moov am Ende: udta wird angehängt, die Größe von moov wächst.
-        let mut layout = mp4_box(b"ftyp", b"M4A ").unwrap();
-        layout.extend(mp4_box(b"mdat", &[1, 2, 3]).unwrap());
+        // moov at the end: udta is attached, the size of moov grows.
+        let mut layout = mp4_box(*b"ftyp", b"M4A ").unwrap();
+        layout.extend(mp4_box(*b"mdat", &[1, 2, 3]).unwrap());
         let moov_at = layout.len();
-        layout.extend(mp4_box(b"moov", &mp4_box(b"mvhd", &[0; 4]).unwrap()).unwrap());
+        layout.extend(mp4_box(*b"moov", &mp4_box(*b"mvhd", &[0; 4]).unwrap()).unwrap());
         std::fs::write(&mp4, &layout).unwrap();
         append_to_mp4(&mp4, &tags(None)).unwrap();
         let bytes = std::fs::read(&mp4).unwrap();
@@ -965,20 +1075,20 @@ mod tests {
         assert!(bytes.windows(4).any(|w| w == b"udta"));
         assert!(bytes.windows(12).any(|w| w == b"Club Bizarre"));
         assert!(bytes.windows(4).any(|w| w == b"\xA9day"));
-        // Wie gemessen: udta mit meta, hdlr und leerer ilst, dazu Xtra.
+        // As measured: udta with meta, hdlr and empty ilst, plus Xtra.
         let mut handler = vec![0u8; 8];
         handler.extend_from_slice(b"mdir");
         handler.extend_from_slice(&[0u8; 13]);
         let mut meta = vec![0u8; 4];
-        meta.extend(mp4_box(b"hdlr", &handler).unwrap());
-        meta.extend(mp4_box(b"ilst", &[]).unwrap());
-        let mut udta = mp4_box(b"meta", &meta).unwrap();
-        udta.extend(mp4_box(b"Xtra", &[]).unwrap());
-        let mut moov = mp4_box(b"mvhd", &[0; 4]).unwrap();
-        moov.extend(mp4_box(b"udta", &udta).unwrap());
-        let mut layout = mp4_box(b"ftyp", b"M4A ").unwrap();
-        layout.extend(mp4_box(b"mdat", &[1, 2, 3]).unwrap());
-        layout.extend(mp4_box(b"moov", &moov).unwrap());
+        meta.extend(mp4_box(*b"hdlr", &handler).unwrap());
+        meta.extend(mp4_box(*b"ilst", &[]).unwrap());
+        let mut udta = mp4_box(*b"meta", &meta).unwrap();
+        udta.extend(mp4_box(*b"Xtra", &[]).unwrap());
+        let mut moov = mp4_box(*b"mvhd", &[0; 4]).unwrap();
+        moov.extend(mp4_box(*b"udta", &udta).unwrap());
+        let mut layout = mp4_box(*b"ftyp", b"M4A ").unwrap();
+        layout.extend(mp4_box(*b"mdat", &[1, 2, 3]).unwrap());
+        layout.extend(mp4_box(*b"moov", &moov).unwrap());
         std::fs::write(&mp4, &layout).unwrap();
         append_to_mp4(&mp4, &tags(None)).unwrap();
         let bytes = std::fs::read(&mp4).unwrap();
@@ -988,7 +1098,7 @@ mod tests {
         let children = mp4_children(&bytes).unwrap();
         let kinds: Vec<&[u8; 4]> = children.iter().map(|(kind, _)| kind).collect();
         assert_eq!(kinds, [b"ftyp", b"mdat", b"moov"]);
-        // Ein zweiter Lauf ersetzt die Einträge statt sie zu verdoppeln.
+        // A second run replaces the entries instead of doubling them.
         append_to_mp4(&mp4, &tags(None)).unwrap();
         let again = std::fs::read(&mp4).unwrap();
         assert_eq!(again.len(), bytes.len());

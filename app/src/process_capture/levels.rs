@@ -1,31 +1,30 @@
-//! Pegel der geschriebenen Abtastwerte in Blöcken von 50 ms. Sie dienen nur
-//! der Anzeige während der Aufnahme und ändern an der Datei nichts.
+//! Levels of written samples in 50 ms blocks for display during recording. These
+//! measurements leave the file unchanged.
 
 use std::sync::{Arc, Mutex};
 
 use super::wav::SAMPLE_RATE;
 
-/// Frames je Block: 50 ms.
+/// Frames per block: 50 ms.
 pub const BLOCK_FRAMES: u32 = SAMPLE_RATE / 20;
-/// So viele Blöcke (60 s) hält die Übergabe bis zur Abholung; weitere
-/// entfallen für die Anzeige.
+/// So many blocks (60 s) holds the handover until collection; more are omitted for display.
 pub const FEED_LIMIT: usize = 1200;
 
-/// Pegel eines Blocks, je Kanal links und rechts.
+/// Signal level of a block, per channel left and right.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Level {
-    /// Erster Frame des Blocks in der WAV.
+    /// First frame of the block in the WAV.
     pub start: u64,
-    /// Spitzenwert, 0 bis 1 (Vollaussteuerung).
+    /// peak value, 0 to 1 (full control).
     pub peak: [f32; 2],
-    /// Effektivwert, 0 bis 1.
+    /// root-mean-square value 0 to 1.
     pub rms: [f32; 2],
 }
 
-/// Blöcke, die der Schreibthread meldet und ein anderer Thread abholt.
+/// Blocks that the write thread reports and another thread picks up.
 pub type LevelFeed = Arc<Mutex<Vec<Level>>>;
 
-/// Sammelt verschachtelte Stereo-Samples zu Blöcken.
+/// Collects nested stereo samples into blocks.
 pub struct Meter {
     feed: LevelFeed,
     start: u64,
@@ -35,6 +34,7 @@ pub struct Meter {
 }
 
 impl Meter {
+    /// New counter that passes full blocks to `feed`.
     pub fn new(feed: LevelFeed) -> Self {
         Self {
             feed,
@@ -45,14 +45,14 @@ impl Meter {
         }
     }
 
-    /// Nimmt verschachtelte Stereo-Samples auf; jeder volle Block geht in
-    /// die Übergabe.
+    /// Record nested stereo samples; each full block goes into handover.
     pub fn add(&mut self, samples: &[i16]) {
         for frame in samples.as_chunks::<2>().0 {
-            for (channel, &sample) in frame.iter().enumerate() {
-                self.peak[channel] = self.peak[channel].max(sample.unsigned_abs());
+            for ((peak, squares), &sample) in self.peak.iter_mut().zip(&mut self.squares).zip(frame)
+            {
+                *peak = (*peak).max(sample.unsigned_abs());
                 let value = u64::from(sample.unsigned_abs());
-                self.squares[channel] += value * value;
+                *squares += value * value;
             }
             self.frames += 1;
             if self.frames == BLOCK_FRAMES {
@@ -67,14 +67,19 @@ impl Meter {
         let level = Level {
             start: self.start,
             peak: self.peak.map(|peak| f32::from(peak) / full),
-            rms: self
-                .squares
-                .map(|squares| ((squares as f64 / frames).sqrt() as f32) / full),
+            rms: self.squares.map(|squares| {
+                crate::numeric::f32_from_f64(
+                    (crate::numeric::f64_from_u64(squares) / frames).sqrt(),
+                ) / full
+            }),
         };
         {
-            // Ein vergifteter Mutex heißt nur, dass ein Leser abgestürzt
-            // ist; die Liste selbst bleibt gültig.
-            let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
+            // A poisoned mutex only means that a reader has crashed; the list itself remains
+            // valid.
+            let mut feed = self
+                .feed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if feed.len() < FEED_LIMIT {
                 feed.push(level);
             }
@@ -98,7 +103,7 @@ mod tests {
     fn full_blocks_report_peak_and_rms_per_channel() {
         let feed = LevelFeed::default();
         let mut meter = Meter::new(feed.clone());
-        // Links Rechteck mit halber Aussteuerung, rechts Stille.
+        // On the left rectangle with half control, on the right silence.
         let mut samples = Vec::new();
         for frame in 0..BLOCK_FRAMES {
             let left = if frame % 2 == 0 { 16_384 } else { -16_384 };
@@ -118,7 +123,7 @@ mod tests {
         let mut meter = Meter::new(feed.clone());
         let half = vec![i16::MIN; BLOCK_FRAMES as usize];
         meter.add(&half);
-        assert!(taken(&feed).is_empty());
+        assert_eq!(taken(&feed), Vec::<Level>::new());
         meter.add(&half);
         meter.add(&[0; 4]);
         meter.add(&vec![0; BLOCK_FRAMES as usize * 2]);
@@ -158,7 +163,7 @@ mod tests {
         meter.add(&block);
         let levels = taken(&feed);
         assert_eq!(levels.len(), 1);
-        // Die Position zählt auch die nicht übergebenen Blöcke.
+        // The position also counts the untransferred blocks.
         assert_eq!(
             levels[0].start,
             (FEED_LIMIT as u64 + 5) * u64::from(BLOCK_FRAMES)

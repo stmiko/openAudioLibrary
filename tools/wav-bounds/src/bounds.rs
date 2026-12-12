@@ -1,25 +1,25 @@
-//! Pegelmessung in Fenstern und Suche nach Beginn und Ende des Signals.
+//! Signal level measurement in windows and search for the start and end of the signal.
 //!
-//! Die Messung liest die Datei einmal und speichert je Fenster Effektivwert
-//! und Spitze. Sie haengt nicht von der Schwelle ab; eine neue Schwelle
-//! braucht deshalb nur die Suche und das Nachlesen von zwei Fenstern.
+//! One pass records the RMS and peak for each window. Changing the threshold requires only a
+//! new search and rereading two windows.
 
 use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::wav::{self, WavInfo};
 
-/// Einstellungen der Suche.
+/// Search settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Settings {
-    /// Schwelle in dBFS; Fenster und Samples ab diesem Pegel gelten als hoerbar.
+    /// threshold in dBFS; windows and samples above this signal level are considered
+    /// audible.
     pub threshold_db: f64,
-    /// Fensterlaenge in Millisekunden.
+    /// Window length in milliseconds.
     pub window_ms: u32,
-    /// So lange muss das Signal ohne Unterbrechung ueber der Schwelle liegen.
+    /// The signal shall remain above the threshold without interruption for such time.
     pub min_ms: u32,
-    /// Vorlauf vor dem ersten hoerbaren Sample.
+    /// Before the first audible sample.
     pub pre_ms: u32,
-    /// Nachlauf nach dem letzten hoerbaren Sample.
+    /// After the last audible sample.
     pub post_ms: u32,
 }
 
@@ -35,56 +35,56 @@ impl Default for Settings {
     }
 }
 
-/// Messwerte eines Fensters.
+/// Measurements of a window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Window {
-    /// Effektivwert ueber alle Samples des Fensters.
+    /// Rms value over all samples of the window.
     pub rms: f64,
-    /// Groesster Betrag eines Samples im Fenster.
+    /// Largest amount of a sample in the window.
     pub peak: f64,
 }
 
-/// Ergebnis eines Durchlaufs ueber die ganze Datei.
+/// Result of a run over the entire file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scan {
-    /// Messwerte aller Fenster in zeitlicher Reihenfolge.
+    /// Measured values of all windows in chronological order.
     pub windows: Vec<Window>,
-    /// Frames pro Fenster (das letzte Fenster kann kuerzer sein).
+    /// Frames per window. The last window may be shorter.
     pub window_frames: u64,
-    /// Anzahl gelesener Frames.
+    /// Number of frames read.
     pub frames: u64,
-    /// Hoechster Betrag eines Samples.
+    /// Maximum amount of a sample.
     pub peak: f64,
 }
 
-/// Beginn (einschliesslich) und Ende (ausschliesslich) als Frame-Index.
+/// Start (included) and end (exclusively) as a frame index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bounds {
-    /// Erster Frame des Signals samt Vorlauf.
+    /// First frame of the signal and the lead.
     pub start: u64,
-    /// Frame direkt hinter dem Signal samt Nachlauf.
+    /// Frame directly behind the signal and follow-up.
     pub end: u64,
 }
 
-/// Wandelt dBFS in einen Betrag zwischen 0 und 1.
+/// Converts dBFS into an amount between 0 and 1.
 #[must_use]
 pub fn linear(db: f64) -> f64 {
     10f64.powf(db / 20.0)
 }
 
-/// Wandelt einen Betrag in dBFS; 0 ergibt minus unendlich.
+/// Converts an amount into dBFS; 0 is minus infinity.
 #[must_use]
 pub fn decibel(value: f64) -> f64 {
     20.0 * value.log10()
 }
 
-/// Anzahl Frames fuer eine Dauer (abgerundet).
+/// Number of frames for one duration (rounded).
 #[must_use]
 pub fn frames_for(ms: u32, rate: u32) -> u64 {
     u64::from(ms) * u64::from(rate) / 1000
 }
 
-/// Fensterlaenge in Frames, mindestens 1.
+/// Window length in frames, at least 1.
 #[must_use]
 pub fn window_frames(window_ms: u32, rate: u32) -> u64 {
     frames_for(window_ms, rate).max(1)
@@ -94,8 +94,8 @@ fn io_error(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-/// Liest bis zu `frames` Frames und ruft `each` fuer jeden Frame mit dessen
-/// groesstem Kanalbetrag und der Quadratsumme seiner Samples auf.
+/// Read up to `frames` frames and call `each` for each frame with its largest channel amount
+/// and the square sum of its samples.
 fn for_each_frame<R: Read>(
     reader: &mut R,
     info: &WavInfo,
@@ -130,15 +130,13 @@ fn for_each_frame<R: Read>(
     Ok(())
 }
 
-/// Liest die Audiodaten einmal vollstaendig und misst jedes Fenster.
-/// `reader` muss am Beginn der Audiodaten stehen. `progress` erhaelt den
-/// Anteil gelesener Frames (0 bis 1).
+/// Read the audio data once and measure each window. `reader` must be at the beginning of
+/// the audio data. `progress` receives the proportion of read frames (0 to 1).
 ///
 /// # Errors
 ///
-/// Lesefehler der Datei und Samples, die sich nicht umrechnen lassen.
-// Die Zaehler bleiben bei realen Dateien weit unter 2^52, die Umrechnung
-// nach f64 ist dort exakt.
+/// Read errors of the file and samples that cannot be converted.
+// The counters remain far below 2^52 for real files, the conversion to f64 is exact there.
 #[allow(clippy::cast_precision_loss)]
 pub fn scan<R: Read>(
     reader: &mut R,
@@ -192,9 +190,8 @@ pub fn scan<R: Read>(
     })
 }
 
-/// Sucht das erste und das letzte Fenster der aeussersten Folgen, in denen
-/// der Effektivwert ueber die geforderte Dauer ohne Unterbrechung ueber der
-/// Schwelle liegt.
+/// Seek out the first and last windows of the outermost sequences where the root-mean-square
+/// value is above the threshold over the required uninterrupted duration.
 #[must_use]
 pub fn find_windows(scan: &Scan, rate: u32, settings: &Settings) -> Option<(usize, usize)> {
     let threshold = linear(settings.threshold_db);
@@ -232,8 +229,8 @@ fn first_run<'a>(
     None
 }
 
-/// Liest ein Fenster erneut und liefert den ersten (oder mit `last` den
-/// letzten) Frame, in dem ein Kanal die Schwelle erreicht.
+/// Read a window again and deliver the first (or with `last` the last) frame in which a
+/// channel reaches the threshold.
 fn loud_frame_in<R: Read + Seek>(
     reader: &mut R,
     info: &WavInfo,
@@ -264,11 +261,11 @@ fn loud_frame_in<R: Read + Seek>(
     Ok(found)
 }
 
-/// Bestimmt Beginn und Ende samt Vor- und Nachlauf.
+/// Determines the beginning and end together with the pre- and post-run.
 ///
 /// # Errors
 ///
-/// Lese- und Sprungfehler beim Nachlesen der Grenzfenster.
+/// Reading and jump errors when reading the border windows.
 pub fn locate<R: Read + Seek>(
     reader: &mut R,
     info: &WavInfo,
@@ -279,9 +276,9 @@ pub fn locate<R: Read + Seek>(
         return Ok(None);
     };
     let threshold = linear(settings.threshold_db);
-    // Ein Fenster mit Effektivwert ueber der Schwelle enthaelt immer ein
-    // Sample ueber der Schwelle, weil der Effektivwert nie groesser ist als
-    // der groesste Betrag. Fehlt es trotzdem, gilt die Fenstergrenze.
+    // A window with an RMS level above the threshold always contains a sample above the
+    // threshold because the RMS level is never greater than the largest amount. If it is
+    // missing, the window boundary applies.
     let start = loud_frame_in(reader, info, scan, first, threshold, false)?
         .unwrap_or(first as u64 * scan.window_frames);
     let end = loud_frame_in(reader, info, scan, last, threshold, true)?
@@ -307,7 +304,7 @@ mod tests {
 
     const RATE: u32 = 48_000;
 
-    /// Stille, 1-kHz-Ton mit Amplitude 0.5 ab Phase 0, Stille; Stereo, 16 Bit.
+    /// Silence, 1 kHz sound with amplitude 0.5 from phase 0, stillness; stereo, 16 bits.
     fn tone_file(lead: usize, tone: usize, tail: usize) -> Vec<u8> {
         let mut data = Vec::new();
         for frame in 0..lead + tone + tail {
@@ -338,9 +335,9 @@ mod tests {
         let settings = Settings::default();
         let (scan, bounds) = run(tone_file(48_000, 96_000, 24_000), &settings);
         let bounds = bounds.unwrap();
-        // Sample 0 des Tons ist sin(0) = 0; Sample 1 liegt deutlich ueber -50 dBFS.
+        // Sample 0 of the tone is sin(0) = 0; Sample 1 is clearly above -50 dBFS.
         assert_eq!(bounds.start, 48_000 + 1 - 240);
-        // Letztes Tonsample: Frame 143 999, sin(2*pi*95999/48) ist nicht 0.
+        // Last sound sample: Frame 143 999, sin(2*pi*95999/48) is not 0.
         assert_eq!(bounds.end, 144_000 + 240);
         assert_eq!(scan.frames, 168_000);
         assert_eq!(scan.windows.len(), 350);
@@ -365,7 +362,7 @@ mod tests {
     #[test]
     fn short_click_before_the_tone_is_ignored() {
         let mut file = tone_file(48_000, 48_000, 0);
-        // Ein einzelner voller Ausschlag bei Frame 10 000
+        // A single full rash at Frame 10,000
         let offset = 44 + 10_000 * 4;
         file[offset..offset + 2].copy_from_slice(&i16::MAX.to_le_bytes());
         let (scan, bounds) = run(file, &Settings::default());
@@ -376,7 +373,7 @@ mod tests {
     #[test]
     fn silence_and_quiet_noise_give_no_bounds() {
         assert_eq!(run(tone_file(10_000, 0, 0), &Settings::default()).1, None);
-        // Gleichmaessiger Pegel bei -60 dBFS
+        // Uniform signal level at -60 dBFS
         let level = (linear(-60.0) * 32_768.0) as i16;
         let data: Vec<u8> = (0..48_000).flat_map(|_| level.to_le_bytes()).collect();
         assert_eq!(
@@ -387,7 +384,7 @@ mod tests {
 
     #[test]
     fn tone_shorter_than_minimum_is_ignored() {
-        // 40 ms Ton bei 50 ms Mindestdauer
+        // 40 ms Tone at minimum duration of 50 ms
         assert_eq!(
             run(tone_file(4_800, 1_920, 4_800), &Settings::default()).1,
             None
@@ -397,7 +394,7 @@ mod tests {
     #[test]
     fn signal_from_first_to_last_frame_keeps_file_limits() {
         let (_, bounds) = run(tone_file(0, 9_600, 0), &Settings::default());
-        // Frame 0 ist sin(0) = 0, der Vorlauf wird bei 0 abgeschnitten.
+        // Frame 0 is sin(0) = 0, the lead is cut off at 0.
         assert_eq!(
             bounds.unwrap(),
             Bounds {
@@ -426,8 +423,8 @@ mod tests {
 
     #[test]
     fn last_window_may_be_shorter() {
-        // 100 Frames Ton hinter 4 800 Frames Stille: 10 volle Fenster und ein
-        // Fenster mit 100 Frames.
+        // 100 Frames Tone behind 4 800 Frames Silence: 10 full windows and one window with
+        // 100 frames.
         let (scan, _) = run(tone_file(4_800, 100, 0), &Settings::default());
         assert_eq!(scan.windows.len(), 11);
         assert!(scan.windows[10].rms > 0.3);

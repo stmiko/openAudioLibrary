@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{output_folder, process_loopback::RecordingSummary};
+use crate::{tr, trf};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
@@ -12,6 +13,7 @@ use std::{
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
+/// History entry of a stored recording, as its own JSON file in the folder `history`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Entry {
     pub path: PathBuf,
@@ -19,28 +21,28 @@ pub struct Entry {
     pub frames: u64,
     pub sample_rate: u32,
     pub channels: u16,
-    /// Titel der Aufgabe, aus der die Aufnahme stammt; ältere Einträge und
-    /// manuelle Aufnahmen haben keinen.
+    /// Track the task from which the recording came; older entries and manual recordings
+    /// have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// Beginn des Aufnahmeauftrags in Sekunden seit 1970 (UTC).
+    /// Start of recording job in seconds since 1970 (UTC).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_unix_seconds: Option<u64>,
-    /// Titel-ID der Aufgabe; damit lässt sich der Eintrag wieder vormerken.
+    /// Track ID of the task; this allows the entry to be remembered again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track_id: Option<String>,
-    /// Künstler und Album aus der Seitenanalyse, sofern bekannt.
+    /// Artist and album from page analysis, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artist: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album: Option<String>,
-    /// Erscheinungsjahr aus der Seitenanalyse, sofern bekannt.
+    /// Year of publication from the page analysis, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub year: Option<String>,
-    /// Hinweis zur Aufnahme, etwa ungeprüfte Titelgrenzen.
+    /// Note on recording, such as unchecked track boundaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// Datei des Eintrags im Verlaufsordner; wird beim Laden gesetzt.
+    /// File of the entry in the history folder; is set when loaded.
     #[serde(skip)]
     pub file: PathBuf,
 }
@@ -54,12 +56,17 @@ impl Entry {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Ungültiger Verlaufseintrag",
+                tr!("Ungültiger Verlaufseintrag", "Invalid history entry"),
             ));
         }
         Ok(())
     }
 
+    /// Entry for a finished recording.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidData` if the file is empty or a WAV file is just a header.
     pub fn from_summary(summary: &RecordingSummary) -> io::Result<Self> {
         let metadata = fs::metadata(&summary.info.path)?;
         let is_wav = summary
@@ -70,7 +77,10 @@ impl Entry {
         if !metadata.is_file() || metadata.len() == 0 || (is_wav && metadata.len() <= 44) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Die gespeicherte Audiodatei enthält keine Audiodaten",
+                tr!(
+                    "Die gespeicherte Audiodatei enthält keine Audiodaten",
+                    "The saved audio file contains no audio data"
+                ),
             ));
         }
         let completed_unix_seconds = SystemTime::now()
@@ -97,6 +107,8 @@ impl Entry {
     }
 }
 
+/// All entries, the latest ones first. An unreadable or invalid entry makes the whole store
+/// fail.
 pub fn load() -> io::Result<Vec<Entry>> {
     load_from(&output_folder::app_data_dir()?.join("history"))
 }
@@ -123,7 +135,7 @@ fn load_from(dir: &Path) -> io::Result<Vec<Entry>> {
     Ok(history)
 }
 
-/// Entfernt einen Verlaufseintrag. Die Audiodatei bleibt erhalten.
+/// Removes a history entry. The audio file is retained.
 pub fn remove(entry: &Entry) -> io::Result<()> {
     remove_from(&output_folder::app_data_dir()?.join("history"), entry)
 }
@@ -135,14 +147,17 @@ fn remove_from(dir: &Path, entry: &Entry) -> io::Result<()> {
     if !in_history {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Verlaufseintrag gehört nicht zum Verlaufsordner",
+            tr!(
+                "Verlaufseintrag gehört nicht zum Verlaufsordner",
+                "History entry does not belong to the history folder"
+            ),
         ));
     }
     fs::remove_file(file)
 }
 
-/// Löscht eine Aufnahme. Nur absolute Pfade auf WAV- oder FLAC-Dateien
-/// werden angenommen. `Ok(false)` heißt, die Datei war schon nicht mehr da.
+/// Deletes a recording. Only absolute paths on WAV or FLAC files are accepted. `Ok(false)`
+/// means that the file was no longer there.
 pub fn remove_audio_file(path: &Path) -> io::Result<bool> {
     let audio = path
         .extension()
@@ -151,7 +166,10 @@ pub fn remove_audio_file(path: &Path) -> io::Result<bool> {
     if !path.is_absolute() || !audio {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Nur WAV- oder FLAC-Aufnahmen können gelöscht werden",
+            tr!(
+                "Nur WAV- oder FLAC-Aufnahmen können gelöscht werden",
+                "Only WAV or FLAC recordings can be deleted"
+            ),
         ));
     }
     match fs::symlink_metadata(path) {
@@ -161,13 +179,17 @@ pub fn remove_audio_file(path: &Path) -> io::Result<bool> {
         }
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Der Pfad der Aufnahme ist keine Datei",
+            tr!(
+                "Der Pfad der Aufnahme ist keine Datei",
+                "The recording path is not a file"
+            ),
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
 }
 
+/// Creates a new entry file; existing files are never replaced.
 pub fn save(entry: &Entry) -> io::Result<()> {
     save_to(&output_folder::app_data_dir()?.join("history"), entry)
 }
@@ -201,9 +223,62 @@ fn save_to(dir: &Path, entry: &Entry) -> io::Result<()> {
     })();
     if let Err(error) = result {
         if let Err(cleanup) = fs::remove_file(&temp) {
-            return Err(io::Error::other(format!(
-                "{error}; temporäre Datei konnte nicht entfernt werden: {cleanup}"
+            return Err(io::Error::other(trf!(
+                "{error}; temporäre Datei konnte nicht entfernt werden: {cleanup}",
+                "{error}; temporary file could not be removed: {cleanup}"
             )));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Writes a modified entry to its existing file, such as after saving it to the tag editor.
+/// The new version is created as a temporary file next to it and then replaces the old one;
+/// the history folder belongs to the app, so replacement is allowed here.
+pub fn update(entry: &Entry) -> io::Result<()> {
+    update_in(&output_folder::app_data_dir()?.join("history"), entry)
+}
+
+fn update_in(dir: &Path, entry: &Entry) -> io::Result<()> {
+    entry.validate()?;
+    let file = &entry.file;
+    let in_history =
+        file.parent() == Some(dir) && file.extension().and_then(|ext| ext.to_str()) == Some("json");
+    if !in_history || !file.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            tr!(
+                "Verlaufseintrag gehört nicht zum Verlaufsordner",
+                "History entry does not belong to the history folder"
+            ),
+        ));
+    }
+    let bytes = serde_json::to_vec(entry)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let temp = dir.join(format!(
+        "update-{}-{}.tmp",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        out.write_all(&bytes)?;
+        out.sync_all()?;
+        drop(out);
+        crate::safe_fs::replace(&temp, file)
+    })();
+    if let Err(error) = result {
+        if let Err(cleanup) = fs::remove_file(&temp) {
+            if cleanup.kind() != io::ErrorKind::NotFound {
+                return Err(io::Error::other(trf!(
+                    "{error}; temporäre Datei konnte nicht entfernt werden: {cleanup}",
+                    "{error}; temporary file could not be removed: {cleanup}"
+                )));
+            }
         }
         return Err(error);
     }
@@ -331,5 +406,41 @@ mod tests {
         };
         assert!(Entry::from_summary(&summary).is_err());
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn update_rewrites_only_the_entry_in_the_history_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("test.wav");
+        fs::write(&audio, [0; 46]).unwrap();
+        let summary = RecordingSummary {
+            info: RecordingInfo {
+                path: audio.clone(),
+                sample_rate: 48_000,
+                channels: 1,
+            },
+            frames: 1,
+        };
+        save_to(dir.path(), &Entry::from_summary(&summary).unwrap()).unwrap();
+        let mut entry = load_from(dir.path()).unwrap().remove(0);
+        entry.title = Some("Neu".into());
+        entry.year = None;
+        update_in(dir.path(), &entry).unwrap();
+        let loaded = load_from(dir.path()).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].title.as_deref(), Some("Neu"));
+        assert_eq!(loaded[0].file, entry.file);
+        // No file outside the history folder, no missing entry.
+        let mut outside = entry.clone();
+        outside.file = audio.clone();
+        assert!(update_in(dir.path(), &outside).is_err());
+        let mut missing = entry.clone();
+        missing.file = dir.path().join("fehlt.json");
+        assert!(update_in(dir.path(), &missing).is_err());
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 2);
     }
 }

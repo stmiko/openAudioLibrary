@@ -1,82 +1,104 @@
-//! Lücken der Aufnahmen dieser Sitzung für die Diagnose auf der
-//! Aufgabenseite: wo sie liegen und ob sie behoben wurden.
+//! Gaps in the recordings of this session for diagnosis on the task page: where they are and
+//! whether they have been fixed.
 
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
 
 use crate::process_capture::{Gap, SAMPLE_RATE};
+use crate::{tr, trf};
 
-/// So viele Aufnahmen mit Lücken bleiben in der Liste.
+/// So many recordings with gaps remain in the list.
 const KEPT: usize = 50;
 
-/// Was aus den Lücken einer Aufnahme wurde.
+/// What became of the gaps in a recording.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// Die Aufnahme ist noch nicht ausgegeben.
+    /// The recording has not yet been output.
     Open,
-    /// Der Titel wird wegen der Lücken neu aufgenommen.
+    /// The track is re-recorded because of the gaps.
     Repeating,
-    /// Aus der ersten Aufnahme gefüllt.
+    /// Filled from the first recording.
     Filled,
-    /// Eine spätere Aufnahme des Titels ist vollständig.
+    /// A later recording of the track is complete.
     Repeated,
-    /// Die Stille liegt in beiden Aufnahmen gleich und gehört zum Titel.
+    /// The silence is the same in both recordings and belongs to the track.
     PartOfTitle,
-    /// Nicht behoben, mit Grund.
+    /// Not fixed, with reason.
     Unrepaired(String),
 }
 
 impl Outcome {
-    /// Wahr, wenn eine vollständige Datei vorliegt.
+    /// True, if there is a complete file.
     pub fn fixed(&self) -> bool {
         matches!(self, Self::Filled | Self::Repeated | Self::PartOfTitle)
     }
 
+    /// Display text for the gap list.
     pub fn text(&self) -> String {
         match self {
-            Self::Open => "Noch offen: wird nach dem Titel geprüft".into(),
-            Self::Repeating => "Noch nicht behoben: Der Titel wird neu aufgenommen".into(),
-            Self::Filled => "Behoben: aus der ersten Aufnahme gefüllt".into(),
-            Self::Repeated => {
-                "Behoben: Die Wiederholung ist vollständig; diese Datei behält die Lücke".into()
-            }
-            Self::PartOfTitle => {
-                "Kein Fehler: Die Wiederholung hat dieselbe Stille, sie gehört zum Titel".into()
-            }
+            Self::Open => tr!(
+                "Noch offen: wird nach dem Titel geprüft",
+                "Still open: checked after the track"
+            )
+            .into(),
+            Self::Repeating => tr!(
+                "Noch nicht behoben: Der Titel wird neu aufgenommen",
+                "Not fixed yet: the track is recorded again"
+            )
+            .into(),
+            Self::Filled => tr!(
+                "Behoben: aus der ersten Aufnahme gefüllt",
+                "Fixed: filled from the first recording"
+            )
+            .into(),
+            Self::Repeated => tr!(
+                "Behoben: Die Wiederholung ist vollständig; diese Datei behält die Lücke",
+                "Fixed: the repeat is complete; this file keeps the gap"
+            )
+            .into(),
+            Self::PartOfTitle => tr!(
+                "Kein Fehler: Die Wiederholung hat dieselbe Stille, sie gehört zum Titel",
+                "No error: the repeat has the same silence, it belongs to the track"
+            )
+            .into(),
             Self::Unrepaired(reason) => {
-                format!("Nicht behoben: {}", reason.trim_end_matches('.'))
+                trf!(
+                    "Nicht behoben: {}",
+                    "Not fixed: {}",
+                    reason.trim_end_matches('.')
+                )
             }
         }
     }
 }
 
-/// Eine Lücke in Frames der Rohaufnahme.
+/// A gap in frames of raw recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Place {
     pub gap: Gap,
-    /// Nur am Inhalt erkannt, von Windows nicht gemeldet.
+    /// Recognized only by content, not reported by Windows.
     pub found_in_content: bool,
 }
 
-/// Lücken einer Aufnahme.
+/// Gaps of a recording.
 #[derive(Debug, Clone)]
 pub struct Report {
     pub track_id: Option<String>,
     pub title: String,
-    /// Automatische Wiederholung nach einer Lücke.
+    /// Automatic repetition after a gap.
     pub repeat: bool,
     pub places: Vec<Place>,
-    /// `false`, wenn es weitere Störungen ohne bekannte Stelle gibt.
+    /// `false` if there are other unfamiliar faults.
     pub complete: bool,
-    /// Am Anfang abgeschnittene Frames; `None`, wenn die Stellen nur aus der
-    /// Titelposition geschätzt sind.
+    /// Frames cut off at the start; `None` if the digits are only estimated from the track
+    /// position.
     pub trimmed: Option<u64>,
     pub outcome: Outcome,
 }
 
 impl Report {
-    /// Je Lücke eine Zeile mit Stelle, Länge und Herkunft.
+    /// For each gap, one line with location, length and origin.
     pub fn lines(&self) -> Vec<String> {
         const LISTED: usize = 20;
         let rate = u64::from(SAMPLE_RATE);
@@ -93,9 +115,12 @@ impl Report {
                     at % rate * 1000 / rate
                 );
                 let place_text = if self.trimmed.is_some() {
-                    format!("bei {time} (Frame {at} der Datei)")
+                    trf!(
+                        "bei {time} (Frame {at} der Datei)",
+                        "at {time} (frame {at} of the file)"
+                    )
                 } else {
-                    format!("bei etwa {time} im Titel")
+                    trf!("bei etwa {time} im Titel", "at about {time} in the track")
                 };
                 format!(
                     "{place_text} · {} ms Stille · {}",
@@ -109,31 +134,41 @@ impl Report {
             })
             .collect();
         if self.places.len() > LISTED {
-            lines.push(format!("und {} weitere", self.places.len() - LISTED));
+            lines.push(trf!(
+                "und {} weitere",
+                "and {} more",
+                self.places.len() - LISTED
+            ));
         }
         if !self.complete {
-            lines.push("Die Aufnahme meldet weitere Störungen ohne genaue Stelle".into());
+            lines.push(
+                tr!(
+                    "Die Aufnahme meldet weitere Störungen ohne genaue Stelle",
+                    "The recording reports further disturbances without exact position"
+                )
+                .into(),
+            );
         }
         lines
     }
 }
 
-/// Berichte dieser Sitzung, der jüngste zuletzt.
+/// Reports of this meeting, the most recent last.
 #[derive(Debug, Default)]
 pub struct GapLog {
     reports: VecDeque<Report>,
-    /// Der letzte Bericht gehört zu einer noch nicht ausgegebenen Aufnahme.
+    /// The last report belongs to an as yet unspent recording.
     current: bool,
 }
 
 impl GapLog {
-    /// Bericht zu einer Aufnahme, die noch ausgegeben wird.
+    /// Report on a recording that is still being issued.
     pub fn open(&mut self, report: Report) {
         self.add(report);
         self.current = true;
     }
 
-    /// Bericht, der sich nicht mehr durch eine laufende Ausgabe ändert.
+    /// Report that no longer changes due to a current issue.
     pub fn add(&mut self, report: Report) {
         if self.reports.len() == KEPT {
             self.reports.pop_front();
@@ -146,26 +181,32 @@ impl GapLog {
         self.reports.back_mut().filter(|_| self.current)
     }
 
-    /// Ergebnis der Aufnahme, die gerade ausgegeben wird.
+    /// Result of the recording that is currently being output.
     pub fn settle(&mut self, outcome: Outcome) {
         if let Some(report) = self.current() {
             report.outcome = outcome;
         }
     }
 
-    /// Die Ausgabe ist beendet. `trimmed` ist der tatsächlich entfernte
-    /// Vorlauf; ein noch offenes Ergebnis gilt als nicht behoben.
+    /// The output is finished. `trimmed` is the actually removed lead; a still open result
+    /// is considered unresolved.
     pub fn close(&mut self, trimmed: u64) {
         if let Some(report) = self.current() {
             report.trimmed = Some(trimmed);
             if report.outcome == Outcome::Open {
-                report.outcome = Outcome::Unrepaired("Die Aufnahme wird nicht wiederholt".into());
+                report.outcome = Outcome::Unrepaired(
+                    tr!(
+                        "Die Aufnahme wird nicht wiederholt",
+                        "The recording is not repeated"
+                    )
+                    .into(),
+                );
             }
         }
         self.current = false;
     }
 
-    /// Ergebnis der Wiederholung für den ersten Versuch des Titels.
+    /// Result of the repetition for the first attempt of the track.
     pub fn settle_first(&mut self, track_id: &str, outcome: Outcome) {
         let before = self.reports.len() - usize::from(self.current);
         let first = self
@@ -179,7 +220,7 @@ impl GapLog {
         }
     }
 
-    /// Berichte, der jüngste zuerst.
+    /// Reports, the most recent first.
     pub fn newest_first(&self) -> impl Iterator<Item = &Report> {
         self.reports.iter().rev()
     }
@@ -213,7 +254,7 @@ mod tests {
 
     #[test]
     fn lines_name_place_length_and_origin() {
-        // „God Is a DJ“ vom 07-12-2026.
+        // "God Is a DJ" from 07-12-2026.
         let mut report = report("A", false);
         assert_eq!(
             report.lines(),
@@ -247,7 +288,7 @@ mod tests {
         log.settle_first("A", Outcome::Repeated);
         log.close(0);
         assert_eq!(outcomes(&log), [Outcome::Filled, Outcome::Repeated]);
-        // Nach dem Abschluss ändert eine weitere Ausgabe nichts mehr.
+        // After closing, another expense does not change anything.
         log.settle(Outcome::Open);
         log.settle_first("A", Outcome::Repeating);
         log.settle_first("B", Outcome::Repeated);

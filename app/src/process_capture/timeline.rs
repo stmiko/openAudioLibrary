@@ -1,59 +1,61 @@
-//! Zeitachse aus dem Zeitstempel je Paket (rein, ohne E/A).
+//! Derive the timeline from packet timestamps without I/O.
 //!
-//! Grundsätze:
-//! - Die WAV-Position eines Pakets folgt aus seinem Zeitstempel relativ zum
-//!   Aufnahmestart. Die Geräteposition taugt dafür nicht: Gemessen meldet der
-//!   Prozess-Loopback als Position immer 0, die Zeitstempel aber im
-//!   10-ms-Raster.
-//! - Lücken zwischen Paketen werden mit Nullframes gefüllt und gezählt.
-//! - Was sich nicht widerspruchsfrei einordnen lässt, ist ein Fehler.
+//! Principles: - The WAV position of a packet follows from its timestamp relative to the
+//! recording start. The device position is not suitable for this: measured, the process
+//! loopback always reports 0 as position, but the time stamps in the 10 ms grid. - Gaps
+//! between packets are filled with zero frames and counted. - What cannot be classified
+//! without contradiction is an error.
 
 #![forbid(unsafe_code)]
 
-/// Zeitstempel in 100-ns-Einheiten (wie `IAudioCaptureClient::GetBuffer`).
+use crate::{tr, trf};
+
+/// Timestamps in 100ns units (such as `IAudioCaptureClient::GetBuffer`).
 const TICKS_PER_SECOND: u128 = 10_000_000;
 
-/// Kennzeichen, die WASAPI zu einem Paket meldet.
+/// Labels that WASAPI reports on a packet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Flags {
-    /// `AUDCLNT_BUFFERFLAGS_SILENT`: das Paket ist als Stille zu behandeln.
+    /// `AUDCLNT_BUFFERFLAGS_SILENT`: the packet is to be treated as silence.
     pub silent: bool,
-    /// `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`: vor dem Paket fehlen Daten.
+    /// `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`: data is missing before the packet.
     pub discontinuity: bool,
-    /// `AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR`: der Zeitstempel ist ungültig.
+    /// `AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR`: the time stamp is invalid.
     pub timestamp_error: bool,
 }
 
-/// Ein Paket aus dem Aufnahmepuffer samt Zeitangaben.
+/// A packet from the recording buffer together with time specifications.
 #[derive(Debug, Clone)]
 pub struct Packet {
-    /// Geräteposition des ersten Frames, in Frames.
+    /// device position of the first frame, in frames.
     pub position: u64,
-    /// Zeitpunkt des ersten Frames, 100 ns, gleiche Basis wie der Start.
+    /// Time of the first frame, 100 ns, same base as the start.
     pub time: u64,
-    /// Anzahl Frames im Paket.
+    /// Number of frames in the packet.
     pub frames: u32,
-    /// Vom Gerät gemeldete Kennzeichen.
+    /// Markings reported by the apparatus.
     pub flags: Flags,
-    /// Verschachtelte Stereo-Samples; leer bei `silent`.
+    /// Nested stereo samples; empty at `silent`.
     pub samples: Vec<i16>,
 }
 
+/// Reason why a packet cannot be classified. `position` is the device position, `at` and
+/// `written` are frames of the file, `time` is the timestamp in 100-ns units.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimelineError {
-    /// Windows meldete `AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR`.
+    /// Windows reported `AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR`.
     TimestampError { position: u64 },
-    /// Zeitstempel null oder vor dem Aufnahmestart.
+    /// timestamp zero or before the recording start.
     InvalidTime { time: u64 },
-    /// Das Paket läge vor bereits geschriebenen Frames.
+    /// The packet would be before already written frames.
     Overlap {
         position: u64,
         at: u64,
         written: u64,
     },
-    /// Samplezahl passt nicht zur gemeldeten Framezahl.
+    /// Sample number does not match the reported frame number.
     SampleCount { frames: u32, samples: usize },
-    /// Am Anfang oder Ende fehlen Daten, die kein Paket bestätigt.
+    /// At the beginning or end, data is missing that no packet confirms.
     Unconfirmed { at_end: bool, frames: u64 },
 }
 
@@ -61,73 +63,103 @@ impl std::fmt::Display for TimelineError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TimelineError::TimestampError { position } => {
-                write!(f, "Zeitstempelfehler bei Position {position}")
+                write!(
+                    f,
+                    "{}",
+                    trf!(
+                        "Zeitstempelfehler bei Position {position}",
+                        "timestamp error at position {position}"
+                    )
+                )
             }
-            TimelineError::InvalidTime { time } => write!(f, "ungültiger Zeitstempel {time}"),
+            TimelineError::InvalidTime { time } => write!(
+                f,
+                "{}",
+                trf!("ungültiger Zeitstempel {time}", "invalid timestamp {time}")
+            ),
             TimelineError::Overlap {
                 position,
                 at,
                 written,
             } => write!(
                 f,
-                "Paket bei Position {position} überlappt (Ziel {at}, geschrieben {written})"
+                "{}",
+                trf!(
+                    "Paket bei Position {position} überlappt (Ziel {at}, geschrieben {written})",
+                    "packet at position {position} overlaps (target {at}, written {written})"
+                )
             ),
             TimelineError::SampleCount { frames, samples } => {
-                write!(f, "{samples} Samples für {frames} Frames")
+                write!(
+                    f,
+                    "{}",
+                    trf!(
+                        "{samples} Samples für {frames} Frames",
+                        "{samples} samples for {frames} frames"
+                    )
+                )
             }
             TimelineError::Unconfirmed { at_end, frames } => write!(
                 f,
-                "{frames} Frames {} ohne bestätigende Pakete",
-                if *at_end { "am Ende" } else { "am Anfang" }
+                "{}",
+                trf!(
+                    "{frames} Frames {} ohne bestätigende Pakete",
+                    "{frames} frames {} without confirming packets",
+                    if *at_end {
+                        tr!("am Ende", "at the end")
+                    } else {
+                        tr!("am Anfang", "at the start")
+                    }
+                )
             ),
         }
     }
 }
 
-/// So viele Lücken hält [`Report::gap_list`] einzeln fest.
+/// So many gaps [`Report::gap_list`] holds individually.
 pub const LISTED_GAPS: usize = 8;
 
-/// Eine einzelne ergänzte Lücke.
+/// A single supplemented gap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Gap {
-    /// Erster eingefügter Nullframe, als WAV-Frame.
+    /// First zero frame inserted, as a WAV frame.
     pub start: u64,
-    /// Zahl der eingefügten Nullframes.
+    /// Number of zero frames inserted.
     pub frames: u64,
 }
 
-/// Was beim Einordnen ergänzt oder bemerkt wurde.
+/// What was added or noticed in the classification.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Report {
-    /// Nullframes vor dem ersten Paket.
+    /// Zero frames before the first packet.
     pub leading: u64,
-    /// Innerhalb des Jitterfensters angepasste Paketzeitstempel.
+    /// Packet timestamps adapted within the jitter window.
     pub adjusted_packets: u64,
-    /// Größte Anpassung eines früheren bzw. späteren Zeitstempels in Frames.
+    /// Largest adjustment of an earlier or later timestamp in frames.
     pub earliest_adjustment: u64,
     pub latest_adjustment: u64,
-    /// Lücken zwischen Paketen und die dafür ergänzten Nullframes.
+    /// Gaps between packets and the supplemented zero frames.
     pub gaps: u32,
     pub gap_frames: u64,
-    /// Bereich von der ersten bis zum Ende der letzten Lücke, in WAV-Frames.
+    /// Range from the first to the end of the last gap, in WAV frames.
     pub gap_span: Option<(u64, u64)>,
-    /// Eigenschaften der unmittelbar benachbarten Pakete der ersten Lücke.
+    /// Properties of the immediately adjacent packets of the first gap.
     pub first_gap: Option<GapPackets>,
-    /// Die ersten [`LISTED_GAPS`] Lücken in der Reihenfolge ihres Auftretens.
+    /// The first [`LISTED_GAPS`] gaps in the order of their occurrence.
     pub gap_list: [Option<Gap>; LISTED_GAPS],
     pub discontinuities: u32,
-    /// Nullframes nach dem letzten Paket bis zum Ende.
+    /// Zero frames after the last packet to the end.
     pub trailing: u64,
 }
 
-/// Kenndaten eines Pakets, ohne die Samples.
+/// Characteristics of a packet, without the samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacketEvidence {
-    /// Anzahl Frames im Paket.
+    /// Number of frames in the packet.
     pub frames: u32,
-    /// Das Gerät hat das Paket als Stille gekennzeichnet.
+    /// The device has marked the packet as silence.
     pub silent: bool,
-    /// Größter Betrag eines Samples.
+    /// Largest amount of a sample.
     pub peak: u16,
 }
 
@@ -150,36 +182,38 @@ impl PacketEvidence {
     }
 }
 
+/// The packets immediately before and after the first gap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GapPackets {
     pub before: PacketEvidence,
     pub after: PacketEvidence,
 }
 
+/// What goes into the file: Zero frames (number of frames) or nested stereo samples.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Write {
     Zeros(u64),
     Samples(Vec<i16>),
 }
 
+/// Arranges the packets of a recording according to their timestamp.
 pub struct Timeline {
     rate: u64,
     start: u64,
-    /// Ob schon ein Paket eingeordnet wurde.
+    /// Whether a packet has already been arranged.
     started: bool,
     written: u64,
     report: Report,
     previous_packet: Option<PacketEvidence>,
-    /// Seit dem letzten `take_new_gaps` ergänzte Lücken, höchstens
-    /// [`NEW_GAPS_LIMIT`].
+    /// Since the last `take_new_gaps` supplemented gaps, maximum [`NEW_GAPS_LIMIT`].
     new_gaps: Vec<Gap>,
 }
 
-/// So viele neue Lücken hält [`Timeline`] bis zur Abholung; weitere zählt nur
-/// der [`Report`].
+/// So many new gaps keeps [`Timeline`] until picked up; more only counts the [`Report`].
 pub const NEW_GAPS_LIMIT: usize = 256;
 
 impl Timeline {
+    /// `rate` in Hz; `start` is the timestamp of the recording start in 100ns units.
     pub fn new(rate: u32, start: u64) -> Self {
         Timeline {
             rate: u64::from(rate),
@@ -192,22 +226,23 @@ impl Timeline {
         }
     }
 
-    /// Lücken seit dem letzten Aufruf, in der Reihenfolge ihres Auftretens.
+    /// Gaps since the last call, in the order of their occurrence.
     pub fn take_new_gaps(&mut self) -> Vec<Gap> {
         std::mem::take(&mut self.new_gaps)
     }
 
-    /// Ein Paket bis 2 ms neben dem erwarteten Platz gilt als anschließend
-    /// (Rundung und Zeitstempelrauschen).
+    /// A packet up to 2 ms next to the expected space is considered subsequent (rounding and
+    /// timestamping noise).
     fn jitter(&self) -> u64 {
         self.rate * 2 / 1000
     }
 
+    /// The status of the report so far.
     pub fn report(&self) -> Report {
         self.report
     }
 
-    /// Zulässige Abweichung: 50 ms plus 200 ppm Taktabweichung.
+    /// Allowed deviation: 50 ms plus 200 ppm clock deviation.
     pub fn tolerance(&self, frame: u64) -> u64 {
         self.rate * 50 / 1000 + frame / 5000
     }
@@ -217,9 +252,15 @@ impl Timeline {
             return Err(TimelineError::InvalidTime { time });
         }
         let ticks = u128::from(time - self.start) * u128::from(self.rate);
-        Ok(((ticks + TICKS_PER_SECOND / 2) / TICKS_PER_SECOND) as u64)
+        Ok(u64::try_from((ticks + TICKS_PER_SECOND / 2) / TICKS_PER_SECOND).unwrap_or(u64::MAX))
     }
 
+    /// Arranges a packet and delivers what to write: for a gap, first zero frames, then the
+    /// samples.
+    ///
+    /// # Errors
+    ///
+    /// See [`TimelineError`]; after that, the recording is no longer reliable.
     pub fn place(&mut self, packet: Packet) -> Result<Vec<Write>, TimelineError> {
         if packet.flags.timestamp_error {
             return Err(TimelineError::TimestampError {
@@ -312,8 +353,8 @@ impl Timeline {
         Ok(out)
     }
 
-    /// Ergänzt bis zum Endzeitpunkt. Fehlt mehr als die Toleranz, ist das
-    /// Ende nicht durch Pakete bestätigt.
+    /// Completed until the end date. If more than the tolerance is missing, the end is not
+    /// confirmed by packets.
     pub fn finish(&mut self, end: u64) -> Result<Vec<Write>, TimelineError> {
         let end = self.by_clock(end)?;
         let missing = end.saturating_sub(self.written);
@@ -334,11 +375,19 @@ impl Timeline {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::items_after_statements,
+    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+)]
 mod tests {
     use super::*;
 
     const RATE: u32 = 48_000;
-    /// 100 ns je Frame bei 48 kHz: 10 000 000 / 48 000.
+    /// 100 ns per frame at 48 kHz: 10 000 000 / 48 000.
     fn ticks(frames: u64) -> u64 {
         frames * 10_000_000 / u64::from(RATE)
     }
@@ -364,7 +413,7 @@ mod tests {
             .sum()
     }
 
-    /// Eine Folge ohne Lücken.
+    /// An episode without gaps.
     #[test]
     fn contiguous_packets_keep_length() {
         let mut t = Timeline::new(RATE, START);
@@ -423,7 +472,7 @@ mod tests {
     fn new_gaps_are_handed_out_once() {
         let mut t = Timeline::new(RATE, START);
         t.place(packet(0, 480)).unwrap();
-        assert!(t.take_new_gaps().is_empty());
+        assert_eq!(t.take_new_gaps(), Vec::<Gap>::new());
         t.place(packet(480 + 240, 480)).unwrap();
         assert_eq!(
             t.take_new_gaps(),
@@ -432,7 +481,7 @@ mod tests {
                 frames: 240
             }]
         );
-        assert!(t.take_new_gaps().is_empty());
+        assert_eq!(t.take_new_gaps(), Vec::<Gap>::new());
     }
 
     #[test]
@@ -502,7 +551,7 @@ mod tests {
         let writes = t.place(p).unwrap();
         assert_eq!(writes[0], Write::Zeros(960));
         assert_eq!(t.report().discontinuities, 1);
-        // Diskontinuität ohne Positionssprung: nur gezählt.
+        // Discontinuity without jump in position: only counted.
         let mut p = packet(1920, 480);
         p.flags.discontinuity = true;
         assert_eq!(t.place(p).unwrap().len(), 1);
@@ -558,7 +607,7 @@ mod tests {
             matches!(result, Err(TimelineError::Unconfirmed { at_end: true, .. })),
             "{result:?}"
         );
-        // Ganz ohne Pakete: über der Toleranz ein Fehler, darunter leer.
+        // Completely without packets: above the tolerance an error, below it empty.
         let mut t = Timeline::new(RATE, START);
         assert!(t.finish(START + ticks(48_000)).is_err());
         let mut t = Timeline::new(RATE, START);
@@ -569,7 +618,7 @@ mod tests {
     fn packets_after_the_end_time_are_kept() {
         let mut t = Timeline::new(RATE, START);
         t.place(packet(0, 4800)).unwrap();
-        assert!(t.finish(START + ticks(1000)).unwrap().is_empty());
+        assert_eq!(t.finish(START + ticks(1000)).unwrap(), Vec::<Write>::new());
         assert_eq!(t.written, 4800);
         assert_eq!(t.report().trailing, 0);
     }
@@ -582,20 +631,20 @@ mod tests {
         assert!(matches!(t.place(p), Err(TimelineError::SampleCount { .. })));
     }
 
-    /// Wie beim echten Prozess-Loopback: Position immer 0, Zeitstempel mit Rauschen.
+    /// As with the real process loopback: position always 0, timestamp with noise.
     #[test]
     fn packets_follow_timestamps() {
         let mut t = Timeline::new(RATE, START);
         let mut all = Vec::new();
         for i in 0..100u64 {
-            // ±1 ms Rauschen wird als anschließend gewertet.
+            // ±1 ms noise is counted as subsequent.
             let noise = [0, 48, 0, 0, 40][i as usize % 5];
             all.extend(t.place(packet(100 + i * 480 + noise, 480)).unwrap());
         }
         assert_eq!(t.report().leading, 100);
         assert_eq!(t.report().gaps, 0);
         assert_eq!(total(&all), 100 + 48_000);
-        // Ausbleibende Pakete: Lücke nach Zeitstempel.
+        // Missing packets: Gap by timestamp.
         let writes = t.place(packet(100 + 48_000 + 4800, 480)).unwrap();
         assert_eq!(writes[0], Write::Zeros(4800));
         assert_eq!((t.report().gaps, t.report().gap_frames), (1, 4800));
