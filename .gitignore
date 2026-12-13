@@ -40,6 +40,14 @@
 *.opus
 *.tmp
 
+# Test audio generated with ffmpeg (see app/tests/tag_editor/README.md); the tests need it in CI.
+!/app/tests/tag_editor/*.wav
+!/app/tests/tag_editor/*.flac
+!/app/tests/tag_editor/*.mp3
+!/app/tests/tag_editor/*.m4a
+!/app/tests/tag_editor/*.ogg
+!/app/tests/tag_editor/*.opus
+
 # Local analyses, not for publication
 /app/DRM_ANALYSE.md
 /app/MECHANICS.md

@@ -3,7 +3,7 @@
 # With $true, build.ps1 replaces the build for the version in Cargo.toml and
 # set-release-version.ps1 leaves it unchanged. With $false, each build increments the patch
 # number. Set this to $true before a release and back to $false afterwards.
-$HoldPackageVersion = $true
+$HoldPackageVersion = $false
 
 # Read the version from the [package] section of Cargo.toml.
 function Get-PackageVersion {
