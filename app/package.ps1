@@ -25,14 +25,14 @@ if (-not $OutputPath) {
         $manifest = [System.IO.File]::ReadAllText($manifestPath)
         $version = [regex]::Match($manifest, '(?m)^version[ \t]*=[ \t]*"(\d+\.\d+\.\d+)"')
         if (-not $version.Success) {
-            throw 'In Cargo.toml wurde keine Version im Format MAJOR.MINOR.PATCH gefunden.'
+            throw 'No version in the format MAJOR.MINOR.PATCH was found in Cargo.toml.'
         }
         $versionText = $version.Groups[1].Value
     }
     $OutputPath = Join-Path $projectRoot "dist\openAudioLibrary-v$versionText.exe"
 }
 if (Test-Path -LiteralPath $OutputPath) {
-    throw "Die Build-Datei existiert bereits: $OutputPath"
+    throw "The build file already exists: $OutputPath"
 }
 
 $previousRustFlags = $env:RUSTFLAGS
@@ -82,13 +82,13 @@ try {
     Write-Host ('Cargo-Release: {0:N2} s' -f $releaseTime.Elapsed.TotalSeconds)
 }
 if ($LASTEXITCODE -ne 0) {
-    throw "Cargo-Build fehlgeschlagen (Exitcode $LASTEXITCODE)."
+    throw "Cargo build failed (exit code $LASTEXITCODE)."
 }
 
 $executable = Join-Path $targetDir 'release\openAudioLibrary.exe'
 if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
-    throw "Die erwartete ausfuehrbare Datei fehlt: $executable"
+    throw "The expected executable is missing: $executable"
 }
 New-Item -ItemType Directory -Path (Split-Path -Parent $OutputPath) -Force | Out-Null
 [System.IO.File]::Copy($executable, $OutputPath, $false)
-Write-Host "Build erfolgreich: $OutputPath"
+Write-Host "Build succeeded: $OutputPath"

@@ -381,7 +381,7 @@ impl Timeline {
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
     clippy::items_after_statements,
-    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+    reason = "Test signals and measurements with value ranges fixed in the tests; helpers stay next to their use"
 )]
 mod tests {
     use super::*;

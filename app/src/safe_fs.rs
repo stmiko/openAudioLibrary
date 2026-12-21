@@ -9,6 +9,8 @@
 //! `std::fs::write` creates the file, but `MoveFileExW` with the normal path fails with
 //! "Path not found". Therefore, both paths go as `\\?\` path to Windows.
 
+#![allow(unsafe_code, reason = "MoveFileExW call")]
+
 use std::{
     ffi::OsString,
     io,
@@ -96,32 +98,29 @@ mod tests {
     #[test]
     fn publishing_never_replaces_an_existing_file() {
         let dir = tempfile::tempdir().unwrap();
-        let (from, to) = (dir.path().join("neu.part"), dir.path().join("ziel.wav"));
-        std::fs::write(&from, b"neu").unwrap();
-        std::fs::write(&to, b"alt").unwrap();
+        let (from, to) = (dir.path().join("new.part"), dir.path().join("target.wav"));
+        std::fs::write(&from, b"new").unwrap();
+        std::fs::write(&to, b"old").unwrap();
         assert_eq!(
             publish_no_replace(&from, &to).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
-        assert_eq!(std::fs::read(&to).unwrap(), b"alt");
-        assert_eq!(std::fs::read(&from).unwrap(), b"neu");
+        assert_eq!(std::fs::read(&to).unwrap(), b"old");
+        assert_eq!(std::fs::read(&from).unwrap(), b"new");
         std::fs::remove_file(&to).unwrap();
         publish_no_replace(&from, &to).unwrap();
-        assert_eq!(std::fs::read(&to).unwrap(), b"neu");
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
         assert!(!from.exists());
     }
 
     #[test]
     fn replacing_overwrites_the_target() {
         let dir = tempfile::tempdir().unwrap();
-        let (from, to) = (
-            dir.path().join("neu.tmp"),
-            dir.path().join("einstellung.txt"),
-        );
-        std::fs::write(&from, b"neu").unwrap();
-        std::fs::write(&to, b"alt").unwrap();
+        let (from, to) = (dir.path().join("neu.tmp"), dir.path().join("setting.txt"));
+        std::fs::write(&from, b"new").unwrap();
+        std::fs::write(&to, b"old").unwrap();
         replace(&from, &to).unwrap();
-        assert_eq!(std::fs::read(&to).unwrap(), b"neu");
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
         assert!(!from.exists());
     }
 
@@ -133,9 +132,9 @@ mod tests {
         let to = deep.join(format!("{}.wav", "t".repeat(80)));
         let from = deep.join(format!("{}.wav.0-0.part", "t".repeat(80)));
         assert!(to.as_os_str().len() > 260);
-        std::fs::write(&from, b"neu").unwrap();
+        std::fs::write(&from, b"new").unwrap();
         publish_no_replace(&from, &to).unwrap();
-        assert_eq!(std::fs::read(&to).unwrap(), b"neu");
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
         assert!(!from.exists());
     }
 

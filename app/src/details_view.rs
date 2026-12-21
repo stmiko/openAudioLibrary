@@ -4,6 +4,8 @@
 //! album, year and cover (verified on 2026-12-11). A separate muted offscreen view loads one
 //! page at a time with playback blocked.
 
+#![forbid(unsafe_code)]
+
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -160,7 +162,7 @@ mod tests {
         assert_eq!(queue.next(ids(), missing, now).as_deref(), Some("A"));
         assert!(queue.waiting());
         assert_eq!(queue.next(ids(), missing, now), None);
-        assert!(!queue.answered("C"), "nicht gefragt");
+        assert!(!queue.answered("C"), "not asked");
         assert!(queue.answered("A"));
         // If something is missing afterwards, exactly another attempt will follow.
         assert_eq!(queue.next(ids(), missing, now).as_deref(), Some("A"));

@@ -512,7 +512,7 @@ fn pump_with(
 /// successful, the file is sealed but not published; if an error occurs, it is removed.
 #[expect(
     clippy::too_many_lines,
-    reason = "Lese- und Schreibschleife des Aufnahmethreads in einem Stück, damit die Reihenfolge von Lesen, Zeitmessung und Übergabe sichtbar bleibt"
+    reason = "Read and write loop of the capture thread in one piece, so the order of reading, timing and hand-over stays visible"
 )]
 fn pump_reporting(
     source: &mut dyn Source,
@@ -808,13 +808,11 @@ impl Drop for Recording {
         };
         let message = match thread.join() {
             Ok(Ok(captured)) => match captured.wav.discard() {
-                Ok(()) => "Aufnahme verworfen; die Datei wurde entfernt".to_owned(),
-                Err(error) => format!("Aufnahme verworfen; Datei nicht entfernt: {error}"),
+                Ok(()) => "Recording discarded; the file was removed".to_owned(),
+                Err(error) => format!("Recording discarded; file not removed: {error}"),
             },
-            Ok(Err(error)) => format!("Aufnahme verworfen: {error}"),
-            Err(_) => {
-                "Aufnahmethread ist abgestürzt; eine Teildatei (.part) kann verbleiben".to_owned()
-            }
+            Ok(Err(error)) => format!("Recording discarded: {error}"),
+            Err(_) => "Capture thread crashed; a part file (.part) may remain".to_owned(),
         };
         crate::app_log::info(crate::app_log::Area::Recording, message);
     }
@@ -827,7 +825,7 @@ impl Drop for Recording {
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
     clippy::items_after_statements,
-    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+    reason = "Test signals and measurements with value ranges fixed in the tests; helpers stay next to their use"
 )]
 mod tests {
     use super::timeline::Flags;
@@ -903,13 +901,13 @@ mod tests {
     fn leftover_partial_is_named_with_its_cause() {
         let error = Error::Leftover {
             cause: Box::new(Error::InvalidTarget(12)),
-            partial: PathBuf::from("teil.wav.part"),
-            error: io::Error::other("gesperrt"),
+            partial: PathBuf::from("part.wav.part"),
+            error: io::Error::other("locked"),
         };
         let message = error.to_string();
-        assert!(message.contains("Zielprozess: 12"));
-        assert!(message.contains("teil.wav.part"));
-        assert!(message.contains("gesperrt"));
+        assert!(message.contains("target process: 12"), "{message}");
+        assert!(message.contains("part.wav.part"), "{message}");
+        assert!(message.contains("locked"), "{message}");
     }
 
     #[test]
@@ -1122,13 +1120,13 @@ mod tests {
         };
         let cause = Error::CaptureAndWriter {
             capture: Box::new(Error::WriterQueueFull { timing: None }),
-            writer: Box::new(Error::Io(io::Error::other("Schreibfehler"))),
+            writer: Box::new(Error::Io(io::Error::other("write error"))),
         };
         let message = with_queue_timing(cause, timing).to_string();
-        assert!(message.contains("Paketabholung 1.250 ms"));
-        assert!(message.contains("Abholungen 2.000 ms"));
-        assert!(message.contains("Schreiben 2.500 ms"));
-        assert!(message.contains("Schreibfehler"));
+        assert!(message.contains("packet read 1.250 ms"), "{message}");
+        assert!(message.contains("between reads 2.000 ms"), "{message}");
+        assert!(message.contains("write 2.500 ms"), "{message}");
+        assert!(message.contains("write error"), "{message}");
     }
 
     #[test]
@@ -1296,12 +1294,12 @@ mod tests {
             &mut source,
             &AtomicBool::new(false),
             WavFile::create(&path).unwrap(),
-            |_, _, _| Err(Error::Io(io::Error::other("Schreibfehler"))),
+            |_, _, _| Err(Error::Io(io::Error::other("write error"))),
         );
         let Err(cause) = result else {
-            panic!("Schreibfehler wurde nicht gemeldet");
+            panic!("write error was not reported");
         };
-        assert!(cause.to_string().contains("Schreibfehler"));
+        assert!(cause.to_string().contains("write error"));
         assert_eq!(entries(&dir), 0);
         cleanup(&path);
     }
@@ -1315,7 +1313,7 @@ mod tests {
             &mut source,
             &AtomicBool::new(false),
             WavFile::create(&path).unwrap(),
-            |_, _, _| panic!("simulierter Absturz"),
+            |_, _, _| panic!("simulated crash"),
         );
         assert!(matches!(result, Err(Error::WriterPanicked)), "{result:?}");
         assert_eq!(entries(&dir), 0);
@@ -1375,14 +1373,17 @@ mod tests {
         fn now(&self) -> u64 {
             self.reads.set(self.reads.get() + 1);
             if let Some(times) = &self.times {
-                return times.borrow_mut().pop_front().expect("Testuhr erschöpft");
+                return times
+                    .borrow_mut()
+                    .pop_front()
+                    .expect("test clock exhausted");
             }
             START + ticks(self.end_frames)
         }
 
         fn next(&mut self) -> Result<Step, Error> {
             self.last_timing = self.step_timings.pop_front().flatten();
-            let step = self.steps.pop_front().expect("Testfolge zu kurz");
+            let step = self.steps.pop_front().expect("test sequence too short");
             if self.steps.is_empty() {
                 if let Some(flag) = &self.stop_after {
                     flag.store(true, Ordering::Release);
@@ -1557,7 +1558,7 @@ mod tests {
         let (result, path) = run(source, false, "backwards-between-reads");
         assert!(
             matches!(result, Err(Error::ClockWentBackwards)),
-            "Rückwärtssprung zwischen Abholungen wurde nicht gemeldet: {result:?}"
+            "backward jump between reads was not reported: {result:?}"
         );
         assert_eq!(entries(path.parent().unwrap()), 0);
         cleanup(&path);
@@ -1569,14 +1570,10 @@ mod tests {
         let mut flagged = packet(480, 480, 1);
         flagged.flags.timestamp_error = true;
         let cases: Vec<(&str, Vec<Packet>, u64)> = vec![
-            ("Zeitstempelfehler", vec![packet(0, 480, 1), flagged], 960),
-            (
-                "Überlappung",
-                vec![packet(0, 480, 1), packet(240, 480, 1)],
-                960,
-            ),
-            ("Ende unbestätigt", vec![packet(0, 480, 1)], 48_000),
-            ("gar keine Pakete", vec![], 48_000),
+            ("timestamp error", vec![packet(0, 480, 1), flagged], 960),
+            ("overlap", vec![packet(0, 480, 1), packet(240, 480, 1)], 960),
+            ("end unconfirmed", vec![packet(0, 480, 1)], 48_000),
+            ("no packets at all", vec![], 48_000),
         ];
         for (name, packets, end) in cases {
             let steps = packets
@@ -1593,7 +1590,7 @@ mod tests {
             assert_eq!(
                 entries(path.parent().unwrap()),
                 0,
-                "{name}: nichts darf bleiben"
+                "{name}: nothing may remain"
             );
             cleanup(&path);
         }
@@ -1681,11 +1678,11 @@ mod tests {
         let dir = dir("late");
         let path = dir.join("a.wav");
         let wav = WavFile::create(&path).unwrap();
-        std::fs::write(&path, b"fremd").unwrap();
+        std::fs::write(&path, b"foreign").unwrap();
         let mut source = Fake::new(vec![Ok(Step::TargetExited(vec![packet(0, 10, 1)]))], 10);
         let captured = pump(&mut source, &AtomicBool::new(false), wav).unwrap();
         assert!(captured.wav.publish().is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), b"fremd");
+        assert_eq!(std::fs::read(&path).unwrap(), b"foreign");
         assert_eq!(entries(&dir), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1708,7 +1705,7 @@ mod tests {
 #[cfg(test)]
 #[allow(
     clippy::cast_precision_loss,
-    reason = "Messwerte in Sekunden und Millisekunden für die Ausgabe"
+    reason = "Measurements in seconds and milliseconds for the output"
 )]
 mod real_gaps {
     use super::*;
@@ -1730,8 +1727,8 @@ mod real_gaps {
         fn start_with_first_packet(&mut self) {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                assert!(Instant::now() < deadline, "kein erstes Audiopaket");
-                match self.inner.next().expect("erstes Audiopaket") {
+                assert!(Instant::now() < deadline, "no first audio packet");
+                match self.inner.next().expect("first audio packet") {
                     Step::Data(packets) if !packets.is_empty() => {
                         self.start = packets[0].time;
                         self.first = Some(packets);
@@ -1739,7 +1736,7 @@ mod real_gaps {
                         break;
                     }
                     Step::Data(_) => {}
-                    Step::TargetExited(_) => panic!("Testprozess beendet"),
+                    Step::TargetExited(_) => panic!("test process ended"),
                 }
             }
         }
@@ -1788,7 +1785,7 @@ mod real_gaps {
     }
 
     #[test]
-    #[ignore = "Windows-Laufzeittest mit absichtlich verzögertem Schreibthread"]
+    #[ignore = "Windows runtime test with a deliberately delayed writer thread"]
     fn stalled_writer_does_not_stall_packet_reader() {
         let result = std::thread::spawn(|| {
             let _com = wasapi::Com::start().unwrap();
@@ -1837,17 +1834,14 @@ mod real_gaps {
             .max()
             .unwrap_or(0);
         println!(
-            "Schreiben maximal {:.3} ms; größter Paketabstand {largest_step_ms} ms; Lücken {:?}",
+            "writing at most {:.3} ms; largest packet step {largest_step_ms} ms; gaps {:?}",
             summary.timing.longest_write as f64 / 10_000.0,
             summary.timeline
         );
         assert!(stalled);
         assert!(summary.timing.longest_write >= 220_000_000);
         assert_eq!(summary.timeline.gap_frames, 0);
-        assert!(
-            largest_step_ms < 200,
-            "Pakete wurden nicht rechtzeitig abgeholt"
-        );
+        assert!(largest_step_ms < 200, "packets were not read in time");
     }
 
     #[test]
@@ -1910,19 +1904,19 @@ mod real_gaps {
             .filter(|p| p.2 != timeline::Flags::default())
             .map(|p| p.2)
             .collect();
-        println!("Pakete {}, Abstände in ms: {steps:?}", packets.len());
-        println!("Pakete mit Flags: {flagged:?}");
-        println!("Ergebnis: {summary:?}, Uhr {elapsed:.3} s");
-        let summary = summary.expect("Aufnahme");
+        println!("packets {}, steps in ms: {steps:?}", packets.len());
+        println!("packets with flags: {flagged:?}");
+        println!("result: {summary:?}, clock {elapsed:.3} s");
+        let summary = summary.expect("recording");
         let seconds = summary.frames as f64 / 48_000.0;
-        let capture_seconds = (stop_time.expect("Stoppzeit") - start) as f64 / 10_000_000.0;
+        let capture_seconds = (stop_time.expect("stop time") - start) as f64 / 10_000_000.0;
         println!(
-            "WAV {seconds:.3} s, Abweichung {:+.1} ms",
+            "WAV {seconds:.3} s, deviation {:+.1} ms",
             (seconds - capture_seconds) * 1000.0
         );
         assert!(
             (seconds - capture_seconds).abs() < 0.1,
-            "Zeitachse verkürzt oder verlängert"
+            "timeline shortened or lengthened"
         );
         // Each traffic jam gives a reported gap; together, at least half of the traffic jam
         // time (measured was slightly less than the traffic jam time).
@@ -1943,7 +1937,7 @@ mod real_gaps {
 
     /// Lost time per requested buffer time and traffic jam of the reader.
     #[test]
-    #[ignore = "Messung: verschiedene Pufferdauern mit absichtlich gestautem Leser"]
+    #[ignore = "Measurement: different buffer durations with a deliberately stalled reader"]
     fn buffer_duration_against_stalled_reader() {
         const STALLS: [u64; 6] = [20, 40, 80, 150, 300, 600];
         for requested_ms in [0, 20, 200, 500, 1000, 2000] {
@@ -1954,7 +1948,7 @@ mod real_gaps {
                     match wasapi::LoopbackSource::open_with_buffer(target, requested_ms * 10_000) {
                         Ok(inner) => inner,
                         Err(error) => {
-                            println!("{requested_ms} ms angefordert: {error}");
+                            println!("{requested_ms} ms requested: {error}");
                             return;
                         }
                     };
@@ -1996,7 +1990,7 @@ mod real_gaps {
                     .map(|gap| format!("{:.1}", gap.frames as f64 / 48.0))
                     .collect();
                 println!(
-                    "{requested_ms} ms angefordert, {buffer:?} Frames gemeldet: Stau {STALLS:?} ms, Lücken {} [{}] ms",
+                    "{requested_ms} ms requested, {buffer:?} frames reported: stall {STALLS:?} ms, gaps {} [{}] ms",
                     summary.timeline.gaps,
                     gaps.join(", ")
                 );

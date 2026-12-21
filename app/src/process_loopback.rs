@@ -5,6 +5,8 @@
 //! unreadable file) is removed and reported as an error. A passed recording remains under
 //! its temporary name until publication.
 
+#![allow(unsafe_code, reason = "WebView2 COM call for the browser process ID")]
+
 use std::{
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
@@ -124,20 +126,27 @@ fn complete_gap_list(summary: &Summary) -> Option<Vec<Gap>> {
     .then_some(gaps)
 }
 
-/// Removes a rejected recording and adds the result to the message.
-pub(crate) fn rejected(message: &str, wav: SealedWav) -> String {
+/// Removes a rejected recording, logs the reason built by `message` with the result in
+/// English and gives it in the current language.
+pub(crate) fn rejected<T: Into<String>>(message: impl Fn() -> T, wav: SealedWav) -> String {
     let path = wav.temp_path().to_path_buf();
-    match wav.discard() {
-        Ok(()) => trf!(
-            "{message}; die Datei wurde entfernt",
-            "{message}; the file was removed"
-        ),
-        Err(error) => trf!(
-            "{message}; die Teildatei {} konnte nicht entfernt werden: {error}",
-            "{message}; the partial file {} could not be removed: {error}",
-            path.display()
-        ),
-    }
+    let removed = wav.discard();
+    let text = || {
+        let message = message().into();
+        match &removed {
+            Ok(()) => trf!(
+                "{message}; die Datei wurde entfernt",
+                "{message}; the file was removed"
+            ),
+            Err(error) => trf!(
+                "{message}; die Teildatei {} konnte nicht entfernt werden: {error}",
+                "{message}; the partial file {} could not be removed: {error}",
+                path.display()
+            ),
+        }
+    };
+    app_log::info(app_log::Area::Recording, crate::i18n::in_english(text));
+    text()
 }
 
 fn milliseconds(ticks: u64) -> String {
@@ -184,7 +193,7 @@ fn conditions(summary: &Summary) -> String {
 fn timing_line(summary: &Summary) -> String {
     let timing = &summary.timing;
     format!(
-        "Zeitmessung der Aufnahme: längste Paketabholung {} ms (Warten höchstens {} ms, Paketlesen höchstens {} ms), {} Wartezeiten über {} ms, längste Zeit zwischen Abholungen {} ms, längstes Schreiben {} ms; {} Paketzeitstempel angepasst, höchstens {} Frames früher und {} Frames später",
+        "Capture timing: longest packet read {} ms (waiting at most {} ms, reading packets at most {} ms), {} waits over {} ms, longest time between reads {} ms, longest write {} ms; {} packet timestamps adjusted, at most {} frames earlier and {} frames later",
         milliseconds(timing.longest_read),
         milliseconds(timing.longest_wait),
         milliseconds(timing.longest_packet_read),
@@ -356,23 +365,30 @@ fn verify_wav(path: &Path, frames: u64) -> Result<bool, hound::Error> {
 /// Report with the reason for the refusal and the result of the removal.
 pub fn checked_summary(captured: Captured) -> Result<CaptureResult, String> {
     let Captured { summary, wav } = captured;
-    app_log::info(app_log::Area::Recording, conditions(&summary));
+    app_log::info(
+        app_log::Area::Recording,
+        crate::i18n::in_english(|| conditions(&summary)),
+    );
     app_log::info(app_log::Area::Recording, timing_line(&summary));
     if summary.reason != EndReason::Stopped {
         return Err(rejected(
-            tr!(
-                "Der Webplayer-Prozess wurde beendet; die Aufnahme ist unvollständig",
-                "The web player process ended; the recording is incomplete"
-            ),
+            || {
+                tr!(
+                    "Der Webplayer-Prozess wurde beendet; die Aufnahme ist unvollständig",
+                    "The web player process ended; the recording is incomplete"
+                )
+            },
             wav,
         ));
     }
     if summary.frames == 0 {
         return Err(rejected(
-            tr!(
-                "Die Prozessaufnahme enthält keine Audiodaten",
-                "The process recording contains no audio data"
-            ),
+            || {
+                tr!(
+                    "Die Prozessaufnahme enthält keine Audiodaten",
+                    "The process recording contains no audio data"
+                )
+            },
             wav,
         ));
     }
@@ -380,19 +396,23 @@ pub fn checked_summary(captured: Captured) -> Result<CaptureResult, String> {
         Ok(true) => {}
         Ok(false) => {
             return Err(rejected(
-                tr!(
-                    "Die Prozessaufnahme enthält nur Stille oder Quantisierungsrauschen",
-                    "The process recording contains only silence or quantisation noise"
-                ),
+                || {
+                    tr!(
+                        "Die Prozessaufnahme enthält nur Stille oder Quantisierungsrauschen",
+                        "The process recording contains only silence or quantisation noise"
+                    )
+                },
                 wav,
             ))
         }
         Err(error) => {
             return Err(rejected(
-                &trf!(
-                    "WAV-Datei konnte nicht bestätigt werden: {error}",
-                    "WAV file could not be confirmed: {error}"
-                ),
+                || {
+                    trf!(
+                        "WAV-Datei konnte nicht bestätigt werden: {error}",
+                        "WAV file could not be confirmed: {error}"
+                    )
+                },
                 wav,
             ))
         }
@@ -401,10 +421,12 @@ pub fn checked_summary(captured: Captured) -> Result<CaptureResult, String> {
         Ok(silences) => silences,
         Err(error) => {
             return Err(rejected(
-                &trf!(
-                    "Inhalt der Aufnahme konnte nicht geprüft werden: {error}",
-                    "Recording content could not be checked: {error}"
-                ),
+                || {
+                    trf!(
+                        "Inhalt der Aufnahme konnte nicht geprüft werden: {error}",
+                        "Recording content could not be checked: {error}"
+                    )
+                },
                 wav,
             ))
         }
@@ -487,7 +509,7 @@ impl ProcessRecording {
                         {
                             app_log::info(
                                 app_log::Area::Recording,
-                                format!("Prozessaufnahme: Startfehler nicht zugestellt: {error}"),
+                                format!("Process capture: start error not delivered: {error}"),
                             );
                         }
                         return;
@@ -524,7 +546,7 @@ impl ProcessRecording {
                     // With the result, the file is also omitted (`SealedWav`).
                     app_log::info(
                         app_log::Area::Recording,
-                        "Prozessaufnahme: Ergebnis nicht zugestellt, Aufnahme verworfen",
+                        "Process capture: result not delivered, recording discarded",
                     );
                 }
             })?;
@@ -569,7 +591,7 @@ impl Drop for ProcessRecording {
         if self.stop.send(()).is_err() {
             app_log::debug(
                 app_log::Area::Recording,
-                "Prozessaufnahme beim Verwerfen bereits beendet",
+                "Process capture already ended when dropped",
             );
         }
         let Some(worker) = self.worker.take() else {
@@ -582,14 +604,14 @@ impl Drop for ProcessRecording {
         if !worker.is_finished() {
             app_log::warn(
                 app_log::Area::Recording,
-                "Prozessaufnahme beim Verwerfen nicht rechtzeitig beendet; eine Teildatei (.part) kann verbleiben",
+                "Process capture did not end in time when dropped; a part file (.part) may remain",
             );
             return;
         }
         if worker.join().is_err() {
             app_log::warn(
                 app_log::Area::Recording,
-                "Prozessaufnahmearbeiter beim Verwerfen abgebrochen",
+                "Process capture worker aborted when dropped",
             );
         }
         // A result that has not yet been picked up is omitted here with its file.
@@ -645,7 +667,7 @@ mod tests {
     #[test]
     fn capture_errors_are_reported_without_any_file() {
         let message = checked_recording(Err(Error::WriterQueueFull { timing: None })).unwrap_err();
-        assert!(message.contains("Schreibpuffer"));
+        assert!(message.contains("write buffer"), "{message}");
     }
 
     #[test]
@@ -659,7 +681,7 @@ mod tests {
             .unwrap();
         match event {
             Event::Finished(result) => {
-                assert!(result.unwrap_err().contains("Zielprozess"));
+                assert!(result.unwrap_err().contains("target process"));
             }
             other => panic!("unexpected event: {other:?}"),
         }
@@ -692,22 +714,22 @@ mod tests {
         let destination = dir.path().join("capture.wav");
         let cases: Vec<(&str, Summary, Vec<i16>)> = vec![
             (
-                "unvollständig",
+                "incomplete",
                 Summary {
                     reason: EndReason::TargetExited,
                     ..valid(480)
                 },
                 signal(480),
             ),
-            ("keine Audiodaten", valid(0), Vec::new()),
-            ("Quantisierungsrauschen", valid(480), vec![1; 960]),
-            ("nicht bestätigt", valid(481), signal(480)),
+            ("no audio data", valid(0), Vec::new()),
+            ("quantisation noise", valid(480), vec![1; 960]),
+            ("confirmed", valid(481), signal(480)),
         ];
         for (expected, summary, samples) in cases {
             let wav = sealed(&destination, &samples);
             let message = checked_summary(Captured { summary, wav }).unwrap_err();
             assert!(message.contains(expected), "{message}");
-            assert!(message.contains("die Datei wurde entfernt"), "{message}");
+            assert!(message.contains("the file was removed"), "{message}");
             assert_eq!(
                 std::fs::read_dir(dir.path()).unwrap().count(),
                 0,
@@ -794,36 +816,29 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result.gaps_end, None);
-        assert_eq!(result.gap_list, None, "Lage der Discontinuities unbekannt");
-        let error = result.warning.expect("Unterbrechung muss sichtbar sein");
-        assert!(
-            error.contains("48000 Frames, 1 Lücken mit 480 eingefügten Frames, 2 Discontinuities")
+        assert_eq!(
+            result.gap_list, None,
+            "position of the discontinuities unknown"
         );
-        assert!(error.contains("Lücken zwischen WAV-Frame 1000 und 1480 (Ende exklusiv)"));
-        assert!(error.contains(
-            "12 Paketzeitstempel angepasst, maximal 42 Frames früher und 96 Frames später"
-        ));
-        assert!(error.contains(
-            "erste Lücke: Paket davor 480 Frames, Silent false, Spitzenwert 32768; Paket danach 240 Frames, Silent true, Spitzenwert 0"
-        ));
-        assert!(
-            error.contains("Paketabholung 600.000 ms, Zeit seit voriger Abholung maximal 20.000 ms und vorangehendes Schreiben in Verarbeitungsreihenfolge maximal 2.500 ms")
-        );
-        assert!(error.contains(
-            "Warten auf Ereignis maximal 300.000 ms, anschließendes Paketlesen maximal 0.500 ms"
-        ));
-        assert!(error.contains(
-            "einzelne Lücken: bei 0.020 s 10 ms; Warten vor diesen Abholungen: 300.000 ms"
-        ));
-        assert!(error.contains(
-            "Aufnahmebedingungen: Puffer 9600 Frames (200 ms), MMCSS „Pro Audio“ angemeldet (Aufgabe 1)"
-        ));
+        let error = result.warning.expect("the interruption must be visible");
+        for part in [
+            "48000 frames, 1 gaps with 480 inserted frames, 2 discontinuities",
+            "gaps between WAV frame 1000 and 1480 (end exclusive)",
+            "12 packet timestamps adjusted, at most 42 frames earlier and 96 frames later",
+            "first gap: packet before 480 frames, silent false, peak 32768; packet after 240 frames, silent true, peak 0",
+            "packet read 600.000 ms, time since previous read at most 20.000 ms and preceding write in processing order at most 2.500 ms",
+            "waiting for event at most 300.000 ms, following packet read at most 0.500 ms",
+            "single gaps: at 0.020 s 10 ms; waiting before these reads: 300.000 ms",
+            "Recording conditions: buffer 9600 frames (200 ms), MMCSS “Pro Audio” registered (task 1)",
+        ] {
+            assert!(error.contains(part), "{part}\n{error}");
+        }
     }
 
     #[test]
     fn silence_in_the_content_is_listed_unless_already_reported_as_gap() {
         let dir = tempfile::tempdir().unwrap();
-        let destination = dir.path().join("stille.wav");
+        let destination = dir.path().join("silence.wav");
         let mut samples = vec![1000; 48_000 * 2];
         samples[20_000..20_960].fill(0);
         samples[60_000..60_960].fill(0);
@@ -863,7 +878,7 @@ mod tests {
                 timeline,
                 ..valid(48_000)
             },
-            wav: sealed(&dir.path().join("viele.wav"), &samples),
+            wav: sealed(&dir.path().join("many.wav"), &samples),
         })
         .unwrap();
         assert_eq!(result.silences, Vec::<Gap>::new());
@@ -889,9 +904,9 @@ mod tests {
         };
         let line = timing_line(&summary);
         for part in [
-            "längste Paketabholung 281.000 ms (Warten höchstens 280.900 ms, Paketlesen höchstens 0.100 ms)",
-            "2 Wartezeiten über 70 ms",
-            "3 Paketzeitstempel angepasst, höchstens 0 Frames früher und 17 Frames später",
+            "longest packet read 281.000 ms (waiting at most 280.900 ms, reading packets at most 0.100 ms)",
+            "2 waits over 70 ms",
+            "3 packet timestamps adjusted, at most 0 frames earlier and 17 frames later",
         ] {
             assert!(line.contains(part), "{line}");
         }
@@ -908,7 +923,7 @@ mod tests {
         };
         assert_eq!(
             conditions(&summary),
-            "Aufnahmebedingungen: Puffergröße nicht bekannt, MMCSS „Pro Audio“ abgelehnt (HRESULT 0x80070005)"
+            "Recording conditions: buffer size unknown, MMCSS “Pro Audio” refused (HRESULT 0x80070005)"
         );
         assert_eq!(gap_details(&summary), "");
     }

@@ -91,7 +91,7 @@ mod tests {
 
     fn loaded() -> Fields {
         let mut fields = Fields::default();
-        fields.set(Field::Title, Some("Titel".into()));
+        fields.set(Field::Title, Some("Track".into()));
         // So a date can be in a Vorbis comment.
         fields.set(Field::Year, Some("2001-05-03".into()));
         fields

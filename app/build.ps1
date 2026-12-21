@@ -1,6 +1,6 @@
-# -OhnePruefung skips check.ps1 for quick local builds. Always run checks before distributing
+# -SkipChecks (also -OhnePruefung) skips check.ps1 for quick local builds. Always run checks before distributing
 # the executable.
-param([switch]$OhnePruefung)
+param([Alias('OhnePruefung')][switch]$SkipChecks)
 
 $ErrorActionPreference = 'Stop'
 $buildLock = $null
@@ -18,7 +18,7 @@ function Close-AppInstances {
     foreach ($process in $candidates) {
         $path = $process.Path
         if ([string]::IsNullOrEmpty($path)) {
-            throw "Pfad von Prozess $($process.Id) kann nicht geprueft werden; Build abgebrochen."
+            throw "Path of process $($process.Id) cannot be checked; build cancelled."
         }
         $fullPath = [System.IO.Path]::GetFullPath($path)
         $isVersioned = [string]::Equals(
@@ -30,12 +30,12 @@ function Close-AppInstances {
             -not [string]::Equals($fullPath, $releaseExe, [System.StringComparison]::OrdinalIgnoreCase)) {
             continue
         }
-        Write-Host "Schliesse App-Prozess $($process.Id) ..."
+        Write-Host "Closing app process $($process.Id) ..."
         $deadline = [DateTime]::UtcNow.AddSeconds(30)
         while (-not $process.HasExited -and [DateTime]::UtcNow -lt $deadline) {
             if (-not $process.CloseMainWindow()) {
                 if (-not $process.HasExited) {
-                    throw "App-Prozess $($process.Id) hat kein schliessbares Hauptfenster; Build abgebrochen."
+                    throw "App process $($process.Id) has no main window that can be closed; build cancelled."
                 }
                 break
             }
@@ -45,14 +45,14 @@ function Close-AppInstances {
             $process.Refresh()
         }
         if (-not $process.HasExited) {
-            throw "App-Prozess $($process.Id) wurde nicht rechtzeitig geschlossen; Build abgebrochen."
+            throw "App process $($process.Id) did not close in time; build cancelled."
         }
     }
 }
 
 try {
     if (-not (Get-Command cargo -CommandType Application -ErrorAction SilentlyContinue)) {
-        throw 'Cargo wurde nicht gefunden. Installiere Rust und stelle sicher, dass cargo im PATH liegt.'
+        throw 'Cargo was not found. Install Rust and make sure that cargo is in PATH.'
     }
 
     $manifestPath = Join-Path $PSScriptRoot 'Cargo.toml'
@@ -79,24 +79,24 @@ try {
     $newPatch = $patch
     # $HoldPackageVersion is available in build-version.ps1.
     if ($HoldPackageVersion) {
-        Write-Host "Version bleibt $prefix.$patch bis nach dem Release; der Bau ersetzt dessen Build-Datei."
+        Write-Host "Version stays $prefix.$patch until after the release; the build replaces its build file."
     } else {
         if ($null -ne $highest) {
             $newPatch = [Math]::Min($highest + 1, $maxPatch)
         }
         if ($highest -eq $maxPatch) {
-            Write-Host "Obergrenze $prefix.$maxPatch erreicht; der Bau ersetzt diese Build-Datei bis zum naechsten Release."
+            Write-Host "Upper limit $prefix.$maxPatch reached; the build replaces this build file until the next release."
         }
     }
     $newVersion = "$prefix.$newPatch"
     $outputPath = Join-Path $outputDir "openAudioLibrary-v$newVersion.exe"
 
-    if ($OhnePruefung) {
-        Write-Host 'Codepruefung uebersprungen (-OhnePruefung); die EXE ist ungeprueft.'
+    if ($SkipChecks) {
+        Write-Host 'Code check skipped (-SkipChecks); the EXE is unchecked.'
     } else {
         & powershell.exe -NoProfile -File (Join-Path $PSScriptRoot 'check.ps1')
         if ($LASTEXITCODE -ne 0) {
-            throw 'Codepruefung fehlgeschlagen; Build und Versionsvergabe abgebrochen.'
+            throw 'Code check failed; build and version assignment cancelled.'
         }
     }
 
@@ -104,13 +104,13 @@ try {
     try {
         Close-AppInstances -AppRoot $PSScriptRoot
     } finally {
-        Write-Host ('App-Instanzen schliessen: {0:N2} s' -f $closeTime.Elapsed.TotalSeconds)
+        Write-Host ('Closing app instances: {0:N2} s' -f $closeTime.Elapsed.TotalSeconds)
     }
 
     if (Test-Path -LiteralPath $outputPath) {
         Remove-Item -LiteralPath $outputPath
     }
-    Write-Host "Baue Version $newVersion (Cargo.toml: $prefix.$patch) ..."
+    Write-Host "Building version $newVersion (Cargo.toml: $prefix.$patch) ..."
 
     # Incremental compilation of the app alone cuts local release builds after small changes
     # from about 20 seconds to a few seconds.
@@ -122,14 +122,14 @@ try {
         $env:OPEN_AUDIO_LIBRARY_VERSION = $previousVersion
     }
     if ($LASTEXITCODE -ne 0) {
-        throw "Release-Bau fehlgeschlagen."
+        throw "Release build failed."
     }
 } catch {
-    [Console]::Error.WriteLine("Build-Fehler: $($_.Exception.Message)")
+    [Console]::Error.WriteLine("Build error: $($_.Exception.Message)")
     exit 1
 } finally {
     if ($null -ne $buildLock) {
         $buildLock.Dispose()
     }
-    Write-Host ('Build gesamt: {0:N2} s' -f $buildTime.Elapsed.TotalSeconds)
+    Write-Host ('Build in total: {0:N2} s' -f $buildTime.Elapsed.TotalSeconds)
 }

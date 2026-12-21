@@ -6,6 +6,7 @@
 //! FLAC file over and over for the whole recording. Both recordings must be
 //! free of gaps and dropouts.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -37,7 +38,7 @@ const VOLUME: f32 = 0.01;
 /// The first pass starts the render stream and the capture, the second one
 /// is the one measured (the same way as the player's own runtime test).
 #[test]
-#[ignore = "wird nur von anderen Tests als Hilfsprozess gestartet"]
+#[ignore = "only started by other tests as a helper process"]
 fn helper_tone() {
     let Some(file) = std::env::var_os("OAL_TONE_FILE") else {
         return;
@@ -119,13 +120,13 @@ fn record(tone: &Path, big: Option<&Path>, out: &Path) -> Round {
                 let loaded = super::load(&big).unwrap();
                 let mut edited = loaded.fields.clone();
                 let count = saves.load(Ordering::Relaxed);
-                edited.title = Some(format!("Speichertest {count}"));
+                edited.title = Some(format!("save test {count}"));
                 super::save(&loaded, &edited).unwrap();
                 saves.fetch_add(1, Ordering::Relaxed);
             }
         })
     });
-    helper.stdin.take().unwrap().write_all(b"los\n").unwrap();
+    helper.stdin.take().unwrap().write_all(b"go\n").unwrap();
     let output = helper.wait_with_output().unwrap();
     std::thread::sleep(Duration::from_millis(300));
     stop.store(true, Ordering::Relaxed);
@@ -203,13 +204,13 @@ fn record(tone: &Path, big: Option<&Path>, out: &Path) -> Round {
 /// Records the tone twice: once alone and once while the tag editor saves
 /// a large FLAC file again and again.
 #[test]
-#[ignore = "Windows-Laufzeittest: spielt einen Ton sehr leise (etwa -46 dBFS) über den Standardausgang, braucht ffmpeg"]
+#[ignore = "Windows runtime test: plays a tone very quietly (about -46 dBFS) on the default output, needs ffmpeg"]
 fn saving_tags_does_not_disturb_a_recording() {
     let dir = tempfile::tempdir().unwrap();
-    let tone = dir.path().join("ton.wav");
+    let tone = dir.path().join("tone.wav");
     write_tone(&tone);
     // Five minutes of noise, about the size of a long song in FLAC.
-    let big = dir.path().join("gross.flac");
+    let big = dir.path().join("large.flac");
     let status = Command::new("ffmpeg")
         .args([
             "-v",
@@ -223,17 +224,17 @@ fn saving_tags_does_not_disturb_a_recording() {
         ])
         .arg(&big)
         .status()
-        .expect("ffmpeg muss installiert sein");
+        .expect("ffmpeg must be installed");
     assert!(status.success());
     println!(
-        "Große Datei: {:.1} MB",
+        "large file: {:.1} MB",
         std::fs::metadata(&big).unwrap().len() as f64 / 1_000_000.0
     );
 
-    let alone = record(&tone, None, &dir.path().join("allein.wav"));
-    println!("Ohne Speichern: {alone:?}");
-    let saving = record(&tone, Some(&big), &dir.path().join("speichern.wav"));
-    println!("Mit Speichern:  {saving:?}");
+    let alone = record(&tone, None, &dir.path().join("alone.wav"));
+    println!("without saving: {alone:?}");
+    let saving = record(&tone, Some(&big), &dir.path().join("saving.wav"));
+    println!("with saving:    {saving:?}");
 
     // The span above a third of the peak, counted the same way in the file:
     // a sine starting at zero is quiet for a few samples at both ends.
@@ -244,13 +245,13 @@ fn saving_tags_does_not_disturb_a_recording() {
     let frames = source.iter().rposition(|&loud| loud).unwrap()
         - source.iter().position(|&loud| loud).unwrap()
         + 1;
-    println!("Quelle: {frames} Frames über der Schwelle");
-    assert!(saving.saves >= 3, "zu wenige Speichervorgänge: {saving:?}");
+    println!("source: {frames} frames above the threshold");
+    assert!(saving.saves >= 3, "too few saves: {saving:?}");
     for round in [&alone, &saving] {
         assert_eq!(round.gaps_in_pass, 0, "{round:?}");
         assert_eq!(round.discontinuities, 0, "{round:?}");
-        assert!(round.longest_quiet < 48, "Aussetzer: {round:?}");
-        assert!(round.sounding.abs_diff(frames) <= 2, "Länge: {round:?}");
+        assert!(round.longest_quiet < 48, "dropout: {round:?}");
+        assert!(round.sounding.abs_diff(frames) <= 2, "length: {round:?}");
         // From 70 ms the capture thread would count as late (LATE_WAIT).
         assert!(round.longest_read_ms < 70.0, "{round:?}");
     }

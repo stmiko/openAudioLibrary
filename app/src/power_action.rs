@@ -4,6 +4,8 @@
 //! available, says `IsPwrHibernateAllowed` (both powrprof.dll). It is shut down with
 //! `shutdown.exe /s /t 0` from the system folder.
 
+#![allow(unsafe_code, reason = "Windows power management calls")]
+
 use crate::tr;
 use std::path::PathBuf;
 
@@ -40,11 +42,16 @@ pub fn hibernate_available() -> bool {
 }
 
 fn shutdown_program() -> Result<PathBuf, String> {
-    let root =
-        std::env::var_os("SystemRoot").ok_or_else(|| "SystemRoot ist nicht gesetzt".to_owned())?;
+    let root = std::env::var_os("SystemRoot").ok_or_else(|| {
+        crate::tr!("SystemRoot ist nicht gesetzt", "SystemRoot is not set").to_owned()
+    })?;
     let root = PathBuf::from(root);
     if !root.is_absolute() {
-        return Err("SystemRoot ist kein absoluter Pfad".into());
+        return Err(crate::tr!(
+            "SystemRoot ist kein absoluter Pfad",
+            "SystemRoot is not an absolute path"
+        )
+        .into());
     }
     Ok(root.join("System32").join("shutdown.exe"))
 }
@@ -70,17 +77,30 @@ pub fn perform(action: AfterRun) -> Result<(), String> {
                 )
             }
             .ok()
-            .map_err(|error| format!("Ruhezustand nicht möglich: {error}"))
+            .map_err(|error| {
+                crate::trf!(
+                    "Ruhezustand nicht möglich: {error}",
+                    "Hibernation not possible: {error}"
+                )
+            })
         }
         AfterRun::Shutdown => {
             let status = std::process::Command::new(shutdown_program()?)
                 .args(["/s", "/t", "0"])
                 .status()
-                .map_err(|error| format!("shutdown.exe nicht gestartet: {error}"))?;
+                .map_err(|error| {
+                    crate::trf!(
+                        "shutdown.exe nicht gestartet: {error}",
+                        "shutdown.exe not started: {error}"
+                    )
+                })?;
             if status.success() {
                 Ok(())
             } else {
-                Err(format!("shutdown.exe meldet {status}"))
+                Err(crate::trf!(
+                    "shutdown.exe meldet {status}",
+                    "shutdown.exe reports {status}"
+                ))
             }
         }
     }
@@ -96,7 +116,7 @@ thread_local! {
 #[cfg(test)]
 #[expect(
     clippy::unnecessary_wraps,
-    reason = "Testfassung mit derselben Signatur wie die Windows-Fassung"
+    reason = "Test version with the same signature as the Windows version"
 )]
 pub fn perform(action: AfterRun) -> Result<(), String> {
     PERFORMED.with(|performed| performed.borrow_mut().push(action));

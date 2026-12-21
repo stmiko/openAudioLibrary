@@ -1,6 +1,8 @@
 //! Activation and reading of the process loopback according to Microsoft's
 //! `ApplicationLoopback` procedure.
 
+#![allow(unsafe_code, reason = "WASAPI process loopback and COM calls")]
+
 use windows::core::{implement, w, ComObject, IUnknown, Interface, HRESULT};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
@@ -32,7 +34,7 @@ use crate::tr;
 /// the field is `u16`.
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "WAVE_FORMAT_PCM ist 1 (mmreg.h)"
+    reason = "WAVE_FORMAT_PCM is 1 (mmreg.h)"
 )]
 const PCM_FORMAT_TAG: u16 = WAVE_FORMAT_PCM as u16;
 
@@ -108,7 +110,7 @@ impl Drop for Event {
         if let Err(e) = unsafe { CloseHandle(self.0) } {
             crate::app_log::info(
                 crate::app_log::Area::Recording,
-                format!("Ereignis-Handle der Aufnahme nicht geschlossen: {e}"),
+                format!("Event handle of the capture not closed: {e}"),
             );
         }
     }
@@ -172,7 +174,7 @@ impl Completion {
         });
         let inner = completion
             .get_mut()
-            .ok_or_else(|| Error::Capture("Callback-Referenz", windows::core::Error::empty()))?;
+            .ok_or_else(|| Error::Capture("callback reference", windows::core::Error::empty()))?;
         inner.variant.data = std::ptr::addr_of!(inner.params).cast();
         Ok(completion)
     }
@@ -477,7 +479,7 @@ impl Drop for LoopbackSource {
         if let Err(e) = unsafe { self.client.Stop() } {
             crate::app_log::info(
                 crate::app_log::Area::Recording,
-                format!("IAudioClient::Stop fehlgeschlagen: {e}"),
+                format!("IAudioClient::Stop failed: {e}"),
             );
         }
     }
@@ -490,7 +492,7 @@ impl Drop for LoopbackSource {
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
     clippy::items_after_statements,
-    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+    reason = "Test signals and measurements with value ranges fixed in the tests; helpers stay next to their use"
 )]
 mod tests {
     use super::*;
@@ -531,7 +533,7 @@ mod tests {
         // SAFETY: The pointer still refers to the original parameter field.
         #[expect(
             clippy::cast_ptr_alignment,
-            reason = "Der Zeiger stammt aus einer Referenz auf AUDIOCLIENT_ACTIVATION_PARAMS"
+            reason = "The pointer comes from a reference to AUDIOCLIENT_ACTIVATION_PARAMS"
         )]
         let params = unsafe { &*variant.data.cast::<AUDIOCLIENT_ACTIVATION_PARAMS>() };
         assert_eq!(

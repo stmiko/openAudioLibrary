@@ -14,7 +14,7 @@ function Write-CheckDuration($Label) {
 try {
     foreach ($tool in @('cargo', 'node', 'cargo-audit', 'cargo-deny')) {
         if (-not (Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue)) {
-            throw "$tool wurde nicht gefunden. Bitte installieren und zum PATH hinzufuegen."
+            throw "$tool was not found. Please install it and add it to PATH."
         }
     }
 
@@ -30,41 +30,41 @@ try {
         }
     }
 
-    Write-Host 'Pruefe PowerShell-Syntax ...'
+    Write-Host 'Checking PowerShell syntax ...'
     $stepTime.Restart()
     foreach ($file in $files | Where-Object { $_.Extension -eq '.ps1' }) {
         $tokens = $null
         $errors = $null
         [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors) | Out-Null
         if ($errors.Count -gt 0) {
-            throw "PowerShell-Syntaxfehler in $($file.FullName): $($errors -join '; ')"
+            throw "PowerShell syntax error in $($file.FullName): $($errors -join '; ')"
         }
     }
 
-    Write-CheckDuration 'PowerShell-Syntax'
-    Write-Host 'Pruefe JavaScript-Syntax ...'
+    Write-CheckDuration 'PowerShell syntax'
+    Write-Host 'Checking JavaScript syntax ...'
     $stepTime.Restart()
     foreach ($file in $files | Where-Object { $_.Extension -in @('.js', '.mjs', '.cjs') }) {
         & node --check $file.FullName
         if ($LASTEXITCODE -ne 0) {
-            throw "JavaScript-Syntaxpruefung fehlgeschlagen: $($file.FullName)"
+            throw "JavaScript syntax check failed: $($file.FullName)"
         }
     }
 
-    Write-CheckDuration 'JavaScript-Syntax'
-    Write-Host 'Pruefe Rust-Formatierung ...'
+    Write-CheckDuration 'JavaScript syntax'
+    Write-Host 'Checking Rust formatting ...'
     $stepTime.Restart()
     & cargo fmt --manifest-path $manifest --check
-    if ($LASTEXITCODE -ne 0) { throw 'Rust-Formatierungspruefung fehlgeschlagen.' }
-    Write-CheckDuration 'Rust-Formatierung'
+    if ($LASTEXITCODE -ne 0) { throw 'Rust formatting check failed.' }
+    Write-CheckDuration 'Rust formatting'
 
-    Write-Host 'Pruefe Rust-Code mit Clippy ...'
+    Write-Host 'Checking Rust code with Clippy ...'
     $stepTime.Restart()
     & cargo clippy --manifest-path $manifest --locked --all-targets -- -D warnings
-    if ($LASTEXITCODE -ne 0) { throw 'Clippy-Pruefung fehlgeschlagen.' }
+    if ($LASTEXITCODE -ne 0) { throw 'Clippy check failed.' }
     Write-CheckDuration 'Clippy'
 
-    Write-Host 'Fuehre Rust-Tests aus ...'
+    Write-Host 'Running Rust tests ...'
     $stepTime.Restart()
     $previousRustFlags = $env:RUSTFLAGS
     try {
@@ -73,22 +73,22 @@ try {
     } finally {
         $env:RUSTFLAGS = $previousRustFlags
     }
-    if ($LASTEXITCODE -ne 0) { throw 'Rust-Tests fehlgeschlagen.' }
-    Write-CheckDuration 'Rust-Tests'
+    if ($LASTEXITCODE -ne 0) { throw 'Rust tests failed.' }
+    Write-CheckDuration 'Rust tests'
 
-    Write-Host 'Fuehre JavaScript-Tests aus ...'
+    Write-Host 'Running JavaScript tests ...'
     $stepTime.Restart()
     $testDir = Join-Path $PSScriptRoot 'tests'
     if (Test-Path -LiteralPath $testDir -PathType Container) {
         foreach ($file in Get-ChildItem -LiteralPath $testDir -File -Recurse | Where-Object { $_.Name -match '\.test\.(js|mjs|cjs)$' }) {
             & node $file.FullName
             if ($LASTEXITCODE -ne 0) {
-                throw "JavaScript-Test fehlgeschlagen: $($file.FullName)"
+                throw "JavaScript test failed: $($file.FullName)"
             }
         }
     }
 
-    Write-CheckDuration 'JavaScript-Tests'
+    Write-CheckDuration 'JavaScript tests'
 
     # These reviewed advisories do not affect Windows builds. Explain each exception
     # separately so new advisories remain visible.
@@ -109,7 +109,7 @@ try {
     # dependencies.
     $auditArgs = @('audit', '--file', (Join-Path $PSScriptRoot 'Cargo.lock'))
     foreach ($id in $auditIgnore) { $auditArgs += @('--ignore', $id) }
-    Write-Host 'Pruefe Abhaengigkeiten auf Sicherheitsmeldungen (cargo audit) ...'
+    Write-Host 'Checking dependencies for security advisories (cargo audit) ...'
     $stepTime.Restart()
     # cargo-audit 0.23.0 only prints a failed yank check ("couldn't check if the package is
     # yanked", src/auditor.rs, check_for_yanked_crates) and keeps exit code 0, so the output
@@ -119,25 +119,25 @@ try {
     $auditExit = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     $auditOutput | ForEach-Object { Write-Host $_ }
-    if ($auditExit -ne 0) { throw 'cargo audit meldet Sicherheitsluecken.' }
+    if ($auditExit -ne 0) { throw 'cargo audit reports vulnerabilities.' }
     if ($auditOutput | Where-Object { "$_" -match "couldn't check if the package is yanked" }) {
-        throw 'cargo audit unvollstaendig: Die Pruefung auf zurueckgezogene Versionen (yanked) ist fehlgeschlagen, meist wegen des Netzwerks. Bitte spaeter erneut ausfuehren.'
+        throw 'cargo audit incomplete: the check for yanked versions failed, usually because of the network. Please run it again later.'
     }
     Write-CheckDuration 'cargo audit'
 
-    Write-Host 'Pruefe Lizenzen, Herkunft und Pflegezustand (cargo deny) ...'
+    Write-Host 'Checking licences, sources and maintenance status (cargo deny) ...'
     $stepTime.Restart()
     & cargo deny --manifest-path $manifest check
-    if ($LASTEXITCODE -ne 0) { throw 'cargo deny check fehlgeschlagen.' }
+    if ($LASTEXITCODE -ne 0) { throw 'cargo deny check failed.' }
     Write-CheckDuration 'cargo deny'
 
-    Write-Host 'Codepruefungen erfolgreich abgeschlossen.'
+    Write-Host 'Code checks completed successfully.'
 } catch {
-    [Console]::Error.WriteLine("Codepruefung fehlgeschlagen: $($_.Exception.Message)")
+    [Console]::Error.WriteLine("Code check failed: $($_.Exception.Message)")
     exit 1
 } finally {
     if ($stepTime.IsRunning) {
-        Write-CheckDuration 'Abgebrochene Pruefung'
+        Write-CheckDuration 'Aborted check'
     }
-    Write-Host ('Codepruefungen gesamt: {0:N2} s' -f $checksTime.Elapsed.TotalSeconds)
+    Write-Host ('Code checks in total: {0:N2} s' -f $checksTime.Elapsed.TotalSeconds)
 }

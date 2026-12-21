@@ -7,6 +7,8 @@
 //! Before muting, the previous state with the device ID is stored in a file. This allows the
 //! app to restore it after a crash on the next launch.
 
+#![allow(unsafe_code, reason = "Core Audio calls to mute the output device")]
+
 use std::{
     io,
     path::{Path, PathBuf},
@@ -186,23 +188,44 @@ fn restore(saved: &Saved, file: &Path) -> Result<(), String> {
         // call.
         unsafe {
             let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                    .map_err(|error| format!("Audiogeräte nicht erreichbar: {error}"))?;
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|error| {
+                    crate::trf!(
+                        "Audiogeräte nicht erreichbar: {error}",
+                        "Audio devices not reachable: {error}"
+                    )
+                })?;
             let device = enumerator
                 .GetDevice(&HSTRING::from(saved.device.as_str()))
-                .map_err(|error| format!("Ausgabegerät nicht gefunden: {error}"))?;
-            let volume: IAudioEndpointVolume = device
-                .Activate(CLSCTX_ALL, None)
-                .map_err(|error| format!("Lautstärke des Geräts nicht erreichbar: {error}"))?;
+                .map_err(|error| {
+                    crate::trf!(
+                        "Ausgabegerät nicht gefunden: {error}",
+                        "Output device not found: {error}"
+                    )
+                })?;
+            let volume: IAudioEndpointVolume =
+                device.Activate(CLSCTX_ALL, None).map_err(|error| {
+                    crate::trf!(
+                        "Lautstärke des Geräts nicht erreichbar: {error}",
+                        "Device volume not reachable: {error}"
+                    )
+                })?;
             volume
                 .SetMute(saved.was_muted, std::ptr::null())
-                .map_err(|error| format!("Stummschaltung nicht aufgehoben: {error}"))
+                .map_err(|error| {
+                    crate::trf!(
+                        "Stummschaltung nicht aufgehoben: {error}",
+                        "Muting not lifted: {error}"
+                    )
+                })
         }
     })?;
     match std::fs::remove_file(file) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("Gerätezustand nicht gelöscht: {error}")),
+        Err(error) => Err(crate::trf!(
+            "Gerätezustand nicht gelöscht: {error}",
+            "Device state not deleted: {error}"
+        )),
     }
 }
 
@@ -215,11 +238,20 @@ unsafe fn default_device() -> Result<IMMDevice, String> {
     // SAFETY: COM is initialized under the contract of this function.
     unsafe {
         let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                .map_err(|error| format!("Audiogeräte nicht erreichbar: {error}"))?;
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|error| {
+                crate::trf!(
+                    "Audiogeräte nicht erreichbar: {error}",
+                    "Audio devices not reachable: {error}"
+                )
+            })?;
         enumerator
             .GetDefaultAudioEndpoint(eRender, eConsole)
-            .map_err(|error| format!("Kein Standard-Ausgabegerät: {error}"))
+            .map_err(|error| {
+                crate::trf!(
+                    "Kein Standard-Ausgabegerät: {error}",
+                    "No default output device: {error}"
+                )
+            })
     }
 }
 
@@ -232,14 +264,17 @@ unsafe fn device_id(device: &IMMDevice) -> Result<String, String> {
     // SAFETY: COM is initialized under the contract of this function. `GetId` delivers a
     // null-terminated string that is released exactly once after reading.
     let text = unsafe {
-        let id: PWSTR = device
-            .GetId()
-            .map_err(|error| format!("Geräte-ID nicht lesbar: {error}"))?;
+        let id: PWSTR = device.GetId().map_err(|error| {
+            crate::trf!(
+                "Geräte-ID nicht lesbar: {error}",
+                "Device ID not readable: {error}"
+            )
+        })?;
         let text = id.to_string();
         CoTaskMemFree(Some(id.0.cast()));
         text
     };
-    text.map_err(|error| format!("Geräte-ID ungültig: {error}"))
+    text.map_err(|error| crate::trf!("Geräte-ID ungültig: {error}", "Device ID invalid: {error}"))
 }
 
 /// Run `action` on its own thread with its own COM initialization to keep the UI thread
@@ -259,9 +294,14 @@ fn on_com_thread<T: Send + 'static>(
             }
             result
         })
-        .map_err(|error| format!("Hilfsthread nicht gestartet: {error}"))?
+        .map_err(|error| {
+            crate::trf!(
+                "Hilfsthread nicht gestartet: {error}",
+                "Helper thread not started: {error}"
+            )
+        })?
         .join()
-        .map_err(|_| "Hilfsthread abgestürzt".to_owned())?
+        .map_err(|_| crate::tr!("Hilfsthread abgestürzt", "Helper thread crashed").to_owned())?
 }
 
 #[cfg(test)]
@@ -296,14 +336,14 @@ mod tests {
     fn broken_file_is_reported_and_kept() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(FILE);
-        std::fs::write(&file, "kaputt").unwrap();
+        std::fs::write(&file, "broken").unwrap();
         assert!(restore_pending(&file).is_err());
         assert!(file.exists());
     }
 
     /// Switches the real default output device briefly muted.
     #[test]
-    #[ignore = "schaltet das Ausgabegerät kurz stumm"]
+    #[ignore = "briefly mutes the output device"]
     fn engage_release_and_crash_recovery_on_the_real_device() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(FILE);
@@ -318,15 +358,15 @@ mod tests {
         assert!(file.exists());
         assert_eq!(restore_pending(&file), Ok(true));
         assert!(!file.exists());
-        println!("vorher stumm: {}", saved.was_muted);
+        println!("muted before: {}", saved.was_muted);
     }
 
     #[test]
     fn engage_refuses_while_an_old_state_is_pending() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(FILE);
-        std::fs::write(&file, "0\nGerät").unwrap();
+        std::fs::write(&file, "0\nDevice").unwrap();
         assert!(engage(&file).is_err());
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "0\nGerät");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "0\nDevice");
     }
 }

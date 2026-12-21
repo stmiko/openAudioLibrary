@@ -56,10 +56,9 @@ pub fn claim(path: &Path) -> Claim {
 
 /// Shows that the app is already running. The message appears in front of the main window,
 /// therefore as a Windows message window.
-#[cfg(target_os = "windows")]
 #[allow(
     unsafe_code,
-    reason = "MessageBoxW ist nur über die Win32-API erreichbar"
+    reason = "MessageBoxW is only reachable through the Win32 API"
 )]
 pub fn show_already_running() {
     use windows::core::w;
@@ -99,10 +98,10 @@ mod tests {
     #[test]
     fn missing_folder_lets_the_app_start_with_a_reason() {
         let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join("fehlt").join("instance.lock");
+        let path = folder.path().join("missing").join("instance.lock");
         match claim(&path) {
-            Claim::Unavailable(reason) => assert!(reason.contains("geöffnet"), "{reason}"),
-            other => panic!("Unavailable erwartet, erhalten: {other:?}"),
+            Claim::Unavailable(reason) => assert!(reason.contains("opened"), "{reason}"),
+            other => panic!("Unavailable expected, got: {other:?}"),
         }
     }
 }

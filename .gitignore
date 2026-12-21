@@ -9,7 +9,6 @@
 !/git_deploy.sh
 !/git_deploy.cmd
 !/app/
-!/tools/
 
 # Build outputs and local storage
 /app/target/
@@ -17,8 +16,6 @@
 /app/dist/
 /app/shots/
 /app/app/
-/tools/*.exe
-/tools/*/target/
 
 # Recordings, logs, debug symbols, access data
 *.wav

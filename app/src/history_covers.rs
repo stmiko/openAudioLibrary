@@ -36,7 +36,7 @@ impl HistoryCovers {
                 if requests.send(path.to_owned()).is_err() {
                     app_log::info(
                         app_log::Area::History,
-                        "Cover im Verlauf: Lesethread unerwartet beendet",
+                        "History covers: reading thread ended unexpectedly",
                     );
                     self.worker = None;
                 }
@@ -84,7 +84,7 @@ fn start_worker(ctx: &egui::Context) -> Option<(Sender<PathBuf>, Receiver<Loaded
         Err(error) => {
             app_log::info(
                 app_log::Area::History,
-                format!("Cover im Verlauf nicht gelesen: {error}"),
+                format!("History covers not read: {error}"),
             );
             None
         }
@@ -133,7 +133,7 @@ mod tests {
         audio_tags::append_to_wav(
             path,
             &audio_tags::Tags {
-                title: Some("Titel".into()),
+                title: Some("Track".into()),
                 cover,
                 ..Default::default()
             },
@@ -151,17 +151,17 @@ mod tests {
                 image::ImageFormat::Jpeg,
             )
             .unwrap();
-        let with = dir.path().join("mit.wav");
-        let without = dir.path().join("ohne.wav");
-        let broken = dir.path().join("defekt.wav");
+        let with = dir.path().join("with.wav");
+        let without = dir.path().join("without.wav");
+        let broken = dir.path().join("broken.wav");
         let image = dir.path().join("B0A.jpg");
         assert!(read(&image).is_none());
         std::fs::write(&image, &jpeg).unwrap();
         assert_eq!(read(&image).unwrap().resolution(), [128, 96]);
         wav_with_cover(&with, Some(jpeg));
         wav_with_cover(&without, None);
-        std::fs::write(&broken, b"keine WAV").unwrap();
-        let gone = dir.path().join("fehlt.flac");
+        std::fs::write(&broken, b"no WAV").unwrap();
+        let gone = dir.path().join("missing.flac");
 
         // Reduced, with obtained aspect ratio.
         assert_eq!(read(&with).unwrap().resolution(), [128, 96]);
@@ -172,7 +172,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut covers = HistoryCovers::default();
         for path in [&gone, &broken, &without, &with] {
-            assert!(covers.get(&ctx, path).is_none(), "erst angefordert");
+            assert!(covers.get(&ctx, path).is_none(), "only requested");
         }
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while covers.get(&ctx, &with).is_none() && std::time::Instant::now() < until {
@@ -185,6 +185,6 @@ mod tests {
             assert!(covers.get(&ctx, path).is_none());
         }
         covers.refresh(&with);
-        assert!(covers.get(&ctx, &with).is_none(), "neu angefordert");
+        assert!(covers.get(&ctx, &with).is_none(), "requested again");
     }
 }

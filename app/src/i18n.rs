@@ -5,9 +5,11 @@
 //! which also saves it. Without a saved choice the Windows display language decides: German
 //! if its primary language is German, English otherwise.
 //!
-//! The log keeps German texts for messages that are only written there; a message that is
-//! shown on screen is logged in the language it was shown in.
+//! The log and the recording reports are always English. A message that is shown on screen
+//! as well is built twice: in English for the log through [`in_english`] or [`logged!`], and
+//! in the current language for the screen.
 
+use std::cell::Cell;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -35,8 +37,8 @@ impl Language {
         }
     }
 
-    /// Value stored in the settings file.
-    const fn code(self) -> &'static str {
+    /// Value stored in the settings file and passed to the web player script.
+    pub(crate) const fn code(self) -> &'static str {
         match self {
             Self::German => "de",
             Self::English => "en",
@@ -57,11 +59,11 @@ const SETTING_FILE: &str = "language.txt";
 #[cfg(not(test))]
 static CURRENT: AtomicU8 = AtomicU8::new(0);
 
-// Tests run in parallel threads; each thread has its own language, German by default, so a
-// test that switches to English cannot change the texts another test expects.
+// Tests run in parallel threads; each thread has its own language, English by default, so a
+// test that switches to German cannot change the texts another test expects.
 #[cfg(test)]
 thread_local! {
-    static CURRENT: AtomicU8 = const { AtomicU8::new(0) };
+    static CURRENT: AtomicU8 = const { AtomicU8::new(1) };
 }
 
 #[cfg(not(test))]
@@ -109,17 +111,48 @@ pub fn webplayer_script() -> String {
     )
 }
 
-/// `true` while English is chosen; used by [`tr!`](crate::tr) and [`trf!`](crate::trf).
+thread_local! {
+    /// Set while [`in_english`] runs on this thread.
+    static FOR_LOG: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `build` with English texts on the calling thread, for messages that go to the log.
+/// The chosen language, file names and other threads are not affected.
+pub fn in_english<T>(build: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FOR_LOG.with(|for_log| for_log.set(self.0));
+        }
+    }
+    let _restore = Restore(FOR_LOG.with(|for_log| for_log.replace(true)));
+    build()
+}
+
+/// `true` while English is chosen or [`in_english`] runs; used by [`tr!`](crate::tr) and
+/// [`trf!`](crate::trf).
 pub fn is_english() -> bool {
-    current() == Language::English
+    FOR_LOG.with(Cell::get) || current() == Language::English
 }
 
 /// The German or the English text, depending on the current language.
 pub fn pick<'a>(german: &'a str, english: &'a str) -> &'a str {
-    match current() {
-        Language::German => german,
-        Language::English => english,
+    if is_english() {
+        english
+    } else {
+        german
     }
+}
+
+/// Logs a message in English and gives it in the current language for the screen:
+/// `logged!(info, Area::Tasks, "{n} Titel", "{n} tracks")` takes the same templates and
+/// arguments as [`trf!`](crate::trf). The arguments are evaluated twice.
+#[macro_export]
+macro_rules! logged {
+    ($level:ident, $area:expr, $($text:tt)+) => {{
+        $crate::app_log::$level($area, $crate::i18n::in_english(|| $crate::trf!($($text)+)));
+        $crate::trf!($($text)+)
+    }};
 }
 
 /// Text for the current language: `tr!("Deutsch", "English")` gives a `&'static str`.
@@ -158,7 +191,7 @@ pub fn init() {
         Ok(Some(language)) => {
             app_log::debug(
                 Area::App,
-                format!("Sprache aus den Einstellungen: {}", language.native_name()),
+                format!("Language from the settings: {}", language.native_name()),
             );
             language
         }
@@ -167,7 +200,7 @@ pub fn init() {
             app_log::info(
                 Area::App,
                 format!(
-                    "Keine Sprache eingestellt; Windows-Anzeigesprache ergibt {}",
+                    "No language set; the Windows display language gives {}",
                     language.native_name()
                 ),
             );
@@ -178,7 +211,7 @@ pub fn init() {
             app_log::info(
                 Area::App,
                 format!(
-                    "Gespeicherte Sprache nicht lesbar ({error}); verwendet wird {}",
+                    "Stored language not readable ({error}); using {}",
                     language.native_name()
                 ),
             );
@@ -197,7 +230,7 @@ pub fn set(language: Language) -> io::Result<()> {
     store_index(language.index());
     app_log::info(
         Area::App,
-        format!("Sprache umgestellt auf {}", language.native_name()),
+        format!("Language switched to {}", language.native_name()),
     );
     save_to(&app_data_dir()?.join(SETTING_FILE), language)
 }
@@ -219,7 +252,7 @@ fn load_from(path: &Path) -> io::Result<Option<Language>> {
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("unbekannter Wert „{}“", text.trim()),
+                crate::trf!("unbekannter Wert „{}“", "unknown value “{}”", text.trim()),
             )
         })
 }
@@ -240,7 +273,6 @@ fn from_langid(langid: u16) -> Language {
 }
 
 /// The Windows display language of the current user (`GetUserDefaultUILanguage`).
-#[cfg(target_os = "windows")]
 fn windows_language() -> Language {
     #[allow(unsafe_code)]
     // SAFETY: The function takes no arguments and only returns a language identifier.
@@ -248,14 +280,9 @@ fn windows_language() -> Language {
     let language = from_langid(langid);
     app_log::debug(
         Area::App,
-        format!("Windows-Anzeigesprache: LANGID {langid:#06x}"),
+        format!("Windows display language: LANGID {langid:#06x}"),
     );
     language
-}
-
-#[cfg(not(target_os = "windows"))]
-fn windows_language() -> Language {
-    Language::English
 }
 
 #[cfg(test)]
@@ -276,6 +303,8 @@ mod tests {
 
     #[test]
     fn texts_follow_the_language_of_the_thread() {
+        assert_eq!(crate::tr!("Titel", "Track"), "Track");
+        use_for_test(Language::German);
         assert_eq!(crate::tr!("Titel", "Track"), "Titel");
         use_for_test(Language::English);
         let count = 3;
@@ -283,6 +312,23 @@ mod tests {
         assert_eq!(crate::trf!("{count} Titel", "{count} tracks"), "3 tracks");
         use_for_test(Language::German);
         assert_eq!(crate::trf!("{} Titel", "{} tracks", count + 1), "4 Titel");
+    }
+
+    #[test]
+    fn texts_for_the_log_are_english_and_the_screen_keeps_its_language() {
+        use_for_test(Language::German);
+        let count = 2;
+        let logged = in_english(|| crate::trf!("{count} Titel", "{count} tracks"));
+        assert_eq!(logged, "2 tracks");
+        assert_eq!(in_english(|| crate::tr!("Titel", "Track")), "Track");
+        assert_eq!(current(), Language::German);
+        assert_eq!(crate::tr!("Titel", "Track"), "Titel");
+        // Nested and repeated use restores the state of the thread each time.
+        in_english(|| in_english(|| ()));
+        assert!(!is_english());
+        let shown = crate::logged!(debug, Area::App, "{count} Titel", "{count} tracks");
+        assert_eq!(shown, "2 Titel");
+        assert!(!is_english());
     }
 
     #[test]

@@ -27,7 +27,7 @@
     if (media) {
       media.play = function () {
         this.pause();
-        return Promise.reject(new DOMException("Abspielen ist in dieser Ansicht gesperrt", "NotAllowedError"));
+        return Promise.reject(new DOMException("Playing is blocked in this view", "NotAllowedError"));
       };
     }
     // For elements that start without `play()`, for example, above `autoplay`.
@@ -257,9 +257,9 @@
       .filter(heading => heading.getClientRects().length)
       .map(heading => cleanName(heading.textContent))
       .filter(Boolean);
-    if (shown.length === 1) return { name: shown[0], source: "Überschrift" };
+    if (shown.length === 1) return { name: shown[0], source: "heading" };
     const remembered = cleanName(rememberedNames()[id]);
-    return remembered ? { name: remembered, source: "Kachel" } : null;
+    return remembered ? { name: remembered, source: "tile" } : null;
   }
   // The open playlist with the track IDs of their lines, otherwise zero.
   function currentPlaylist() {
@@ -301,8 +301,8 @@
     });
   }
   // Lines of a playlist link to the album, not to the track. They carry the track on the
-  // button for the line menu: `id` is the track ID, `aria-label` is "More options for
-  // <track>".
+  // button for the line menu: `id` is the track ID; on the German site, `aria-label` is
+  // "Weitere Optionen für <track>".
   const ROW_MENU = "button[data-testid*='PlaylistTrack_ContextMenu']";
   const ROW_MENU_LABEL = "Weitere Optionen für ";
   function allRowMenus(root, result) {
@@ -531,13 +531,13 @@
       const header = albumHeader();
       if (!header || !header.name) return null;
       const tracks = edgeRows().filter(row => row.album).map(row => row.track.id);
-      return tracks.length ? { id: match[1], name: header.name, source: "Albumkopf", tracks } : null;
+      return tracks.length ? { id: match[1], name: header.name, source: "album header", tracks } : null;
     }
     const track = path.match(TRACK_PATH);
     if (!track) return null;
     const rows = edgeRows().filter(row => row.tracklist);
     if (!rows.length) return null;
-    return { id: track[1], name: rows[0].details.album, source: "Titelseite", tracks: rows.map(row => row.track.id) };
+    return { id: track[1], name: rows[0].details.album, source: "track page", tracks: rows.map(row => row.track.id) };
   }
   // `skipped` collects on request, which button why does not give a track.
   function edgeRows(skipped) {
@@ -547,7 +547,7 @@
     const menus = allMenus.filter(element => /^[A-Z0-9]{10}$/.test(element.id || ""));
     if (skipped) {
       allMenus.filter(element => !menus.includes(element))
-        .forEach(element => skipped.push(`${(element.id || "-").slice(0, 20)} | ID nicht in Titel-ID-Form`));
+        .forEach(element => skipped.push(`${(element.id || "-").slice(0, 20)} | ID not in track ID form`));
     }
     if (!menus.length) return [];
     const years = { album: headerYear(), tracklist: tracklistYear() };
@@ -556,7 +556,7 @@
     menus.forEach(menu => {
       const entry = entryOf(menu);
       if (!entry) {
-        if (skipped) skipped.push(`${menu.id} | keine eindeutige Zeile zum Knopf`);
+        if (skipped) skipped.push(`${menu.id} | no unique row for the button`);
         return;
       }
       const row = entry.row;
@@ -573,11 +573,11 @@
       // the audio, the track that the web player reports to the ID applies anyway.
       const texts = own.filter(text => !/^\d+$/.test(text) && !DURATION_TEXT.test(text));
       if (!texts.length || texts[0].length > 1024) {
-        if (skipped) skipped.push(`${menu.id} | kein Titeltext | ${own.join(" / ").slice(0, 200)}`);
+        if (skipped) skipped.push(`${menu.id} | no title text | ${own.join(" / ").slice(0, 200)}`);
         return;
       }
       if (texts.length > 2 && skipped) {
-        skipped.push(`${menu.id} | nur der erste Text als Titel, ohne Künstler | ${own.join(" / ").slice(0, 200)}`);
+        skipped.push(`${menu.id} | only the first text as title, without artist | ${own.join(" / ").slice(0, 200)}`);
       }
       const rowArtist = texts.length === 2 && texts[1].length <= 512 ? texts[1] : null;
       const id = menu.id;
@@ -887,14 +887,14 @@
           const parent = node.parentNode;
           node = parent && parent.host && !parent.parentNode ? parent.host : node.parentElement;
           if (node && node.getAttribute) {
-            path.push(`${String(node.tagName || "").toLowerCase()}:${node.getAttribute("data-testid") || "-"}${parent && parent.host && !parent.parentNode ? " (Shadow-Host)" : ""}`);
+            path.push(`${String(node.tagName || "").toLowerCase()}:${node.getAttribute("data-testid") || "-"}${parent && parent.host && !parent.parentNode ? " (shadow host)" : ""}`);
           }
         }
         const stack = stackOf(menu);
         const inside = [];
         if (stack) allElements(stack, inside);
         const rows = inside.filter(element => /^ListItem,/.test(testidOfElement(element))).map(testidOfElement);
-        return `${path.join(" < ")} | Zeilen im ListItemStack: ${stack ? rows.join(", ") || "keine" : "kein Stapel"}`;
+        return `${path.join(" < ")} | rows in ListItemStack: ${stack ? rows.join(", ") || "none" : "no stack"}`;
       });
     // Environment of the first album menu button: from the button up to the first ancestor,
     // which also contains a line “ListItem,...”. It reports its level, the number of lines
@@ -911,7 +911,7 @@
         steps.unshift(describe(node));
         node = parentAcrossShadow(node);
       }
-      return node === ancestor ? steps.join(" > ") : "nicht erreichbar";
+      return node === ancestor ? steps.join(" > ") : "not reachable";
     };
     let menuContext = null;
     const firstMenu = elements.find(isMenu);
@@ -967,7 +967,7 @@
           }
           const alt = (element.getAttribute("alt") || "").replace(/\s+/g, " ").trim().slice(0, 80);
           header.push(`img ${element.naturalWidth}x${element.naturalHeight} | ${testid} | ${(element.currentSrc || element.src).split("/").pop()}` +
-            ` | alt=${alt || "-"} | über: ${chain.join(" < ") || "-"}`);
+            ` | alt=${alt || "-"} | above: ${chain.join(" < ") || "-"}`);
         }
         return;
       }
@@ -991,7 +991,7 @@
       seen.set(track.id, titles);
     });
     seen.forEach((titles, id) => {
-      if (titles.size > 1) skipped.push(`${id} | verschiedene Titel: ${Array.from(titles).join(" / ").slice(0, 200)}`);
+      if (titles.size > 1) skipped.push(`${id} | different titles: ${Array.from(titles).join(" / ").slice(0, 200)}`);
     });
     const top = map => Array.from(map, ([key, count]) => `${key} ×${count}`).slice(0, 20);
     const links = [];

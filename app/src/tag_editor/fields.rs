@@ -244,7 +244,7 @@ pub struct Changes {
     /// `Some(None)` removes the displayed cover, `Some(Some(_))` replaces it or creates it.
     #[expect(
         clippy::option_option,
-        reason = "Drei Fälle: Cover bleibt, wird entfernt oder ersetzt"
+        reason = "Three cases: cover stays, is removed or replaced"
     )]
     pub cover: Option<Option<Picture>>,
 }
@@ -267,7 +267,7 @@ impl Changes {
     /// `None`: field remains; `Some(None)`: field is removed.
     #[expect(
         clippy::option_option,
-        reason = "Drei Fälle: Feld bleibt, wird entfernt oder bekommt einen Text"
+        reason = "Three cases: field stays, is removed or gets a text"
     )]
     pub fn text(&self, field: Field) -> Option<Option<&str>> {
         self.text
@@ -355,24 +355,24 @@ mod tests {
     #[test]
     fn changes_list_only_what_differs() {
         let mut before = Fields::default();
-        before.set(Field::Title, Some(" Alt ".into()));
-        before.set(Field::Artist, Some("Gleich".into()));
+        before.set(Field::Title, Some(" Old ".into()));
+        before.set(Field::Artist, Some("Same".into()));
         let mut after = before.clone();
         assert!(Changes::between(&before, &after).is_empty());
-        after.set(Field::Title, Some("Neu".into()));
+        after.set(Field::Title, Some("New".into()));
         after.set(Field::Genre, Some("   ".into()));
         after.set(Field::Album, Some("Album".into()));
         let changes = Changes::between(&before, &after);
         assert_eq!(
             changes.text,
             [
-                (Field::Title, Some("Neu".into())),
+                (Field::Title, Some("New".into())),
                 (Field::Album, Some("Album".into()))
             ]
         );
-        assert_eq!(changes.text(Field::Title), Some(Some("Neu")));
+        assert_eq!(changes.text(Field::Title), Some(Some("New")));
         assert_eq!(changes.text(Field::Artist), None);
-        assert_eq!(changes.summary(), "Titel, Album");
+        assert_eq!(changes.summary(), "Title, Album");
         after.set(Field::Title, None);
         assert_eq!(
             Changes::between(&before, &after).text(Field::Title),
@@ -415,7 +415,7 @@ mod tests {
             assert!(validate(Field::Track, wrong).is_err(), "{wrong}");
         }
         assert!(validate(Field::Title, "a\0b").is_err());
-        assert!(validate(Field::Comment, "Zeile 1\nZeile 2").is_ok());
+        assert!(validate(Field::Comment, "Line 1\nLine 2").is_ok());
     }
 
     #[test]
@@ -436,7 +436,7 @@ mod tests {
         assert!(Picture::from_tag(b"", &jpeg).is_some());
         assert!(Picture::from_tag(b"image/png", &jpeg).is_none());
         assert!(Picture::from_tag(b"-->", &jpeg).is_none());
-        assert!(Picture::from_file_bytes(b"kein Bild".to_vec()).is_err());
+        assert!(Picture::from_file_bytes(b"no picture".to_vec()).is_err());
         // A JPEG start without a readable header is rejected.
         assert!(Picture::from_file_bytes(jpeg.to_vec()).is_err());
     }

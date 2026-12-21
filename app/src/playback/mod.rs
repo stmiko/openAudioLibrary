@@ -120,17 +120,22 @@ impl Player {
         let shared = status.clone();
         let file = path.to_owned();
         let thread = std::thread::Builder::new()
-            .name("Wiedergabe".into())
+            .name("Playback".into())
             .spawn(move || run(&file, &receiver, &shared, &repaint));
         let thread = match thread {
             Ok(thread) => Some(thread),
             Err(error) => {
-                let message = trf!(
-                    "Wiedergabe nicht gestartet: {error}",
-                    "Playback not started: {error}"
+                let text = || {
+                    trf!(
+                        "Wiedergabe nicht gestartet: {error}",
+                        "Playback not started: {error}"
+                    )
+                };
+                app_log::info(
+                    Area::Output,
+                    format!("Tag editor: {}", crate::i18n::in_english(text)),
                 );
-                app_log::info(Area::Output, format!("Tag-Editor: {message}"));
-                lock(&status).state = State::Failed(message);
+                lock(&status).state = State::Failed(text());
                 None
             }
         };
@@ -177,7 +182,7 @@ impl Drop for Player {
         let _ = self.commands.send(Command::Quit);
         if let Some(thread) = self.thread.take() {
             if thread.join().is_err() {
-                app_log::info(Area::Output, "Tag-Editor: Wiedergabethread abgestürzt");
+                app_log::info(Area::Output, "Tag editor: playback thread crashed");
             }
         }
     }
@@ -200,12 +205,17 @@ fn run(path: &Path, commands: &Receiver<Command>, status: &Mutex<Status>, repain
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     if let Err(error) = play(path, commands, status, repaint) {
-        let message = trf!(
-            "{name} lässt sich nicht abspielen: {error}",
-            "{name} cannot be played: {error}"
+        let text = || {
+            trf!(
+                "{name} lässt sich nicht abspielen: {error}",
+                "{name} cannot be played: {error}"
+            )
+        };
+        app_log::info(
+            Area::Output,
+            format!("Tag editor: {}", crate::i18n::in_english(text)),
         );
-        app_log::info(Area::Output, format!("Tag-Editor: {message}"));
-        lock(status).state = State::Failed(message);
+        lock(status).state = State::Failed(text());
         repaint();
     }
 }
@@ -272,7 +282,7 @@ fn play(
     app_log::debug(
         Area::Output,
         format!(
-            "Tag-Editor: Wiedergabe geöffnet, {} Hz, {} Kanäle, Länge {:?} Frames",
+            "Tag editor: playback opened, {} Hz, {} channels, length {:?} frames",
             decoder.rate(),
             decoder.channels(),
             decoder.frames()
@@ -363,7 +373,7 @@ fn play(
                 )?;
                 output.start()?;
             }
-            app_log::debug(Area::Output, format!("Tag-Editor: Sprung zu Frame {frame}"));
+            app_log::debug(Area::Output, format!("Tag editor: jump to frame {frame}"));
         }
         if state == State::Playing {
             queued += fill(
@@ -377,7 +387,7 @@ fn play(
             if pending.ended && played >= queued {
                 output.stop()?;
                 state = State::Ended;
-                app_log::debug(Area::Output, "Tag-Editor: Ende der Datei abgespielt");
+                app_log::debug(Area::Output, "Tag editor: end of the file played");
                 repaint();
             }
             let mut shared = lock(status);
@@ -436,7 +446,7 @@ mod tests {
     /// Not a test of its own: plays `OAL_PLAYER_FILE` once a line arrives on
     /// stdin and prints the final status.
     #[test]
-    #[ignore = "wird nur von anderen Tests als Hilfsprozess gestartet"]
+    #[ignore = "only started by other tests as a helper process"]
     fn helper_player() {
         let Some(file) = std::env::var_os("OAL_PLAYER_FILE") else {
             return;
@@ -473,7 +483,7 @@ mod tests {
     /// recording must hold the 440 Hz tone at the file's level × gain and
     /// for the file's length.
     #[test]
-    #[ignore = "Windows-Laufzeittest: spielt die Testdateien sehr leise (etwa -60 dBFS) über den Standardausgang"]
+    #[ignore = "Windows runtime test: plays the test files very quietly (about -60 dBFS) on the default output"]
     fn player_output_matches_the_file() {
         use std::io::Write;
         use std::process::{Command as Process, Stdio};
@@ -501,13 +511,13 @@ mod tests {
                 .spawn()
                 .unwrap();
             let wav = dir.path().join(format!("{name}.wav"));
-            let recording =
-                crate::process_capture::Recording::start(helper.id(), &wav).expect("Aufnahmestart");
-            helper.stdin.take().unwrap().write_all(b"los\n").unwrap();
+            let recording = crate::process_capture::Recording::start(helper.id(), &wav)
+                .expect("recording start");
+            helper.stdin.take().unwrap().write_all(b"go\n").unwrap();
             let output = helper.wait_with_output().unwrap();
             // Let the last buffer reach the capture.
             std::thread::sleep(Duration::from_millis(300));
-            let captured = recording.stop().expect("Aufnahmestopp");
+            let captured = recording.stop().expect("recording stop");
             captured.wav.publish().unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
             let status = stdout
@@ -557,7 +567,7 @@ mod tests {
             }
             let amplitude = 2.0 * (sine * sine + cosine * cosine).sqrt() / length.max(1) as f64;
             println!(
-                "{name}: {sounding} Frames mit Signal, Amplitude {amplitude:.6} (erwartet etwa {expected:.6}), {status}"
+                "{name}: {sounding} frames with signal, amplitude {amplitude:.6} (expected about {expected:.6}), {status}"
             );
             assert!(
                 (amplitude / expected - 1.0).abs() < 0.1,
@@ -573,7 +583,7 @@ mod tests {
     /// that process and finds where the second pass starts and ends in the
     /// file. The sweep never repeats, so every position is unambiguous.
     #[test]
-    #[ignore = "Windows-Laufzeittest: spielt einen sehr leisen Sweep über den Standardausgang"]
+    #[ignore = "Windows runtime test: plays a very quiet sweep on the default output"]
     fn player_plays_every_frame_of_the_file() {
         use std::io::Write;
         use std::process::{Command as Process, Stdio};
@@ -619,11 +629,11 @@ mod tests {
             .unwrap();
         let wav = dir.path().join("captured.wav");
         let recording =
-            crate::process_capture::Recording::start(helper.id(), &wav).expect("Aufnahmestart");
-        helper.stdin.take().unwrap().write_all(b"los\n").unwrap();
+            crate::process_capture::Recording::start(helper.id(), &wav).expect("recording start");
+        helper.stdin.take().unwrap().write_all(b"go\n").unwrap();
         let output = helper.wait_with_output().unwrap();
         std::thread::sleep(Duration::from_millis(300));
-        let captured = recording.stop().expect("Aufnahmestopp");
+        let captured = recording.stop().expect("recording stop");
         captured.wav.publish().unwrap();
         assert!(String::from_utf8_lossy(&output.stdout).contains("Ended"));
 
@@ -669,7 +679,7 @@ mod tests {
         let source_first = source.iter().position(loud).unwrap();
         let source_last = source.iter().rposition(loud).unwrap();
         println!(
-            "Zweiter Durchlauf: Anfang = Datei ab {} (laut ab {source_first}), Ende = Datei bis {} (laut bis {source_last}); Fehler {:.2e}/{:.2e}",
+            "Second pass: start = file from {} (loud from {source_first}), end = file up to {} (loud up to {source_last}); error {:.2e}/{:.2e}",
             head.0,
             tail.0 + piece - 1,
             head.1,
@@ -677,16 +687,16 @@ mod tests {
         );
         assert!(
             head.1 < 1e-5 && tail.1 < 1e-5,
-            "Aufnahme passt nicht zur Datei"
+            "recording does not match the file"
         );
         assert!(
             head.0.abs_diff(source_first) <= 1,
-            "Anfang fehlt: {}",
+            "start missing: {}",
             head.0
         );
         assert!(
             (tail.0 + piece - 1).abs_diff(source_last) <= 1,
-            "Ende fehlt: {}",
+            "end missing: {}",
             tail.0 + piece - 1
         );
     }
@@ -694,16 +704,16 @@ mod tests {
     #[test]
     fn a_missing_file_ends_in_failed() {
         let dir = tempfile::tempdir().unwrap();
-        let player = Player::start(&dir.path().join("fehlt.flac"), 1.0, || {});
+        let player = Player::start(&dir.path().join("missing.flac"), 1.0, || {});
         let started = std::time::Instant::now();
         loop {
             match player.status().state {
                 State::Failed(message) => {
-                    assert!(message.contains("fehlt.flac"), "{message}");
+                    assert!(message.contains("missing.flac"), "{message}");
                     break;
                 }
                 State::Opening => {}
-                other => panic!("unerwartet: {other:?}"),
+                other => panic!("unexpected: {other:?}"),
             }
             assert!(started.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(10));

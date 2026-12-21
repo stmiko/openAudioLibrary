@@ -8,6 +8,8 @@
 //! `SetThreadExecutionState` applies to the calling thread. The app only calls [`set`] from
 //! the thread of the interface, which runs to the end.
 
+#![allow(unsafe_code, reason = "SetThreadExecutionState call")]
+
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -16,8 +18,11 @@ use crate::output_folder::{app_data_dir, atomic_write};
 use crate::tr;
 
 const SETTING_FILE: &str = "keep-awake.txt";
-const ON: &str = "an";
-const OFF: &str = "aus";
+const ON: &str = "on";
+const OFF: &str = "off";
+/// Values written by earlier versions; only read.
+const LEGACY_ON: &str = "an";
+const LEGACY_OFF: &str = "aus";
 
 /// Saved choice; without file, the option is off.
 pub fn load() -> io::Result<bool> {
@@ -31,8 +36,8 @@ fn load_from(path: &Path) -> io::Result<bool> {
         Err(error) => return Err(error),
     };
     match text.trim() {
-        ON => Ok(true),
-        OFF => Ok(false),
+        ON | LEGACY_ON => Ok(true),
+        OFF | LEGACY_OFF => Ok(false),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             tr!(
@@ -91,7 +96,7 @@ thread_local! {
 #[cfg(test)]
 #[expect(
     clippy::unnecessary_wraps,
-    reason = "Testfassung mit derselben Signatur wie die Windows-Fassung"
+    reason = "Test version with the same signature as the Windows version"
 )]
 pub fn set(on: bool) -> Result<(), String> {
     REQUESTED.with(|requested| requested.borrow_mut().push(on));
@@ -111,7 +116,18 @@ mod tests {
             save_to(&path, on).unwrap();
             assert_eq!(load_from(&path).unwrap(), on);
         }
-        fs::write(&path, "vielleicht").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), ON);
+        fs::write(&path, "maybe").unwrap();
         assert!(load_from(&path).is_err());
+    }
+
+    #[test]
+    fn values_of_earlier_versions_are_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTING_FILE);
+        fs::write(&path, LEGACY_ON).unwrap();
+        assert!(load_from(&path).unwrap());
+        fs::write(&path, LEGACY_OFF).unwrap();
+        assert!(!load_from(&path).unwrap());
     }
 }

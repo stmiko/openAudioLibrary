@@ -2,6 +2,8 @@
 //! waveform shows playback position, a time grid and red markers for glitches. Levels come
 //! from blocks written to the file.
 
+#![forbid(unsafe_code)]
+
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -638,7 +640,7 @@ fn paint_meter(painter: &egui::Painter, rect: egui::Rect, readings: [Reading; 2]
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
     clippy::items_after_statements,
-    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+    reason = "Test signals and measurements with value ranges fixed in the tests; helpers stay next to their use"
 )]
 mod tests {
     use super::*;
@@ -755,7 +757,7 @@ mod tests {
             .iter()
             .filter_map(|clipped| match &clipped.shape {
                 egui::Shape::LineSegment { points, stroke } if stroke.color == FAULT => {
-                    assert!(points[1].y - points[0].y > HEIGHT - 4.0, "volle Höhe");
+                    assert!(points[1].y - points[0].y > HEIGHT - 4.0, "full height");
                     Some(points[0].x)
                 }
                 _ => None,
@@ -768,7 +770,7 @@ mod tests {
         assert!((lines[1] - lines[0] - wave / 4.0).abs() < 0.5, "{lines:?}");
         assert_eq!(
             fault_text(&levels, &view).as_deref(),
-            Some("Rote Linie: Lücke bei 0:00 (10 ms), Abbruch bei 0:01")
+            Some("Red line: Gap at 0:00 (10 ms), Break at 0:01")
         );
         // Filled gaps and recordings without cancellation do not show a line.
         levels.clear_gaps();

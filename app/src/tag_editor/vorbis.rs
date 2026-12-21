@@ -225,7 +225,8 @@ pub fn picture_block(kind: u32, picture: &Picture) -> io::Result<Vec<u8>> {
         .map_err(|_| invalid(tr!("Das Bild ist zu groß", "The image is too large")))?;
     let mut body = Vec::with_capacity(picture.data.len() + 64);
     body.extend_from_slice(&kind.to_be_bytes());
-    let mime_length = u32::try_from(mime.len()).map_err(|_| invalid("MIME-Typ zu lang"))?;
+    let mime_length = u32::try_from(mime.len())
+        .map_err(|_| invalid(crate::tr!("MIME-Typ zu lang", "MIME type too long")))?;
     body.extend_from_slice(&mime_length.to_be_bytes());
     body.extend_from_slice(mime);
     body.extend_from_slice(&0u32.to_be_bytes());
@@ -293,7 +294,7 @@ pub fn base64_decode(text: &[u8]) -> Option<Vec<u8>> {
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
-    reason = "Testdaten mit im Test festgelegten, kleinen Werten"
+    reason = "Test data with small values fixed in the tests"
 )]
 mod tests {
     use super::*;
@@ -335,43 +336,43 @@ mod tests {
     fn fields_are_read_case_insensitively_and_kept_otherwise() {
         // Field names as measured by ffmpeg.
         let bytes = block(&[
-            "DESCRIPTION=Ein Kommentar",
-            "title=Testtitel",
-            "artist=Künstler",
-            "artist=Zweiter",
+            "DESCRIPTION=A comment",
+            "title=Test track",
+            "artist=Artist",
+            "artist=Second",
             "date=2001",
             "TRACKNUMBER=3/12",
             "genre=Pop",
             "encoder=Lavf63.16.100",
-            "kaputt",
+            "broken",
         ]);
         let mut with_rest = bytes.clone();
         with_rest.push(1);
         let comments = Comments::parse(&with_rest).unwrap();
         let fields = comments.fields();
-        assert_eq!(fields.title.as_deref(), Some("Testtitel"));
-        assert_eq!(fields.artist.as_deref(), Some("Künstler; Zweiter"));
+        assert_eq!(fields.title.as_deref(), Some("Test track"));
+        assert_eq!(fields.artist.as_deref(), Some("Artist; Second"));
         assert_eq!(fields.album, None);
         assert_eq!(fields.year.as_deref(), Some("2001"));
         assert_eq!(fields.track.as_deref(), Some("3/12"));
         assert_eq!(fields.genre.as_deref(), Some("Pop"));
-        assert_eq!(fields.comment.as_deref(), Some("Ein Kommentar"));
+        assert_eq!(fields.comment.as_deref(), Some("A comment"));
         assert_eq!(comments.to_bytes().unwrap(), with_rest);
 
         let mut changed = comments.clone();
         changed.apply_text(&Changes {
-            text: vec![(Field::Artist, Some("Neu".into())), (Field::Genre, None)],
+            text: vec![(Field::Artist, Some("New".into())), (Field::Genre, None)],
             cover: None,
         });
         let fields = changed.fields();
-        assert_eq!(fields.artist.as_deref(), Some("Neu"));
+        assert_eq!(fields.artist.as_deref(), Some("New"));
         assert_eq!(fields.genre, None);
-        assert_eq!(fields.title.as_deref(), Some("Testtitel"));
+        assert_eq!(fields.title.as_deref(), Some("Test track"));
         let text = String::from_utf8_lossy(&changed.to_bytes().unwrap()).into_owned();
         assert!(text.contains("encoder=Lavf63.16.100"));
-        assert!(text.contains("kaputt"));
-        assert!(text.ends_with("ARTIST=Neu\u{1}"));
-        assert!(!text.contains("Zweiter"));
+        assert!(text.contains("broken"));
+        assert!(text.ends_with("ARTIST=New\u{1}"));
+        assert!(!text.contains("Second"));
     }
 
     #[test]

@@ -1,3 +1,5 @@
+#![allow(unsafe_code, reason = "Windows file time and time zone conversion")]
+
 use crate::tr;
 use std::{
     fs::{self, OpenOptions},
@@ -83,7 +85,7 @@ pub fn save_format(format: OutputFormat) -> io::Result<()> {
 #[cfg(test)]
 #[expect(
     clippy::unnecessary_wraps,
-    reason = "Testfassung mit derselben Signatur wie die Windows-Fassung"
+    reason = "Test version with the same signature as the Windows version"
 )]
 pub fn app_data_dir() -> io::Result<PathBuf> {
     let thread = format!("{:?}", std::thread::current().id());
@@ -94,13 +96,20 @@ pub fn app_data_dir() -> io::Result<PathBuf> {
 /// Data folder of the app under `%LOCALAPPDATA%`.
 #[cfg(not(test))]
 pub fn app_data_dir() -> io::Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA ist nicht gesetzt"))?;
+    let base = std::env::var_os("LOCALAPPDATA").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            crate::tr!("LOCALAPPDATA ist nicht gesetzt", "LOCALAPPDATA is not set"),
+        )
+    })?;
     let base = PathBuf::from(base);
     if !base.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "LOCALAPPDATA ist kein absoluter Pfad",
+            crate::tr!(
+                "LOCALAPPDATA ist kein absoluter Pfad",
+                "LOCALAPPDATA is not an absolute path"
+            ),
         ));
     }
     Ok(base.join("AudioLibrary"))
@@ -120,7 +129,7 @@ pub fn load() -> io::Result<Option<PathBuf>> {
 }
 
 fn load_from(path: &Path) -> io::Result<Option<PathBuf>> {
-    load_folder_from(path, "Ausgabeordner")
+    load_folder_from(path, crate::tr!("Ausgabeordner", "output folder"))
 }
 
 /// Stored folder from `path`; `what` names it in error messages.
@@ -131,7 +140,10 @@ fn load_folder_from(path: &Path, what: &str) -> io::Result<Option<PathBuf>> {
             if !folder.is_absolute() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("Gespeicherter {what} ist ungültig"),
+                    crate::trf!(
+                        "Gespeicherter {what} ist ungültig",
+                        "Saved {what} is invalid"
+                    ),
                 ));
             }
             Ok(Some(folder))
@@ -156,7 +168,10 @@ fn log_settings_path() -> io::Result<PathBuf> {
 ///
 /// The setting is not readable or does not contain an absolute path.
 pub fn load_log_folder() -> io::Result<Option<PathBuf>> {
-    load_folder_from(&log_settings_path()?, "Log-Ordner")
+    load_folder_from(
+        &log_settings_path()?,
+        crate::tr!("Log-Ordner", "log folder"),
+    )
 }
 
 /// Saves its own log folder.
@@ -165,7 +180,11 @@ pub fn load_log_folder() -> io::Result<Option<PathBuf>> {
 ///
 /// No absolute directory or clerical errors.
 pub fn save_log_folder(folder: &Path) -> io::Result<()> {
-    save_folder_to(&log_settings_path()?, folder, "Log-Ordner")
+    save_folder_to(
+        &log_settings_path()?,
+        folder,
+        crate::tr!("Log-Ordner", "log folder"),
+    )
 }
 
 /// Remove your own log folder; then the specification applies again.
@@ -243,7 +262,10 @@ pub fn recording_path(folder: &Path, title: &str, format: OutputFormat) -> io::R
     let name = safe_name(title).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Titel ergibt keinen gültigen Dateinamen",
+            crate::tr!(
+                "Titel ergibt keinen gültigen Dateinamen",
+                "Title gives no valid file name"
+            ),
         )
     })?;
     for index in 1u32.. {
@@ -261,7 +283,10 @@ pub fn recording_path(folder: &Path, title: &str, format: OutputFormat) -> io::R
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
-        "Kein freier Dateiname verfügbar",
+        crate::tr!(
+            "Kein freier Dateiname verfügbar",
+            "No free file name available"
+        ),
     ))
 }
 
@@ -302,7 +327,10 @@ fn load_subfolders_from(path: &Path) -> io::Result<Subfolders> {
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "Gespeicherte Unterordner-Einstellung ist ungültig",
+                    crate::tr!(
+                        "Gespeicherte Unterordner-Einstellung ist ungültig",
+                        "Saved subfolder setting is invalid"
+                    ),
                 ))
             }
         }
@@ -373,7 +401,12 @@ pub fn local_time(unix_seconds: u64) -> io::Result<LocalTime> {
     let ticks = unix_seconds
         .checked_mul(10_000_000)
         .and_then(|ticks| ticks.checked_add(UNIX_EPOCH_AS_FILETIME))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Zeitpunkt zu groß"))?;
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                crate::tr!("Zeitpunkt zu groß", "Point in time too large"),
+            )
+        })?;
     let file_time = FILETIME {
         dwLowDateTime: u32::try_from(ticks & 0xFFFF_FFFF).unwrap_or_default(),
         dwHighDateTime: u32::try_from(ticks >> 32).unwrap_or_default(),
@@ -411,7 +444,11 @@ pub fn local_day() -> io::Result<String> {
 }
 
 fn save_to(settings: &Path, folder: &Path) -> io::Result<()> {
-    save_folder_to(settings, folder, "Ausgabeordner")
+    save_folder_to(
+        settings,
+        folder,
+        crate::tr!("Ausgabeordner", "output folder"),
+    )
 }
 
 /// Saves `folder` to `settings`; `what` identifies it in error messages.
@@ -419,13 +456,19 @@ fn save_folder_to(settings: &Path, folder: &Path, what: &str) -> io::Result<()> 
     if !folder.is_absolute() || !folder.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{what} ist kein vorhandenes absolutes Verzeichnis"),
+            crate::trf!(
+                "{what} ist kein vorhandenes absolutes Verzeichnis",
+                "{what} is not an existing absolute folder"
+            ),
         ));
     }
     let value = folder.to_str().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{what} enthält ungültiges Unicode"),
+            crate::trf!(
+                "{what} enthält ungültiges Unicode",
+                "{what} contains invalid Unicode"
+            ),
         )
     })?;
     atomic_write(settings, value.as_bytes())
@@ -438,7 +481,10 @@ pub fn atomic_write(settings: &Path, value: &[u8]) -> io::Result<()> {
     let parent = settings.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Einstellungspfad ohne Verzeichnis",
+            crate::tr!(
+                "Einstellungspfad ohne Verzeichnis",
+                "Settings path without folder"
+            ),
         )
     })?;
     fs::create_dir_all(parent)?;
@@ -459,8 +505,9 @@ pub fn atomic_write(settings: &Path, value: &[u8]) -> io::Result<()> {
     })();
     if let Err(error) = result {
         if let Err(cleanup_error) = fs::remove_file(&temporary) {
-            return Err(io::Error::other(format!(
-                "{error}; temporäre Datei konnte nicht entfernt werden: {cleanup_error}"
+            return Err(io::Error::other(crate::trf!(
+                "{error}; temporäre Datei konnte nicht entfernt werden: {cleanup_error}",
+                "{error}; temporary file could not be removed: {cleanup_error}"
             )));
         }
         return Err(error);
@@ -512,8 +559,8 @@ mod tests {
     #[test]
     fn log_folder_defaults_to_output_and_can_be_set_and_reset() {
         let dir = tempfile::tempdir().unwrap();
-        let output = dir.path().join("Ausgabe");
-        let custom = dir.path().join("Protokolle");
+        let output = dir.path().join("Output");
+        let custom = dir.path().join("Logs");
         fs::create_dir(&output).unwrap();
         fs::create_dir(&custom).unwrap();
         assert_eq!(log_dir(None, None), None);
@@ -522,17 +569,17 @@ mod tests {
         assert_eq!(log_dir(Some(&custom), None), Some(custom.clone()));
 
         let settings = dir.path().join("log-folder.txt");
-        assert_eq!(load_folder_from(&settings, "Log-Ordner").unwrap(), None);
-        save_folder_to(&settings, &custom, "Log-Ordner").unwrap();
+        assert_eq!(load_folder_from(&settings, "log folder").unwrap(), None);
+        save_folder_to(&settings, &custom, "log folder").unwrap();
         assert_eq!(
-            load_folder_from(&settings, "Log-Ordner").unwrap(),
+            load_folder_from(&settings, "log folder").unwrap(),
             Some(custom.clone())
         );
-        let missing = save_folder_to(&settings, &dir.path().join("fehlt"), "Log-Ordner");
-        assert!(missing.unwrap_err().to_string().starts_with("Log-Ordner"));
+        let missing = save_folder_to(&settings, &dir.path().join("missing"), "log folder");
+        assert!(missing.unwrap_err().to_string().starts_with("log folder"));
         reset_log_folder_at(&settings).unwrap();
         reset_log_folder_at(&settings).unwrap();
-        assert_eq!(load_folder_from(&settings, "Log-Ordner").unwrap(), None);
+        assert_eq!(load_folder_from(&settings, "log folder").unwrap(), None);
     }
 
     #[test]
@@ -597,15 +644,15 @@ mod tests {
     fn uses_safe_title_without_overwriting() {
         let root = std::env::temp_dir().join(format!("audio-name-test-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        let first = recording_path(&root, "Lied: Teil 1", OutputFormat::Wav).unwrap();
-        assert_eq!(first.file_name().unwrap(), "Lied_ Teil 1.wav");
+        let first = recording_path(&root, "Song: Part 1", OutputFormat::Wav).unwrap();
+        assert_eq!(first.file_name().unwrap(), "Song_ Part 1.wav");
         fs::write(&first, b"existing").unwrap();
         assert_eq!(
-            recording_path(&root, "Lied: Teil 1", OutputFormat::Wav)
+            recording_path(&root, "Song: Part 1", OutputFormat::Wav)
                 .unwrap()
                 .file_name()
                 .unwrap(),
-            "Lied_ Teil 1 (2).wav"
+            "Song_ Part 1 (2).wav"
         );
         assert_eq!(
             recording_path(&root, "CON", OutputFormat::Wav)
@@ -615,14 +662,14 @@ mod tests {
             "_CON.wav"
         );
         assert!(recording_path(&root, "... ", OutputFormat::Wav).is_err());
-        let existing_flac = root.join("Lied_ Teil 1 (2).flac");
+        let existing_flac = root.join("Song_ Part 1 (2).flac");
         fs::write(&existing_flac, b"existing flac").unwrap();
         assert_eq!(
-            recording_path(&root, "Lied: Teil 1", OutputFormat::Flac)
+            recording_path(&root, "Song: Part 1", OutputFormat::Flac)
                 .unwrap()
                 .file_name()
                 .unwrap(),
-            "Lied_ Teil 1 (3).wav"
+            "Song_ Part 1 (3).wav"
         );
         assert_eq!(fs::read(&existing_flac).unwrap(), b"existing flac");
         fs::remove_file(existing_flac).unwrap();
@@ -646,7 +693,7 @@ mod tests {
                 assert_eq!(load_subfolders_from(&path).unwrap(), wanted);
             }
         }
-        fs::write(&path, "tag\nmonat").unwrap();
+        fs::write(&path, "week\nmonth").unwrap();
         assert!(load_subfolders_from(&path).is_err());
     }
 
@@ -671,8 +718,8 @@ mod tests {
             by_playlist: true,
         };
         assert_eq!(
-            recording_folder(root, playlist_only, "06-12-2026", Some("Sommer")).unwrap(),
-            root.join("Sommer")
+            recording_folder(root, playlist_only, "06-12-2026", Some("Summer")).unwrap(),
+            root.join("Summer")
         );
         // Unusable name: no subfolder.
         assert_eq!(
@@ -680,7 +727,7 @@ mod tests {
             root.to_path_buf()
         );
         assert_eq!(
-            recording_folder(root, Subfolders::default(), "06-12-2026", Some("Sommer")).unwrap(),
+            recording_folder(root, Subfolders::default(), "06-12-2026", Some("Summer")).unwrap(),
             root.to_path_buf()
         );
     }

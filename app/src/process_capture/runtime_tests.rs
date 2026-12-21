@@ -3,12 +3,16 @@
 //! the standard output for a few seconds.
 
 #![allow(
+    unsafe_code,
+    reason = "Core Audio calls to list output devices in tests"
+)]
+#![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
     clippy::items_after_statements,
-    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+    reason = "Test signals and measurements with value ranges fixed in the tests; helpers stay next to their use"
 )]
 
 use std::f64::consts::TAU;
@@ -46,7 +50,7 @@ fn spawn_helper(hz: u32, grandchild_hz: Option<u32>, millis: u64) -> Child {
     if let Some(child) = grandchild_hz {
         command.env("PL_HELPER_CHILD_HZ", child.to_string());
     }
-    command.spawn().expect("Hilfsprozess starten")
+    command.spawn().expect("start helper process")
 }
 
 /// Ends the help process even if the test fails.
@@ -61,7 +65,7 @@ impl Drop for Owned {
 
 /// No independent test: Role of the aid process.
 #[test]
-#[ignore = "wird nur von anderen Tests als Hilfsprozess gestartet"]
+#[ignore = "only started by other tests as a helper process"]
 fn helper_process() {
     let Ok(hz) = std::env::var("PL_HELPER_HZ") else {
         return;
@@ -251,7 +255,7 @@ fn parent_pid() -> u32 {
             more = Process32NextW(snapshot, &raw mut entry);
         }
         windows::Win32::Foundation::CloseHandle(snapshot).unwrap();
-        found.expect("eigener Prozess")
+        found.expect("own process")
     }
 }
 
@@ -274,7 +278,7 @@ fn child_pid(parent: u32) -> u32 {
             more = Process32NextW(snapshot, &raw mut entry);
         }
         windows::Win32::Foundation::CloseHandle(snapshot).unwrap();
-        found.expect("eigener Testkindprozess")
+        found.expect("own test child process")
     }
 }
 
@@ -286,17 +290,17 @@ fn silent_target_start_stop_writes_valid_wav() {
     let recording = Recording::start(helper.0.id(), &path).expect("Start");
     std::thread::sleep(Duration::from_millis(500));
     assert!(!recording.is_finished());
-    assert!(!path.exists(), "Ziel entsteht erst beim Abschluss");
-    let summary = published(recording.stop().expect("Stopp"));
-    println!("stiller Stopp: {summary:?}");
+    assert!(!path.exists(), "target only appears on completion");
+    let summary = published(recording.stop().expect("stop"));
+    println!("silent stop: {summary:?}");
     assert_eq!(summary.reason, EndReason::Stopped);
     let left = read_left(&path);
     assert_eq!(left.len() as u64, summary.frames);
     // In the first run, a silent goal was not digitally zero, but ±1 LSB (consequence:
     // dithering of format conversion). More than just a foreign signal.
     let peak = left.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-    println!("stilles Ziel, Spitzenwert: {peak}");
-    assert!(peak <= 1.0, "stilles Ziel liefert Signal: {peak}");
+    println!("silent target, peak: {peak}");
+    assert!(peak <= 1.0, "silent target delivers a signal: {peak}");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 
     let again = Recording::start(helper.0.id(), &path).map(|_| ());
@@ -316,27 +320,27 @@ fn dropped_process_recording_removes_its_part_file() {
         match recording.try_event() {
             Ok(crate::process_loopback::Event::Started(_)) => break,
             Ok(crate::process_loopback::Event::Finished(result)) => {
-                panic!("vorzeitig beendet: {result:?}")
+                panic!("ended early: {result:?}")
             }
             Ok(_) | Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Err(error) => panic!("Arbeiter beendet: {error:?}"),
+            Err(error) => panic!("worker ended: {error:?}"),
         }
-        assert!(Instant::now() < deadline, "Aufnahme startet nicht");
+        assert!(Instant::now() < deadline, "recording does not start");
         std::thread::sleep(Duration::from_millis(10));
     }
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
         std::fs::read_dir(&dir).unwrap().count(),
         1,
-        "Teildatei während der Aufnahme"
+        "partial file during the recording"
     );
     let dropped = Instant::now();
     drop(recording);
-    println!("Verwerfen dauerte {:?}", dropped.elapsed());
+    println!("dropping took {:?}", dropped.elapsed());
     assert_eq!(
         std::fs::read_dir(&dir).unwrap().count(),
         0,
-        "Teildatei nach dem Verwerfen"
+        "partial file after dropping"
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -385,31 +389,28 @@ fn run_silent_render(helper: &mut Owned) {
         if let Some(status) = helper.0.try_wait().unwrap() {
             break status;
         }
-        assert!(Instant::now() < deadline, "Render-Hilfsprozess hängt");
+        assert!(Instant::now() < deadline, "render helper process hangs");
         std::thread::sleep(Duration::from_millis(20));
     };
-    assert!(
-        status.success(),
-        "Render-Hilfsprozess fehlgeschlagen: {status}"
-    );
+    assert!(status.success(), "render helper process failed: {status}");
 }
 
 #[test]
-#[ignore = "Windows-Laufzeittest mit stummem Renderstream"]
+#[ignore = "Windows runtime test with a silent render stream"]
 fn silent_render_start_reports_capture_gaps() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("silent-render.wav");
     let mut helper = silent_render_helper(None);
-    let recording = Recording::start(helper.0.id(), &path).expect("Aufnahmestart");
+    let recording = Recording::start(helper.0.id(), &path).expect("recording start");
     run_silent_render(&mut helper);
-    let summary = published(recording.stop().expect("Aufnahmestopp"));
+    let summary = published(recording.stop().expect("recording stop"));
     let samples = read_left(&path);
     assert!(samples.iter().all(|sample| sample.abs() <= 1.0));
-    println!("Stummer Renderstart: {summary:?}");
+    println!("silent render start: {summary:?}");
 }
 
 #[test]
-#[ignore = "Windows-Laufzeittest mit stummem Renderstream und kurzer Wartezeit"]
+#[ignore = "Windows runtime test with a silent render stream and a short wait"]
 fn silent_render_start_with_short_wait_reports_capture_gaps() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("silent-render-short-wait.wav");
@@ -428,46 +429,46 @@ fn silent_render_start_with_short_wait_reports_capture_gaps() {
     });
     started
         .recv_timeout(Duration::from_secs(5))
-        .expect("Aufnahmestart");
+        .expect("recording start");
     run_silent_render(&mut helper);
-    let summary = published(worker.join().unwrap().expect("Aufnahmestopp"));
+    let summary = published(worker.join().unwrap().expect("recording stop"));
     let samples = read_left(&path);
     assert!(samples.iter().all(|sample| sample.abs() <= 1.0));
-    println!("Stummer Renderstart, 5 ms Wartezeit: {summary:?}");
+    println!("silent render start, 5 ms wait: {summary:?}");
 }
 
 #[test]
-#[ignore = "Windows-Laufzeittest mit sehr leisem Testton und zweitem Renderstream"]
+#[ignore = "Windows runtime test with a very quiet test tone and a second render stream"]
 fn render_start_while_tone_is_playing() {
     const HZ: u32 = 937;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("render-start-tone.wav");
     let mut helper = silent_render_helper(Some(HZ));
     std::thread::sleep(Duration::from_secs(1));
-    let recording = Recording::start(helper.0.id(), &path).expect("Aufnahmestart");
+    let recording = Recording::start(helper.0.id(), &path).expect("recording start");
     let first_start = recording.start_time();
     let second_path = dir.path().join("render-start-tone-second.wav");
     let second = Recording::start(child_pid(helper.0.id()), &second_path)
-        .expect("Aufnahmestart des tongebenden Kindprozesses");
+        .expect("recording start of the child process playing the tone");
     let second_start = second.start_time();
     run_silent_render(&mut helper);
-    let summary = published(recording.stop().expect("Aufnahmestopp"));
-    let second_summary = published(second.stop().expect("Zweiter Aufnahmestopp"));
+    let summary = published(recording.stop().expect("recording stop"));
+    let second_summary = published(second.stop().expect("second recording stop"));
     let samples = read_left(&path);
     let second_samples = read_left(&second_path);
     let tone_amplitude = amplitude(&samples, f64::from(HZ));
     assert!(
         tone_amplitude >= PRESENT_AT_LEAST,
-        "Testton fehlt: {tone_amplitude}"
+        "test tone missing: {tone_amplitude}"
     );
     let child_amplitude = amplitude(&second_samples, f64::from(HZ));
     assert!(
         child_amplitude >= PRESENT_AT_LEAST,
-        "Testton in Kindprozessaufnahme fehlt: {child_amplitude}"
+        "test tone missing in the child process recording: {child_amplitude}"
     );
-    println!("Renderstart mit Testton: {summary:?}, Amplitude {tone_amplitude:.2}");
+    println!("render start with test tone: {summary:?}, amplitude {tone_amplitude:.2}");
     println!(
-        "Aufnahme nur des tongebenden Kindprozesses: {second_summary:?}; Amplitude {child_amplitude:.2}, Startabstand {} Ticks",
+        "recording of only the child process playing the tone: {second_summary:?}; amplitude {child_amplitude:.2}, start offset {} ticks",
         second_start.abs_diff(first_start)
     );
 
@@ -504,13 +505,13 @@ fn render_start_while_tone_is_playing() {
                 (squared / WINDOW as f64).sqrt()
             };
             println!(
-                "Tonphase 40 ms nach Lücke [{start}, {end}): RMS mit Lücke {:.2}, ohne Lücke {:.2}",
+                "tone phase 40 ms after gap [{start}, {end}): RMS with gap {:.2}, without gap {:.2}",
                 error(0),
                 error(end - start)
             );
             let second_offset =
                 ((i128::from(first_start) - i128::from(second_start)) * 48_000 / 10_000_000) as i64;
-            println!("Relativer Frameabstand der zweiten Aufnahme: {second_offset}");
+            println!("relative frame offset of the second recording: {second_offset}");
             for block in 0..10 {
                 let begin = end + block * WINDOW;
                 let limit = (begin + WINDOW).min(samples.len());
@@ -533,7 +534,7 @@ fn render_start_while_tone_is_playing() {
                             .sqrt()
                     });
                 println!(
-                    "RMS nach Lücke, +{} ms: {rms:.2}, zweite Aufnahme {second_rms:?}",
+                    "RMS after gap, +{} ms: {rms:.2}, second recording {second_rms:?}",
                     block * 20
                 );
             }
@@ -550,18 +551,18 @@ fn target_exit_ends_recording() {
     helper.0.wait().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !recording.is_finished() {
-        assert!(Instant::now() < deadline, "Ende des Ziels nicht bemerkt");
+        assert!(Instant::now() < deadline, "end of the target not noticed");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let summary = published(recording.stop().expect("Abschluss"));
-    println!("Zielende: {summary:?}");
+    let summary = published(recording.stop().expect("completion"));
+    println!("target end: {summary:?}");
     assert_eq!(summary.reason, EndReason::TargetExited);
     assert_eq!(read_left(&path).len() as u64, summary.frames);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
-#[ignore = "spielt leise Testtöne auf dem Standardausgang"]
+#[ignore = "plays quiet test tones on the default output"]
 fn only_the_selected_tree_is_captured() {
     let dir = temp_dir("tones");
     // A plays 1000 Hz and has a child with 600 Hz; B is independent of A.
@@ -572,8 +573,8 @@ fn only_the_selected_tree_is_captured() {
     let rec_a = Recording::start(a.0.id(), &path_a).expect("Start A");
     let rec_b = Recording::start(b.0.id(), &path_b).expect("Start B");
     std::thread::sleep(Duration::from_millis(2500));
-    let sum_a = published(rec_a.stop().expect("Stopp A"));
-    let sum_b = published(rec_b.stop().expect("Stopp B"));
+    let sum_a = published(rec_a.stop().expect("stop A"));
+    let sum_b = published(rec_b.stop().expect("stop B"));
     println!("A {sum_a:?}\nB {sum_b:?}");
     let mut results = Vec::new();
     for (name, path, expected) in [
@@ -583,7 +584,7 @@ fn only_the_selected_tree_is_captured() {
         let signal = read_left(path);
         for (hz, present) in [1000.0, 600.0, 1700.0].into_iter().zip(expected) {
             let value = amplitude(&signal, hz);
-            println!("{name} {hz} Hz: Amplitude {value:.2} (erwartet vorhanden: {present})");
+            println!("{name} {hz} Hz: amplitude {value:.2} (expected present: {present})");
             results.push(if present {
                 value >= PRESENT_AT_LEAST
             } else {
@@ -600,20 +601,20 @@ fn only_the_selected_tree_is_captured() {
 /// (first active device except the standard device). Without a second device, the test ends
 /// with a hint.
 #[test]
-#[ignore = "spielt leise Testtöne auf einem zweiten Ausgabegerät"]
+#[ignore = "plays quiet test tones on a second output device"]
 fn tone_on_a_second_device_is_captured() {
     let (devices, default) = render_devices();
     for id in &devices {
         println!(
-            "Gerät {id}{}",
-            if *id == default { " – Standard" } else { "" }
+            "device {id}{}",
+            if *id == default { " – default" } else { "" }
         );
     }
     let Some(second) = devices.iter().find(|id| **id != default).cloned() else {
-        println!("Kein zweites aktives Wiedergabegerät; nichts zu messen.");
+        println!("No second active playback device; nothing to measure.");
         return;
     };
-    println!("Gewählt: {second}");
+    println!("chosen: {second}");
     let dir = temp_dir("second-device");
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
@@ -634,33 +635,36 @@ fn tone_on_a_second_device_is_captured() {
     let on_default = Owned(spawn_helper(1700, None, 5000));
     std::thread::sleep(Duration::from_millis(800));
     let (path_second, path_default) = (dir.join("second.wav"), dir.join("default.wav"));
-    let rec_second = Recording::start(on_second.0.id(), &path_second).expect("Start zweites Gerät");
-    let rec_default = Recording::start(on_default.0.id(), &path_default).expect("Start Standard");
+    let rec_second = Recording::start(on_second.0.id(), &path_second).expect("start second device");
+    let rec_default = Recording::start(on_default.0.id(), &path_default).expect("start default");
     std::thread::sleep(Duration::from_millis(2500));
-    let sum_second = published(rec_second.stop().expect("Stopp zweites Gerät"));
-    let sum_default = published(rec_default.stop().expect("Stopp Standard"));
+    let sum_second = published(rec_second.stop().expect("stop second device"));
+    let sum_default = published(rec_default.stop().expect("stop default"));
     println!(
-        "zweites Gerät {sum_second:?}
-Standard {sum_default:?}"
+        "second device {sum_second:?}
+default {sum_default:?}"
     );
     let second_1000 = amplitude(&read_left(&path_second), 1000.0);
     let second_1700 = amplitude(&read_left(&path_second), 1700.0);
     let default_1700 = amplitude(&read_left(&path_default), 1700.0);
     println!(
-        "Aufnahme zweites Gerät: 1000 Hz {second_1000:.2}, 1700 Hz {second_1700:.2}; Gegenprobe Standard 1700 Hz {default_1700:.2}"
+        "recording second device: 1000 Hz {second_1000:.2}, 1700 Hz {second_1700:.2}; cross-check default 1700 Hz {default_1700:.2}"
     );
     std::fs::remove_dir_all(dir).unwrap();
-    assert!(default_1700 >= PRESENT_AT_LEAST, "Gegenprobe ohne Ton");
-    assert!(second_1700 <= ABSENT_AT_MOST, "fremder Ton in der Aufnahme");
+    assert!(default_1700 >= PRESENT_AT_LEAST, "cross-check without tone");
+    assert!(
+        second_1700 <= ABSENT_AT_MOST,
+        "foreign tone in the recording"
+    );
     assert!(
         second_1000 >= PRESENT_AT_LEAST,
-        "Ton des zweiten Geräts fehlt"
+        "tone of the second device missing"
     );
 }
 
 /// Length of the recording against the elapsed time (silent own goal).
 #[test]
-#[ignore = "läuft eine Minute"]
+#[ignore = "runs for one minute"]
 fn one_minute_duration_matches_clock() {
     let dir = temp_dir("long");
     let path = dir.join("a.wav");
@@ -669,10 +673,10 @@ fn one_minute_duration_matches_clock() {
     let started = Instant::now();
     std::thread::sleep(Duration::from_secs(60));
     let elapsed = started.elapsed().as_secs_f64();
-    let summary = published(recording.stop().expect("Stopp"));
+    let summary = published(recording.stop().expect("stop"));
     let seconds = summary.frames as f64 / 48_000.0;
     println!(
-        "Uhr {elapsed:.3} s, WAV {seconds:.3} s, Abweichung {:+.1} ms",
+        "clock {elapsed:.3} s, WAV {seconds:.3} s, deviation {:+.1} ms",
         (seconds - elapsed) * 1000.0
     );
     assert_eq!(read_left(&path).len() as u64, summary.frames);
@@ -701,7 +705,7 @@ fn surviving_child_does_not_keep_recording_alive() {
     parent.0.wait().unwrap();
     let ended = Instant::now();
     while !recording.is_finished() {
-        assert!(ended.elapsed() < Duration::from_secs(2), "läuft weiter");
+        assert!(ended.elapsed() < Duration::from_secs(2), "keeps running");
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(
@@ -712,7 +716,7 @@ fn surviving_child_does_not_keep_recording_alive() {
 }
 
 #[test]
-#[ignore = "wird nur von anderen Tests als Hilfsprozess gestartet"]
+#[ignore = "only started by other tests as a helper process"]
 fn orphaning_helper() {
     if std::env::var("PL_ORPHAN").is_ok() {
         // The silent child ends itself after 4 seconds.
@@ -732,8 +736,8 @@ fn many_start_stop_cycles_leave_only_finished_files() {
         if n % 2 == 0 {
             std::thread::sleep(Duration::from_millis(30));
         }
-        let summary = published(recording.stop().expect("Stopp"));
-        assert_eq!(read_left(&path).len() as u64, summary.frames, "Lauf {n}");
+        let summary = published(recording.stop().expect("stop"));
+        assert_eq!(read_left(&path).len() as u64, summary.frames, "run {n}");
     }
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 40);
     std::fs::remove_dir_all(dir).unwrap();
@@ -754,6 +758,6 @@ fn dropping_a_recording_leaves_no_file() {
 
 /// Publishes a successful recording and delivers its key figures.
 fn published(captured: Captured) -> Summary {
-    captured.wav.publish().expect("Veröffentlichung");
+    captured.wav.publish().expect("publishing");
     captured.summary
 }

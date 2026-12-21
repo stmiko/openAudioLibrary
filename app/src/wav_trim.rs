@@ -51,7 +51,10 @@ fn layout(reader: &mut (impl Read + Seek)) -> io::Result<Layout> {
         if &chunk[0..4] == b"fmt " {
             let mut body = [0_u8; 16];
             if size < 16 {
-                return Err(invalid("fmt-Block zu kurz"));
+                return Err(invalid(crate::tr!(
+                    "fmt-Block zu kurz",
+                    "fmt chunk too short"
+                )));
             }
             reader.read_exact(&mut body)?;
             let tag = u16::from_le_bytes([body[0], body[1]]);
@@ -68,7 +71,8 @@ fn layout(reader: &mut (impl Read + Seek)) -> io::Result<Layout> {
             }
             format = Some((channels, sample_rate));
         } else if &chunk[0..4] == b"data" {
-            let (channels, sample_rate) = format.ok_or_else(|| invalid("data vor fmt"))?;
+            let (channels, sample_rate) =
+                format.ok_or_else(|| invalid(crate::tr!("data vor fmt", "data before fmt")))?;
             return Ok(Layout {
                 channels,
                 sample_rate,
@@ -167,7 +171,7 @@ pub fn trim_leading(path: &Path, skip: u64) -> io::Result<u64> {
         .file_name()
         .ok_or_else(|| invalid(tr!("Pfad ohne Dateinamen", "path without file name")))?
         .to_os_string();
-    temp_name.push(".zuschnitt.part");
+    temp_name.push(".trim.part");
     let temp: PathBuf = path.with_file_name(temp_name);
     // An already existing partial file does not belong to this call and remains untouched.
     let file = File::options().write(true).create_new(true).open(&temp)?;
@@ -217,7 +221,7 @@ fn with_removal(error: io::Error, temp: &Path) -> io::Error {
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
     clippy::items_after_statements,
-    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+    reason = "Test signals and measurements with value ranges fixed in the tests; helpers stay next to their use"
 )]
 mod tests {
     use super::*;
@@ -295,13 +299,13 @@ mod tests {
         std::fs::write(&path, &float).unwrap();
         assert!(first_signal_frame(&path).is_err());
         assert!(trim_leading(&path, 0).is_err());
-        assert!(first_signal_frame(&dir.path().join("fehlt.wav")).is_err());
+        assert!(first_signal_frame(&dir.path().join("missing.wav")).is_err());
     }
 
     #[test]
     fn trim_removes_leading_frames_and_keeps_the_rest() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("Titel.wav");
+        let path = dir.path().join("Track.wav");
         std::fs::write(&path, wav(&[0, 1, -1, 0, 300, -300, 7, 8], true)).unwrap();
         assert_eq!(trim_leading(&path, 2).unwrap(), 2);
         assert_eq!(samples_of(&path), [300, -300, 7, 8]);
@@ -313,7 +317,7 @@ mod tests {
     #[test]
     fn trim_of_zero_frames_rewrites_the_same_samples() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("Titel.wav");
+        let path = dir.path().join("Track.wav");
         std::fs::write(&path, wav(&[5, 6, 7, 8], false)).unwrap();
         assert_eq!(trim_leading(&path, 0).unwrap(), 2);
         assert_eq!(samples_of(&path), [5, 6, 7, 8]);
@@ -322,16 +326,16 @@ mod tests {
     #[test]
     fn failed_trim_keeps_the_original() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("Titel.wav");
+        let path = dir.path().join("Track.wav");
         let original = wav(&[0, 0, 9, 9], false);
         std::fs::write(&path, &original).unwrap();
         assert!(trim_leading(&path, 2).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);
         // Skip trimming if the partial file already exists. Leave that file untouched.
-        let blocker = dir.path().join("Titel.wav.zuschnitt.part");
-        std::fs::write(&blocker, b"alt").unwrap();
+        let blocker = dir.path().join("Track.wav.trim.part");
+        std::fs::write(&blocker, b"old").unwrap();
         assert!(trim_leading(&path, 1).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);
-        assert_eq!(std::fs::read(&blocker).unwrap(), b"alt");
+        assert_eq!(std::fs::read(&blocker).unwrap(), b"old");
     }
 }

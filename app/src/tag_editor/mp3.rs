@@ -78,7 +78,7 @@ impl Parsed {
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
-    reason = "Testdaten mit im Test festgelegten, kleinen Werten"
+    reason = "Test data with small values fixed in the tests"
 )]
 mod tests {
     use super::*;
@@ -91,7 +91,7 @@ mod tests {
         let parsed = Parsed::read(&mut Cursor::new(&audio)).unwrap();
         assert_eq!(parsed.tags().0, Fields::default());
         let changes = Changes {
-            text: vec![(Field::Title, Some("Titel".into()))],
+            text: vec![(Field::Title, Some("Track".into()))],
             cover: None,
         };
         let plan = parsed.plan(&changes).unwrap();
@@ -102,7 +102,7 @@ mod tests {
         assert!(out.starts_with(b"ID3\x03"));
         assert!(out.ends_with(&audio));
         let again = Parsed::read(&mut Cursor::new(&out)).unwrap();
-        assert_eq!(again.tags().0.title.as_deref(), Some("Titel"));
+        assert_eq!(again.tags().0.title.as_deref(), Some("Track"));
         assert_eq!(again.audio_start as usize, out.len() - audio.len());
 
         // A second save replaces the tag instead of adding another one to the front.

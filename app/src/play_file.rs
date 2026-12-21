@@ -1,5 +1,7 @@
 //! Opens a recorded file in the program that Windows has set for its file type.
 
+#![allow(unsafe_code, reason = "ShellExecuteW call")]
+
 use std::path::Path;
 
 #[cfg(test)]
@@ -40,8 +42,9 @@ pub fn open(path: &Path) -> Result<(), String> {
     if code > 32 {
         Ok(())
     } else {
-        Err(format!(
-            "Windows konnte die Datei nicht öffnen (Code {code})"
+        Err(crate::trf!(
+            "Windows konnte die Datei nicht öffnen (Code {code})",
+            "Windows could not open the file (code {code})"
         ))
     }
 }
@@ -49,7 +52,7 @@ pub fn open(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 #[expect(
     clippy::unnecessary_wraps,
-    reason = "Testfassung mit derselben Signatur wie die Windows-Fassung"
+    reason = "Test version with the same signature as the Windows version"
 )]
 pub fn open(path: &Path) -> Result<(), String> {
     OPENED.with(|opened| opened.borrow_mut().push(path.to_path_buf()));

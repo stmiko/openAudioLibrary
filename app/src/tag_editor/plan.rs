@@ -171,11 +171,11 @@ mod tests {
     fn writes_and_checks_new_and_copied_parts() {
         let old: Vec<u8> = (0..200u8).collect();
         let mut plan = Plan::default();
-        plan.bytes(b"NEU".to_vec());
+        plan.bytes(b"NEW".to_vec());
         plan.copy(10, 100);
         plan.bytes(Vec::new());
         plan.copy(150, 0);
-        plan.bytes(b"ENDE".to_vec());
+        plan.bytes(b"DONE".to_vec());
         assert_eq!(plan.pieces.len(), 3);
         assert_eq!(plan.output_len(), 107);
         assert_eq!(plan.moved(10), Some(3));
@@ -184,7 +184,7 @@ mod tests {
         assert_eq!(plan.moved(0), None);
         let mut out = Vec::new();
         plan.write(&mut Cursor::new(&old), &mut out).unwrap();
-        assert_eq!(&out[..3], b"NEU");
+        assert_eq!(&out[..3], b"NEW");
         assert_eq!(&out[3..103], &old[10..110]);
         plan.check(&mut Cursor::new(&old), &mut Cursor::new(&out))
             .unwrap();

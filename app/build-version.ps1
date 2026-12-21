@@ -12,11 +12,11 @@ function Get-PackageVersion {
     $manifest = [System.IO.File]::ReadAllText($ManifestPath)
     $package = [regex]::Match($manifest, '(?ms)^\[package\][^\r\n]*\r?\n.*?(?=^\[|\z)')
     if (-not $package.Success) {
-        throw 'Der Abschnitt [package] fehlt in Cargo.toml.'
+        throw 'The [package] section is missing in Cargo.toml.'
     }
     $version = [regex]::Match($package.Value, '(?m)^version[ \t]*=[ \t]*"(\d+)\.(\d+)\.(\d+)"')
     if (-not $version.Success) {
-        throw 'In [package] wurde keine Version im Format MAJOR.MINOR.PATCH gefunden.'
+        throw 'No version in the format MAJOR.MINOR.PATCH was found in [package].'
     }
     [pscustomobject]@{
         Prefix = '{0}.{1}' -f $version.Groups[1].Value, $version.Groups[2].Value

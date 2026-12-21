@@ -161,20 +161,20 @@ mod tests {
     #[test]
     fn breaking_off_marks_the_last_position_once() {
         let mut take = started(None);
-        take.break_off("Wiedergabe unterbrochen");
+        take.break_off("playback interrupted");
         assert_eq!(take.broken_at, Some(65.0));
         take.position = 70.0;
-        take.break_off("späterer Grund");
+        take.break_off("later reason");
         assert_eq!(take.broken_at, Some(65.0));
-        assert_eq!(take.end, End::Failed("Wiedergabe unterbrochen".into()));
+        assert_eq!(take.end, End::Failed("playback interrupted".into()));
 
         // Before the start of the track and after the end of the track, there is no
         // position.
         let mut take = Take::default();
-        take.break_off("kein Titelstart");
+        take.break_off("no track start");
         assert_eq!(take.broken_at, None);
         let mut take = started(Some(500));
-        take.break_off("nach dem Ende");
+        take.break_off("after the end");
         assert_eq!(take.broken_at, None);
         assert!(matches!(take.end, End::Failed(_)));
     }
@@ -202,22 +202,22 @@ mod tests {
             about: None,
             completed,
         };
-        let old = candidate(save("alt.wav", false), Some(100));
-        let new = candidate(save("neu.wav", true), Some(200));
-        let gone = candidate(dir.path().join("fehlt.wav"), Some(300));
+        let old = candidate(save("old.wav", false), Some(100));
+        let new = candidate(save("new.wav", true), Some(200));
+        let gone = candidate(dir.path().join("missing.wav"), Some(300));
         let take = load_newest(vec![old.clone(), new, gone.clone()])
             .unwrap()
             .unwrap();
-        assert_eq!(take.title, "neu");
+        assert_eq!(take.title, "new");
         assert_eq!(take.duration, 2.0);
         assert_eq!(take.gaps(), 1);
         assert_eq!(take.end, End::Saved);
         assert!(load_newest(vec![gone]).unwrap().is_none());
 
         // Without a closing time, the change time counts, i.e. from even here.
-        let broken = dir.path().join("defekt.wav");
-        std::fs::write(&broken, b"keine WAV").unwrap();
+        let broken = dir.path().join("broken.wav");
+        std::fs::write(&broken, b"no WAV").unwrap();
         let error = load_newest(vec![old, candidate(broken, None)]).unwrap_err();
-        assert!(error.contains("defekt.wav"), "{error}");
+        assert!(error.contains("broken.wav"), "{error}");
     }
 }

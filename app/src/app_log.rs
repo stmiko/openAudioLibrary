@@ -8,6 +8,11 @@
 //! Access data, cookies, addresses with parameters, profile paths and audio content do not
 //! belong in messages.
 
+#![allow(
+    unsafe_code,
+    reason = "Windows time zone conversion for local timestamps"
+)]
+
 use std::collections::VecDeque;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -73,16 +78,29 @@ impl Area {
         Area::History,
     ];
 
-    /// Designation of the advertisement and copy.
+    /// Name in the log lines; always English like the log.
     pub fn label(self) -> &'static str {
         match self {
             Area::App => "App",
-            Area::Webplayer => "Webplayer",
-            Area::Recognition => "Erkennung",
-            Area::Tasks => "Aufgaben",
-            Area::Recording => "Aufnahme",
-            Area::Output => "Ausgabe",
-            Area::History => "Verlauf",
+            Area::Webplayer => "Web player",
+            Area::Recognition => "Recognition",
+            Area::Tasks => "Tasks",
+            Area::Recording => "Recording",
+            Area::Output => "Output",
+            Area::History => "History",
+        }
+    }
+
+    /// Name in the area filter of the log window, in the interface language.
+    pub fn screen_label(self) -> &'static str {
+        match self {
+            Area::App => "App",
+            Area::Webplayer => crate::tr!("Webplayer", "Web player"),
+            Area::Recognition => crate::tr!("Erkennung", "Recognition"),
+            Area::Tasks => crate::tr!("Aufgaben", "Tasks"),
+            Area::Recording => crate::tr!("Aufnahme", "Recording"),
+            Area::Output => crate::tr!("Ausgabe", "Output"),
+            Area::History => crate::tr!("Verlauf", "History"),
         }
     }
 }
@@ -164,8 +182,9 @@ pub fn open_file(dir: &Path) -> io::Result<PathBuf> {
     if let Err(error) = started {
         return Err(io::Error::new(
             error.kind(),
-            format!(
+            crate::trf!(
                 "Schreibthread für {} nicht gestartet: {error}",
+                "Writing thread for {} not started: {error}",
                 opened.path.display()
             ),
         ));
@@ -174,23 +193,17 @@ pub fn open_file(dir: &Path) -> io::Result<PathBuf> {
     *target = FileTarget::Writing(sender, generation);
     // Only after reporting release, `record` blocks the same Mutex.
     drop(target);
-    info(
-        Area::App,
-        format!("Protokolldatei: {}", opened.path.display()),
-    );
+    info(Area::App, format!("Log file: {}", opened.path.display()));
     for old in &opened.removed {
         debug(
             Area::App,
-            format!("Ältere Protokolldatei entfernt: {}", old.display()),
+            format!("Older log file removed: {}", old.display()),
         );
     }
     for (old, error) in &opened.failed {
         info(
             Area::App,
-            format!(
-                "Ältere Protokolldatei nicht entfernt ({}): {error}",
-                old.display()
-            ),
+            format!("Older log file not removed ({}): {error}", old.display()),
         );
     }
     Ok(opened.path)
@@ -217,7 +230,7 @@ fn write_file(
             if dropped > 0 {
                 writeln!(
                     out,
-                    "{dropped} Meldungen fehlen hier, die Warteschlange war voll."
+                    "{dropped} messages are missing here, the queue was full."
                 )?;
             }
             out.flush()?;
@@ -234,7 +247,7 @@ fn write_file(
             utc_ms: now_ms(),
             level: Level::Info,
             area: Area::App,
-            text: format!("Protokolldatei: Schreiben abgebrochen: {error}"),
+            text: format!("Log file: writing stopped: {error}"),
         });
     }
 }
@@ -327,7 +340,7 @@ fn send_to_ui(entry: Entry) {
 /// Collected messages together with filters of the display.
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "Jeder Schalter ist eine eigene Einstellung des Protokollfensters"
+    reason = "Each switch is a separate setting of the log window"
 )]
 pub struct Logbook {
     entries: VecDeque<Entry>,
@@ -427,10 +440,10 @@ impl Default for Logbook {
     }
 }
 
-/// A line in the form `Zeit  STUFE  Bereich  Text`.
+/// A line in the form `time  LEVEL  area  text`.
 pub fn line(entry: &Entry, clock: impl Fn(u64) -> String) -> String {
     format!(
-        "{}  {:<5}  {:<9}  {}",
+        "{}  {:<5}  {:<11}  {}",
         clock(entry.utc_ms),
         entry.level.label(),
         entry.area.label(),
@@ -481,7 +494,6 @@ pub fn utc_clock(utc_ms: u64) -> String {
 
 /// Local time to milliseconds since 1970 in UTC, in the same parts as [`utc_parts`]; `None`
 /// if the conversion fails.
-#[cfg(target_os = "windows")]
 fn local_parts(utc_ms: u64) -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
     use windows::Win32::Foundation::SYSTEMTIME;
     use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
@@ -511,12 +523,6 @@ fn local_parts(utc_ms: u64) -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
         u64::from(local.wSecond),
         u64::from(local.wMilliseconds),
     ))
-}
-
-/// Without Windows time zone conversion, there is no local time.
-#[cfg(not(target_os = "windows"))]
-fn local_parts(_utc_ms: u64) -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
-    None
 }
 
 /// Time `HH:MM:SS.mmm` in the time zone of the system. If the conversion fails, the UTC time
@@ -555,7 +561,7 @@ fn file_stamp(utc_ms: u64) -> String {
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
     clippy::items_after_statements,
-    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+    reason = "Test signals and measurements with value ranges fixed in the tests; helpers stay next to their use"
 )]
 mod tests {
     use super::*;
@@ -629,7 +635,7 @@ mod tests {
             1_798_720_496_789,
             Level::Info,
             Area::Tasks,
-            "Titel gespeichert",
+            "Track saved",
         ));
         book.push(entry(
             1_798_720_497_000,
@@ -639,8 +645,8 @@ mod tests {
         ));
         assert_eq!(
             book.visible_text(utc_clock),
-            "12:34:57.000 UTC  DEBUG  Erkennung  Start\n\
-             12:34:56.789 UTC  INFO   Aufgaben   Titel gespeichert"
+            "12:34:57.000 UTC  DEBUG  Recognition  Start\n\
+             12:34:56.789 UTC  INFO   Tasks        Track saved"
         );
         assert_eq!(Logbook::new().visible_text(utc_clock), "");
     }
@@ -653,10 +659,10 @@ mod tests {
         book.attach(receiver);
         assert!(!book.pull());
         sender
-            .send(entry(5, Level::Info, Area::Output, "eins"))
+            .send(entry(5, Level::Info, Area::Output, "one"))
             .unwrap();
         sender
-            .send(entry(6, Level::Debug, Area::Output, "zwei"))
+            .send(entry(6, Level::Debug, Area::Output, "two"))
             .unwrap();
         assert!(book.pull());
         assert_eq!(book.len(), 2);
@@ -675,17 +681,17 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
-        info(Area::App, "Protokolltest INFO");
-        debug(Area::History, "Protokolltest DEBUG");
-        warn(Area::Recording, "Protokolltest WARN");
+        info(Area::App, "LogTest INFO");
+        debug(Area::History, "LogTest DEBUG");
+        warn(Area::Recording, "LogTest WARN");
         // Other tests run in parallel and can also send messages.
         let ours: Vec<Entry> = receiver
             .try_iter()
-            .filter(|entry| entry.text.starts_with("Protokolltest"))
+            .filter(|entry| entry.text.starts_with("LogTest"))
             .collect();
         assert_eq!(ours.len(), 3);
         assert_eq!(ours[2].level, Level::Warn);
-        assert!(line(&ours[2], utc_clock).contains("  WARN   Aufnahme"));
+        assert!(line(&ours[2], utc_clock).contains("  WARN   Recording"));
         assert_eq!(ours[0].level, Level::Info);
         assert_eq!(ours[0].area, Area::App);
         assert_eq!(ours[1].level, Level::Debug);
@@ -713,29 +719,26 @@ mod tests {
     #[test]
     fn switching_the_folder_closes_the_old_file_and_continues_in_the_new() {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-logs");
-        let (first_dir, second_dir) = (base.join("erster"), base.join("zweiter"));
+        let (first_dir, second_dir) = (base.join("first"), base.join("second"));
         let first = open_file(&first_dir).unwrap();
-        info(Area::App, "Wechseltest vor dem Wechsel");
+        info(Area::App, "SwitchTest before the switch");
         let second = open_file(&second_dir).unwrap();
-        info(Area::App, "Wechseltest nach dem Wechsel");
+        info(Area::App, "SwitchTest after the switch");
         assert_eq!(first.parent(), Some(first_dir.as_path()));
         assert_eq!(second.parent(), Some(second_dir.as_path()));
         let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !read(&second).contains("Wechseltest nach dem Wechsel")
-            || !read(&first).contains("Wechseltest vor dem Wechsel")
+        while !read(&second).contains("SwitchTest after the switch")
+            || !read(&first).contains("SwitchTest before the switch")
         {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "Dateien unvollständig"
-            );
+            assert!(std::time::Instant::now() < deadline, "files incomplete");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let (old, new) = (read(&first), read(&second));
-        assert!(!old.contains("Wechseltest nach dem Wechsel"), "{old}");
-        assert!(!new.contains("Wechseltest vor dem Wechsel"), "{new}");
+        assert!(!old.contains("SwitchTest after the switch"), "{old}");
+        assert!(!new.contains("SwitchTest before the switch"), "{new}");
         assert!(
-            new.contains(&format!("Protokolldatei: {}", second.display())),
+            new.contains(&format!("Log file: {}", second.display())),
             "{new}"
         );
     }
@@ -753,10 +756,10 @@ mod tests {
     #[test]
     fn writer_puts_backlog_first_and_one_line_per_message() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("Protokoll.log");
+        let path = dir.path().join("Test.log");
         let file = std::fs::File::create(&path).unwrap();
         let (sender, receiver) = mpsc::sync_channel(4);
-        let backlog = vec![entry(1_798_720_496_000, Level::Info, Area::App, "vorher")];
+        let backlog = vec![entry(1_798_720_496_000, Level::Info, Area::App, "before")];
         let writer =
             std::thread::spawn(move || write_file(BufWriter::new(file), &backlog, &receiver, 0));
         sender
@@ -764,7 +767,7 @@ mod tests {
                 1_798_720_497_000,
                 Level::Debug,
                 Area::Recording,
-                "danach",
+                "after",
             ))
             .unwrap();
         drop(sender);
@@ -772,15 +775,14 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2, "{text}");
-        assert!(lines[0].ends_with("INFO   App        vorher"), "{text}");
-        assert!(lines[1].ends_with("DEBUG  Aufnahme   danach"), "{text}");
+        assert!(lines[0].ends_with("INFO   App          before"), "{text}");
+        assert!(lines[1].ends_with("DEBUG  Recording    after"), "{text}");
         assert!(
             lines[0].starts_with(&local_date_time(1_798_720_496_000)),
             "{text}"
         );
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn local_clock_has_clock_format() {
         let text = local_clock(1_798_720_496_789);

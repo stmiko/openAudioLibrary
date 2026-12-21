@@ -1,6 +1,8 @@
 //! Levels of written samples in 50 ms blocks for display during recording. These
 //! measurements leave the file unchanged.
 
+#![forbid(unsafe_code)]
+
 use std::sync::{Arc, Mutex};
 
 use super::wav::SAMPLE_RATE;

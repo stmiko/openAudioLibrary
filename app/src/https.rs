@@ -1,5 +1,7 @@
 //! HTTPS requests via `WinHTTP`. Windows handles proxy settings and certificate validation.
 
+#![allow(unsafe_code, reason = "WinHTTP calls")]
+
 use std::{ffi::c_void, io, time::Duration};
 
 use crate::{tr, trf};
@@ -183,7 +185,10 @@ pub fn get(host: &str, path: &str, user_agent: &str, max_bytes: usize) -> io::Re
                 .map_err(|error| other(tr!("Lesen", "read"), &error))?;
             let read = usize::try_from(read).unwrap_or(usize::MAX);
             let Some(chunk) = buffer.get(..read) else {
-                return Err(io::Error::other("WinHTTP meldet mehr Bytes als gelesen"));
+                return Err(io::Error::other(crate::tr!(
+                    "WinHTTP meldet mehr Bytes als gelesen",
+                    "WinHTTP reports more bytes than were read"
+                )));
             };
             if chunk.is_empty() {
                 break;
@@ -241,17 +246,14 @@ mod tests {
         let timeout =
             windows::core::Error::from(windows::core::HRESULT::from_win32(ERROR_WINHTTP_TIMEOUT));
         assert_eq!(timeout.code().0.cast_unsigned(), 0x8007_2EE2);
-        let error = other("Antwort", &timeout);
+        let error = other("response", &timeout);
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(
-            error.to_string().starts_with("Zeitüberschreitung"),
-            "{error}"
-        );
+        assert!(error.to_string().starts_with("Timeout"), "{error}");
 
         let unknown = windows::core::Error::from(windows::core::HRESULT::from_win32(12_999));
-        let error = other("Senden", &unknown).to_string();
-        assert!(error.starts_with("Netzwerkfehler (Senden"), "{error}");
+        let error = other("send", &unknown).to_string();
+        assert!(error.starts_with("Network error (send"), "{error}");
         // Without a system text the step and the code remain for the log.
-        assert!(error.contains("Code 0x800732C7"), "{error}");
+        assert!(error.contains("code 0x800732C7"), "{error}");
     }
 }

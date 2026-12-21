@@ -5,6 +5,8 @@
 //! (`investigation.cany/investigation/browse-view-proof`), the muted view's test tone was
 //! absent from the recording and the first view continued without gaps.
 
+#![allow(unsafe_code, reason = "WebView2 COM call to mute the view")]
+
 use std::sync::mpsc::Sender;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Environment, ICoreWebView2_8};
@@ -81,7 +83,7 @@ pub fn open(
             "Muting failed: {error}"
         )
     })?;
-    app_log::info(app_log::Area::Webplayer, "Ansicht zum Stöbern geöffnet");
+    app_log::info(app_log::Area::Webplayer, "Browsing view opened");
     Ok(view)
 }
 

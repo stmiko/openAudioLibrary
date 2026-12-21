@@ -298,7 +298,7 @@ impl Parsed {
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
-    reason = "Testdaten mit im Test festgelegten, kleinen Werten"
+    reason = "Test data with small values fixed in the tests"
 )]
 mod tests {
     use super::*;
@@ -343,12 +343,12 @@ mod tests {
         // Set up a recording of the app: fmt, data, LIST/INFO, id3.
         let data: Vec<u8> = (0..400u32).map(|n| (n * 7) as u8).collect();
         let mut info = b"INFO".to_vec();
-        info.extend(chunk(*b"INAM", b"Alter Titel\0").unwrap());
-        info.extend(chunk(*b"ISFT", b"Fremd\0").unwrap());
+        info.extend(chunk(*b"INAM", b"Old title\0").unwrap());
+        info.extend(chunk(*b"ISFT", b"Other\0").unwrap());
         let mut tag = Tag::new();
         tag.apply(&Changes {
             text: vec![
-                (Field::Title, Some("Alter Titel".into())),
+                (Field::Title, Some("Old title".into())),
                 (Field::Track, Some("1".into())),
             ],
             cover: Some(Some(testdata::jpeg())),
@@ -361,13 +361,13 @@ mod tests {
             (b"id3 ", &tag.to_bytes().unwrap()),
         ]);
         let (fields, pictures) = Parsed::read(&mut Cursor::new(&original)).unwrap().tags();
-        assert_eq!(fields.title.as_deref(), Some("Alter Titel"));
+        assert_eq!(fields.title.as_deref(), Some("Old title"));
         assert_eq!(fields.track.as_deref(), Some("1"));
         assert_eq!(pictures.len(), 1);
 
         let changes = Changes {
             text: vec![
-                (Field::Title, Some("Neuer Titel".into())),
+                (Field::Title, Some("New title".into())),
                 (Field::Genre, Some("Jazz".into())),
                 (Field::Track, None),
             ],
@@ -376,7 +376,7 @@ mod tests {
         let out = save(&original, &changes);
         let parsed = Parsed::read(&mut Cursor::new(&out)).unwrap();
         let (fields, pictures) = parsed.tags();
-        assert_eq!(fields.title.as_deref(), Some("Neuer Titel"));
+        assert_eq!(fields.title.as_deref(), Some("New title"));
         assert_eq!(fields.genre.as_deref(), Some("Jazz"));
         assert_eq!(fields.track, None);
         assert_eq!(pictures, Vec::<(u32, Picture)>::new());
@@ -384,7 +384,7 @@ mod tests {
         let info = parsed.info.unwrap();
         assert!(info
             .iter()
-            .any(|(id, value)| id == b"ISFT" && value == b"Fremd\0"));
+            .any(|(id, value)| id == b"ISFT" && value == b"Other\0"));
         let at = original.windows(4).position(|w| w == b"data").unwrap();
         assert_eq!(
             out[at..at + 8 + data.len()],
@@ -392,7 +392,7 @@ mod tests {
         );
         // Track is in both chunks.
         let tag = parsed.id3.unwrap();
-        assert_eq!(tag.tags().0.title.as_deref(), Some("Neuer Titel"));
+        assert_eq!(tag.tags().0.title.as_deref(), Some("New title"));
     }
 
     #[test]
