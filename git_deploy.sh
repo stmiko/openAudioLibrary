@@ -1,15 +1,30 @@
 #!/usr/bin/env bash
-# Manually run via Git Bash or git_deploy.cmd.
+# Manually run via Git Bash or git_deploy.cmd on Windows, or with ./git_deploy.sh on the Mac.
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
-for cmd in git cargo powershell.exe; do
+# Tools installed per user without admin rights (PowerShell on the Mac) live in ~/.local/bin; a
+# terminal opened before they were installed may lack it.
+if [[ -d "$HOME/.local/bin" ]]; then
+    PATH="$HOME/.local/bin:$PATH"
+fi
+
+for cmd in git cargo; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         printf 'Fehler: %s ist nicht im PATH verfuegbar.\n' "$cmd" >&2
         exit 1
     fi
 done
+# Windows PowerShell on Windows, PowerShell 7 (pwsh) on the Mac.
+if command -v powershell.exe >/dev/null 2>&1; then
+    powershell=powershell.exe
+elif command -v pwsh >/dev/null 2>&1; then
+    powershell=pwsh
+else
+    printf 'Fehler: Weder powershell.exe noch pwsh ist im PATH verfuegbar.\n' >&2
+    exit 1
+fi
 
 if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     printf 'Fehler: Dieses Verzeichnis ist noch kein Git-Repository.\n' >&2
@@ -33,7 +48,7 @@ git status --short
 # of the most recently built EXE comes to Cargo.toml and Cargo.lock, so that commit, release
 # tag and GitHub build have the same version.
 printf '\nSetze die Release-Version...\n'
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File app/set-release-version.ps1
+"$powershell" -NoProfile -ExecutionPolicy Bypass -File app/set-release-version.ps1
 
 printf '\nMerke alle nicht ignorierten Aenderungen und neuen Dateien vor...\n'
 git add -A
@@ -51,7 +66,7 @@ else
 fi
 
 printf '\nFuehre die Codepruefung aus (app/check.ps1 -Full)...\n'
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File app/check.ps1 -Full
+"$powershell" -NoProfile -ExecutionPolicy Bypass -File app/check.ps1 -Full
 
 # Changes made during tests or in another program remain unstaged and are excluded from the
 # push.

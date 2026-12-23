@@ -1,5 +1,7 @@
 //! Windows dialog to open a file.
 
+#![allow(unsafe_code, reason = "COM calls of the Windows file dialog")]
+
 use std::{
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -62,7 +64,7 @@ pub fn choose_file(title: &str, folder: Option<&Path>) -> windows::core::Result<
                 Ok(item) => dialog.SetFolder(&item)?,
                 Err(error) => crate::app_log::info(
                     crate::app_log::Area::Output,
-                    format!("Dateidialog: Ordnervorgabe nicht möglich ({error})"),
+                    format!("File dialog: start folder could not be set ({error})"),
                 ),
             }
         }

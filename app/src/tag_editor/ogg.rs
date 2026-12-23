@@ -35,7 +35,7 @@ fn crc(page: &[u8]) -> u32 {
     #[allow(
         clippy::indexing_slicing,
         clippy::cast_possible_truncation,
-        reason = "Index läuft nur bis 255"
+        reason = "Index only runs up to 255"
     )]
     const TABLE: [u32; 256] = {
         let mut table = [0u32; 256];
@@ -370,7 +370,11 @@ fn header_pages(serial: u32, packets: &[Vec<u8>], first: u32) -> io::Result<(Vec
                 .map_err(|_| invalid(tr!("Zu viele Ogg-Segmente", "Too many Ogg segments")))?,
         );
         for (segment, _) in page {
-            header.push(u8::try_from(segment.len()).map_err(|_| invalid("Ogg-Segment zu lang"))?);
+            header.push(
+                u8::try_from(segment.len()).map_err(|_| {
+                    invalid(crate::tr!("Ogg-Segment zu lang", "Ogg segment too long"))
+                })?,
+            );
         }
         for (segment, _) in page {
             header.extend_from_slice(segment);
@@ -479,7 +483,7 @@ pub fn compare_pages<R: Read + Seek, W: Read + Seek>(
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
-    reason = "Testdaten mit im Test festgelegten, kleinen Werten"
+    reason = "Test data with small values fixed in the tests"
 )]
 mod tests {
     use super::*;
@@ -565,7 +569,7 @@ mod tests {
         // As with ffmpeg, a comment header of 70 kB extends over two pages.
         let big = "x".repeat(70_000);
         let comment = format!("DESCRIPTION={big}");
-        let tags = opus_tags(&["TITLE=Alt", comment.as_str()]);
+        let tags = opus_tags(&["TITLE=Old", comment.as_str()]);
         let mut original = stream(&[&[b"OpusHead\x01\x02"]], 77);
         let (headers, count) = header_pages(77, &[tags], 1).unwrap();
         assert_eq!(count, 2);
@@ -581,13 +585,13 @@ mod tests {
         assert_eq!(parsed.codec, Codec::Opus);
         assert_eq!(parsed.header_pages, 3);
         let (fields, pictures) = parsed.tags();
-        assert_eq!(fields.title.as_deref(), Some("Alt"));
+        assert_eq!(fields.title.as_deref(), Some("Old"));
         assert_eq!(pictures, Vec::<(u32, Picture)>::new());
 
         // The new comment is short: a header page with 70 kB becomes fewer pages, the audio
         // pages move up.
         let changes = Changes {
-            text: vec![(Field::Title, Some("Neu".into())), (Field::Comment, None)],
+            text: vec![(Field::Title, Some("New".into())), (Field::Comment, None)],
             cover: Some(Some(testdata::jpeg())),
         };
         let plan = parsed.plan(&changes).unwrap();
@@ -597,7 +601,7 @@ mod tests {
             .unwrap();
         let again = Parsed::read(&mut Cursor::new(&out)).unwrap();
         let (fields, pictures) = again.tags();
-        assert_eq!(fields.title.as_deref(), Some("Neu"));
+        assert_eq!(fields.title.as_deref(), Some("New"));
         assert_eq!(fields.comment, None);
         assert_eq!(fields.cover, Some(testdata::jpeg()));
         assert_eq!(pictures.len(), 1);

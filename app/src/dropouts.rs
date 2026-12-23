@@ -160,7 +160,7 @@ pub fn overview(path: &Path) -> io::Result<Overview> {
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
     clippy::items_after_statements,
-    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+    reason = "Test signals and measurements with value ranges fixed in the tests; helpers stay next to their use"
 )]
 mod tests {
     use super::*;
@@ -266,14 +266,14 @@ mod tests {
         assert!((overview.levels[1].peak[0] - 1000.0 / 32_768.0).abs() < 1e-6);
         assert_eq!(find(&path).unwrap(), overview.silences);
 
-        std::fs::write(&path, b"keine WAV").unwrap();
+        std::fs::write(&path, b"no WAV").unwrap();
         assert!(find(&path).is_err());
-        assert!(super::overview(&dir.path().join("fehlt.flac")).is_err());
+        assert!(super::overview(&dir.path().join("missing.flac")).is_err());
     }
 
     /// Real recording under `DROPOUTS_DIR`; the files are only read.
     #[test]
-    #[ignore = "braucht echte Aufnahmen in DROPOUTS_DIR"]
+    #[ignore = "needs real recordings in DROPOUTS_DIR"]
     fn real_recordings_are_scanned() {
         let mut folders = vec![std::path::PathBuf::from(
             std::env::var_os("DROPOUTS_DIR").unwrap(),
@@ -291,7 +291,7 @@ mod tests {
                     frames += overview.frames;
                     for silence in overview.silences {
                         println!(
-                            "{}: Frame {}, {} Frames (gelesen in {} ms)",
+                            "{}: Frame {}, {} Frames (read in {} ms)",
                             path.file_name().unwrap().to_string_lossy(),
                             silence.start,
                             silence.frames,
@@ -301,9 +301,6 @@ mod tests {
                 }
             }
         }
-        println!(
-            "{files} Dateien, {:.2} h",
-            frames as f64 / 48_000.0 / 3600.0
-        );
+        println!("{files} files, {:.2} h", frames as f64 / 48_000.0 / 3600.0);
     }
 }

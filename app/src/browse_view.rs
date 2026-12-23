@@ -5,14 +5,26 @@
 //! (`investigation.cany/investigation/browse-view-proof`), the muted view's test tone was
 //! absent from the recording and the first view continued without gaps.
 
+#![cfg_attr(
+    target_os = "windows",
+    allow(unsafe_code, reason = "WebView2 COM call to mute the view")
+)]
+
 use std::sync::mpsc::Sender;
 
+#[cfg(target_os = "windows")]
 use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Environment, ICoreWebView2_8};
+#[cfg(target_os = "windows")]
 use windows_webview::core::Interface;
+#[cfg(target_os = "windows")]
 use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
 
+#[cfg(target_os = "windows")]
 use crate::app_log;
-use crate::tracks::{self, Message};
+#[cfg(target_os = "windows")]
+use crate::tracks;
+use crate::tracks::Message;
+#[cfg(target_os = "windows")]
 use crate::trf;
 
 /// Home page of the web player. Only addresses underneath are taken over as starting
@@ -20,6 +32,7 @@ use crate::trf;
 pub const HOME: &str = "https://music.amazon.de/";
 
 /// Identifier for `webplayer_tracks.js`; must run before this script.
+#[cfg(target_os = "windows")]
 pub const BROWSE_ONLY: &str = "window.__audioLibraryBrowseOnly = true;";
 
 /// Address with which the view begins: the last page of the web player shown. Parameters are
@@ -33,6 +46,7 @@ pub fn start_address(current: Option<&str>) -> String {
 }
 
 /// Only queue requests may change the task list. Other messages describe playback.
+#[cfg(target_os = "windows")]
 fn relevant(message: &Message) -> bool {
     matches!(
         message,
@@ -45,6 +59,7 @@ fn relevant(message: &Message) -> bool {
 }
 
 /// Opens the view. If it cannot be muted, it will be closed again.
+#[cfg(target_os = "windows")]
 pub fn open(
     frame: &eframe::Frame,
     context: &mut wry::WebContext,
@@ -81,15 +96,40 @@ pub fn open(
             "Muting failed: {error}"
         )
     })?;
-    app_log::info(app_log::Area::Webplayer, "Ansicht zum Stöbern geöffnet");
+    app_log::info(app_log::Area::Webplayer, "Browsing view opened");
     Ok(view)
 }
 
 /// Mute this view on the thread that created it.
+#[cfg(target_os = "windows")]
 pub fn mute(view: &wry::WebView) -> windows_webview::core::Result<()> {
     let core: ICoreWebView2_8 = view.webview().cast()?;
     // SAFETY: Call on the thread that created the web view.
     unsafe { core.SetIsMuted(true) }
+}
+
+/// On macOS every `WKWebView` of the app plays through the same `WebKit` processes, and the
+/// process tap cannot tell the views apart; a second view could put its sound into the
+/// recording. It is therefore not opened.
+///
+/// # Errors
+///
+/// Always, with the reason.
+#[cfg(target_os = "macos")]
+pub fn open(
+    _frame: &eframe::Frame,
+    _context: &mut wry::WebContext,
+    _environment: &crate::exclusive_webview::Environment,
+    _url: &str,
+    _bounds: wry::Rect,
+    _sender: Sender<Result<Message, String>>,
+    _repaint: egui::Context,
+) -> Result<wry::WebView, String> {
+    Err(crate::tr!(
+        "Unter macOS gibt es keine zweite Webansicht, weil ihr Ton in die Aufnahme gelangen könnte",
+        "There is no second web view on macOS because its sound could reach the recording"
+    )
+    .into())
 }
 
 #[cfg(test)]
@@ -113,6 +153,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "windows")]
     fn only_messages_about_queueing_reach_the_app() {
         let message = |json: &str| tracks::parse(json).unwrap();
         for json in [

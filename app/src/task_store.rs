@@ -23,10 +23,32 @@ pub type Outputs = HashMap<String, PathBuf>;
 /// e.g. Gaps in the recording.
 pub type Notes = HashMap<String, String>;
 
-const NOT_REPORTED: &str = "nicht gemeldet";
-
 /// Last termination diagnosis per track ID.
 pub type Aborts = HashMap<String, Abort>;
+
+/// Milliseconds since 1970 in UTC; `None` if the system clock is before 1970.
+pub fn now_utc_ms() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+}
+
+/// Error of a track in this session and when it was noticed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskError {
+    pub text: String,
+    pub utc_ms: Option<u64>,
+}
+
+impl TaskError {
+    pub fn now(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            utc_ms: now_utc_ms(),
+        }
+    }
+}
 
 /// Information reported in case of termination. Media time is seconds.
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
@@ -59,39 +81,6 @@ impl Abort {
             position: trigger.and_then(|trigger| media_seconds(trigger.position)),
             duration: trigger.and_then(|trigger| media_seconds(trigger.duration)),
         }
-    }
-
-    /// Short reason for the list: the media reason, otherwise the reason of the app,
-    /// otherwise “not reported”.
-    pub fn summary(&self) -> &str {
-        match self.reason {
-            Some(reason) => reason.description(),
-            None => self.app_reason.as_deref().unwrap_or(NOT_REPORTED),
-        }
-    }
-
-    /// Multi-line text for the detailed view; time in UTC, times in seconds with three
-    /// decimal places.
-    pub fn details(&self, id: &str) -> String {
-        let timestamp = self.utc_ms.map_or_else(
-            || NOT_REPORTED.to_owned(),
-            |ms| {
-                let (year, month, day, hour, minute, second, millis) = crate::app_log::utc_parts(ms);
-                format!("{day:02}-{month:02}-{year:04} {hour:02}:{minute:02}:{second:02}.{millis:03} UTC")
-            },
-        );
-        let seconds = |value: Option<f64>| {
-            value.map_or_else(|| NOT_REPORTED.to_owned(), |value| format!("{value:.3} s"))
-        };
-        let reason = self
-            .reason
-            .map_or(NOT_REPORTED, InterruptionReason::description);
-        let event = self.event.as_deref().unwrap_or(NOT_REPORTED);
-        format!(
-            "Zeitpunkt: {timestamp}\nTitel-ID: {id}\nGemeldeter Mediengrund: {reason}\nMedienereignis: {event}\nPosition: {}\nDauer: {}",
-            seconds(self.position),
-            seconds(self.duration),
-        )
     }
 }
 
@@ -599,7 +588,7 @@ mod tests {
         assert!(load_from(&path).unwrap().is_empty());
         let track = Track {
             id: "B123".into(),
-            title: "Testtitel".into(),
+            title: "Test track".into(),
         };
         save_to(&path, std::slice::from_ref(&track)).unwrap();
         let loaded = load_from(&path).unwrap();
@@ -656,27 +645,27 @@ mod tests {
         let path = dir.path().join("playlists.json");
         let mut playlists = load_playlists(&path).unwrap();
         assert!(playlists.is_empty());
-        playlists.insert("B123".into(), "Sommer 2026".into());
+        playlists.insert("B123".into(), "Summer 2026".into());
         save_playlists(&path, &playlists).unwrap();
         assert_eq!(
             load_playlists(&path)
                 .unwrap()
                 .get("B123")
                 .map(String::as_str),
-            Some("Sommer 2026")
+            Some("Summer 2026")
         );
         for bad in [
             "",
             "  ",
-            "Zeile
-Umbruch",
+            "line
+break",
             &"x".repeat(201),
         ] {
             let mut invalid = playlists.clone();
             invalid.insert("C1".into(), bad.to_owned());
             assert!(save_playlists(&path, &invalid).is_err(), "{bad:?}");
         }
-        fs::write(&path, br#"{"bad/id":"Liste"}"#).unwrap();
+        fs::write(&path, br#"{"bad/id":"List"}"#).unwrap();
         assert!(load_playlists(&path).is_err());
     }
 
@@ -689,7 +678,7 @@ Umbruch",
         tags.insert(
             "B123".into(),
             TrackTags {
-                artist: Some("Künstler".into()),
+                artist: Some("Artist".into()),
                 album: None,
                 year: None,
             },
@@ -698,7 +687,7 @@ Umbruch",
         assert_eq!(load_tags(&path).unwrap(), tags);
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            r#"{"B123":{"artist":"Künstler"}}"#
+            r#"{"B123":{"artist":"Artist"}}"#
         );
         let mut bad = tags.clone();
         bad.insert(
@@ -735,7 +724,7 @@ b"
     fn unverified_outputs_survive_restart_and_invalid_data_is_not_overwritten() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("outputs.json");
-        let output = dir.path().join("Ungeprueft.flac");
+        let output = dir.path().join("Unverified.flac");
         let mut outputs = load_outputs(&path).unwrap();
         outputs.insert("B123".into(), output.clone());
         save_outputs(&path, &outputs).unwrap();

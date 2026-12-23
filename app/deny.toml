@@ -1,10 +1,10 @@
 # Configuration for `cargo deny check` (accessed by check.ps1).
 
 [graph]
-# The app is built only for Windows; dependencies of other platforms (e.g. Wayland/D-Bus via
-# winit) are not rated here. `cargo audit`, on the other hand, still checks all entries in
-# Cargo.lock.
-targets = ["x86_64-pc-windows-msvc"]
+# The app is built for Windows and macOS (Apple silicon); dependencies of other platforms
+# (e.g. Wayland/D-Bus via winit) are not rated here. `cargo audit`, on the other hand, still
+# checks all entries in Cargo.lock.
+targets = ["x86_64-pc-windows-msvc", "aarch64-apple-darwin"]
 
 [advisories]
 # Fail on security advisories, unmaintained packages and yanked versions by default.
@@ -29,6 +29,24 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.9
+
+# LAME for the MP3 conversion in the macOS build, released on 23-12-2026 for these two crates
+# only. They state the deprecated identifier "LGPL-3.0" (= only); the bundled LAME sources
+# themselves are under the LGPL 2 (`lame/COPYING`). Notice and licence texts: app/licenses,
+# see README "Licences".
+[[licenses.exceptions]]
+crate = "mp3lame-encoder"
+allow = ["LGPL-3.0"]
+
+[[licenses.exceptions]]
+crate = "mp3lame-sys"
+allow = ["LGPL-3.0"]
+
+# Reaches the macOS build through wry -> dirs -> dirs-sys; released for this crate only on
+# 23-12-2026. MPL-2.0 applies per file, to the files of option-ext itself.
+[[licenses.exceptions]]
+crate = "option-ext"
+allow = ["MPL-2.0"]
 
 [bans]
 multiple-versions = "allow"

@@ -4,18 +4,26 @@
 //! album, year and cover (verified on 2026-12-11). A separate muted offscreen view loads one
 //! page at a time with playback blocked.
 
+#![forbid(unsafe_code)]
+
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "windows")]
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
+#[cfg(target_os = "windows")]
 use wry::WebViewBuilderExtWindows;
 
 use crate::browse_view;
-use crate::tracks::{self, Message};
+#[cfg(target_os = "windows")]
+use crate::tracks;
+use crate::tracks::Message;
+#[cfg(target_os = "windows")]
 use crate::trf;
 
 /// Identifier for `webplayer_tracks.js`; must run before this script.
+#[cfg(target_os = "windows")]
 const LOOKUP: &str = "window.__audioLibraryLookup = true;";
 /// Try each track, then he stays as he is.
 const ATTEMPTS: u8 = 2;
@@ -104,6 +112,7 @@ pub fn address(id: &str) -> String {
 }
 
 /// Opens the view. If it cannot be muted, it will be closed again.
+#[cfg(target_os = "windows")]
 pub fn open(
     frame: &eframe::Frame,
     context: &mut wry::WebContext,
@@ -147,6 +156,25 @@ pub fn open(
     Ok(view)
 }
 
+/// The details view is not opened on macOS, for the same reason as the browsing view
+/// ([`browse_view::open`]).
+///
+/// # Errors
+///
+/// Always, with the reason.
+#[cfg(target_os = "macos")]
+pub fn open(
+    frame: &eframe::Frame,
+    context: &mut wry::WebContext,
+    environment: &crate::exclusive_webview::Environment,
+    url: &str,
+    bounds: wry::Rect,
+    sender: Sender<Result<Message, String>>,
+    repaint: egui::Context,
+) -> Result<wry::WebView, String> {
+    browse_view::open(frame, context, environment, url, bounds, sender, repaint)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,7 +188,7 @@ mod tests {
         assert_eq!(queue.next(ids(), missing, now).as_deref(), Some("A"));
         assert!(queue.waiting());
         assert_eq!(queue.next(ids(), missing, now), None);
-        assert!(!queue.answered("C"), "nicht gefragt");
+        assert!(!queue.answered("C"), "not asked");
         assert!(queue.answered("A"));
         // If something is missing afterwards, exactly another attempt will follow.
         assert_eq!(queue.next(ids(), missing, now).as_deref(), Some("A"));

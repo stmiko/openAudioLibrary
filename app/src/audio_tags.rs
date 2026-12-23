@@ -587,7 +587,7 @@ fn mp4_children(mut body: &[u8]) -> io::Result<Vec<([u8; 4], Vec<u8>)>> {
         let Some(&[s0, s1, s2, s3, k0, k1, k2, k3]) = body.get(..8) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "MP4-Box abgeschnitten",
+                crate::tr!("MP4-Box abgeschnitten", "MP4 box cut off"),
             ));
         };
         let size = u32::from_be_bytes([s0, s1, s2, s3]) as usize;
@@ -798,7 +798,7 @@ pub(crate) fn jpeg_size(bytes: &[u8]) -> io::Result<(u32, u32)> {
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
     clippy::items_after_statements,
-    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+    reason = "Test signals and measurements with value ranges fixed in the tests; helpers stay next to their use"
 )]
 mod tests {
     use super::*;
@@ -806,12 +806,12 @@ mod tests {
     fn tags(cover: Option<Vec<u8>>) -> Tags {
         Tags {
             title: Some("Club Bizarre".into()),
-            artist: Some("Künstler & Co".into()),
-            album: Some(" Ein Album ".into()),
+            artist: Some("Artist & Co".into()),
+            album: Some(" An Album ".into()),
             year: Some("1998".into()),
             track: Some("3/12".into()),
             genre: Some("Pop".into()),
-            comment: Some("Ein Kommentar".into()),
+            comment: Some("A comment".into()),
             cover,
         }
     }
@@ -879,7 +879,7 @@ mod tests {
         let info = &found[2].1;
         assert!(info.starts_with(b"INFO"));
         assert!(info.windows(13).any(|w| w == b"Club Bizarre\0"));
-        assert!(info.windows(9).any(|w| w == b"Ein Album"));
+        assert!(info.windows(8).any(|w| w == b"An Album"));
         let id3 = &found[3].1;
         assert!(id3.starts_with(b"ID3\x03\x00"));
         assert!(id3.windows(4).any(|w| w == b"APIC"));
@@ -902,7 +902,7 @@ mod tests {
         append_to_wav(&path, &Tags::default()).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), before);
         let not_wav = dir.path().join("b.wav");
-        std::fs::write(&not_wav, b"kein RIFF und auch kein WAVE").unwrap();
+        std::fs::write(&not_wav, b"no RIFF and no WAVE either").unwrap();
         assert!(append_to_wav(&not_wav, &tags(None)).is_err());
     }
 
@@ -928,8 +928,8 @@ mod tests {
         let only = flac_blocks(&tags(None)).unwrap();
         assert_eq!(only[0], 0x80 | 4);
         let text = String::from_utf8_lossy(&only);
-        assert!(text.contains("ARTIST=Künstler & Co"));
-        assert!(text.contains("ALBUM=Ein Album"));
+        assert!(text.contains("ARTIST=Artist & Co"));
+        assert!(text.contains("ALBUM=An Album"));
         assert!(text.contains("DATE=1998"));
     }
 
@@ -943,7 +943,7 @@ mod tests {
         let mut written = tags(Some(cover.clone()));
         append_to_wav(&path, &written).unwrap();
         // It is read without the spaces on the edge.
-        written.album = Some("Ein Album".into());
+        written.album = Some("An Album".into());
         assert_eq!(read(&path).unwrap(), written);
         let flac = dir.path().join("a.flac");
         crate::flac::convert_wav_tagged(&path, &flac, None, &written).unwrap();
@@ -1016,7 +1016,7 @@ mod tests {
         assert!(packet.starts_with(b"OpusTags"));
         let text = String::from_utf8_lossy(&packet);
         assert!(text.contains("TITLE=Club Bizarre"));
-        assert!(text.contains("ALBUM=Ein Album"));
+        assert!(text.contains("ALBUM=An Album"));
         assert!(text.contains("TRACKNUMBER=3/12"));
     }
 
@@ -1031,7 +1031,7 @@ mod tests {
         assert!(bytes.ends_with(&[0xFF, 0xFB, 0x90, 0x00]));
         // An existing tag retains foreign frames; own ones are replaced.
         let mut other = tags(None);
-        other.title = Some("Neu".into());
+        other.title = Some("New".into());
         let mut existing = b"COMM\x00\x00\x00\x04\x00\x00\x00eng".to_vec();
         existing.extend_from_slice(&[0; 6]);
         let mut file = id3_tag_with(&tags(None), &existing).unwrap();
@@ -1040,8 +1040,8 @@ mod tests {
         prepend_id3(&mp3, &other).unwrap();
         let bytes = std::fs::read(&mp3).unwrap();
         let read_back = read(&mp3).unwrap();
-        assert_eq!(read_back.title.as_deref(), Some("Neu"));
-        assert_eq!(read_back.comment.as_deref(), Some("Ein Kommentar"));
+        assert_eq!(read_back.title.as_deref(), Some("New"));
+        assert_eq!(read_back.comment.as_deref(), Some("A comment"));
         assert_eq!(read_back.track.as_deref(), Some("3/12"));
         assert_eq!(bytes.windows(4).filter(|w| w == b"TIT2").count(), 1);
         // The foreign COMM frame with description remains next to your own.

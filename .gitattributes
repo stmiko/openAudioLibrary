@@ -2,3 +2,5 @@
 *.sh text eol=lf
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
+# Licence texts stay verbatim, trailing spaces included; git diff --check (git_deploy.sh) skips them.
+app/licenses/** -whitespace

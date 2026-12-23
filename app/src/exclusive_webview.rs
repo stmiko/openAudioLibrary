@@ -1,3 +1,5 @@
+#![allow(unsafe_code, reason = "WebView2 environment and controller COM calls")]
+
 use std::{
     path::Path,
     sync::mpsc,
@@ -16,6 +18,14 @@ use windows_webview::{
     core::{HSTRING, PCWSTR},
     Win32::Foundation::E_POINTER,
 };
+
+/// Web view environment of the web player.
+pub type Environment = ICoreWebView2Environment;
+
+/// Log line once the environment is requested.
+pub const REQUESTED: &str = "Exclusive WebView2 environment requested";
+/// Log line once the environment is ready.
+pub const READY: &str = "Exclusive WebView2 environment ready; creating the controller";
 
 /// `WebView2` environment, which is still being created. The profile opens exclusively; a
 /// second environment on the same folder fails.
@@ -79,7 +89,7 @@ impl PendingEnvironment {
                 if sender.send((started.elapsed(), result)).is_err() {
                     crate::app_log::info(
                         crate::app_log::Area::Webplayer,
-                        "WebView2-Umgebung konnte nicht zugestellt werden",
+                        "WebView2 environment could not be delivered",
                     );
                 }
                 repaint.request_repaint();
@@ -120,13 +130,13 @@ mod tests {
         assert_eq!(check_completion(Ok((before, Ok(42))), after), Ok(Some(42)));
         assert!(check_completion(Ok((TIMEOUT, Ok(42))), after).is_err());
         assert_eq!(
-            check_completion::<()>(Ok((before, Err("Umgebung fehlgeschlagen".into()))), before),
-            Err("Umgebung fehlgeschlagen".into())
+            check_completion::<()>(Ok((before, Err("environment failed".into()))), before),
+            Err("environment failed".into())
         );
         assert!(
             check_completion::<()>(Err(mpsc::TryRecvError::Disconnected), before)
                 .unwrap_err()
-                .contains("Rückruf")
+                .contains("Callback")
         );
     }
 }

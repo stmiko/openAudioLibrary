@@ -156,9 +156,12 @@ impl Tag {
         }
         let end =
             tag_size(tag).ok_or_else(|| invalid(tr!("Kein ID3v2-Tag", "Not an ID3v2 tag")))?;
-        let frames_bytes = tag
-            .get(10..end)
-            .ok_or_else(|| invalid("ID3-Tag ist abgeschnitten"))?;
+        let frames_bytes = tag.get(10..end).ok_or_else(|| {
+            invalid(crate::tr!(
+                "ID3-Tag ist abgeschnitten",
+                "ID3 tag is cut off"
+            ))
+        })?;
         let mut frames = Vec::new();
         let mut at = 0;
         while let Some(&[i0, i1, i2, i3, s0, s1, s2, s3, f0, f1]) = frames_bytes.get(at..at + 10) {
@@ -452,9 +455,9 @@ mod tests {
     /// Tag of an MP3 (`ID3v2`.4, UTF-8) generated with ffmpeg 9.1, frame as measured.
     fn ffmpeg_v4() -> Vec<u8> {
         let frames: [(&[u8; 4], &[u8]); 8] = [
-            (b"COMM", b"\x03und\x00Ein Kommentar\x00"),
-            (b"TIT2", b"\x03Testtitel\x00"),
-            (b"TPE1", "\u{3}Künstler\0".as_bytes()),
+            (b"COMM", b"\x03und\x00A comment\x00"),
+            (b"TIT2", b"\x03Test track\x00"),
+            (b"TPE1", "\u{3}Zoë Artist\0".as_bytes()),
             (b"TALB", b"\x03Album\x00"),
             (b"TDRC", b"\x032001\x00"),
             (b"TRCK", b"\x033/12\x00"),
@@ -479,13 +482,13 @@ mod tests {
     fn reads_the_fields_ffmpeg_writes() {
         let tag = Tag::parse(&ffmpeg_v4()).unwrap();
         let (fields, pictures) = tag.tags();
-        assert_eq!(fields.title.as_deref(), Some("Testtitel"));
-        assert_eq!(fields.artist.as_deref(), Some("Künstler"));
+        assert_eq!(fields.title.as_deref(), Some("Test track"));
+        assert_eq!(fields.artist.as_deref(), Some("Zoë Artist"));
         assert_eq!(fields.album.as_deref(), Some("Album"));
         assert_eq!(fields.year.as_deref(), Some("2001"));
         assert_eq!(fields.track.as_deref(), Some("3/12"));
         assert_eq!(fields.genre.as_deref(), Some("Pop"));
-        assert_eq!(fields.comment.as_deref(), Some("Ein Kommentar"));
+        assert_eq!(fields.comment.as_deref(), Some("A comment"));
         assert_eq!(pictures, Vec::<(u32, Picture)>::new());
         // Unchanged fields produce the same tag without padding.
         let again = Tag::parse(&tag.to_bytes().unwrap()).unwrap();
@@ -504,9 +507,9 @@ mod tests {
         let cover = testdata::jpeg();
         let changes = Changes {
             text: vec![
-                (Field::Title, Some("Neuer Titel".into())),
+                (Field::Title, Some("New title".into())),
                 (Field::Year, Some("1999".into())),
-                (Field::Comment, Some("Neu".into())),
+                (Field::Comment, Some("New".into())),
                 (Field::Genre, None),
             ],
             cover: Some(Some(cover.clone())),
@@ -514,11 +517,11 @@ mod tests {
         tag.apply(&changes).unwrap();
         let again = Tag::parse(&tag.to_bytes().unwrap()).unwrap();
         let (fields, pictures) = again.tags();
-        assert_eq!(fields.title.as_deref(), Some("Neuer Titel"));
+        assert_eq!(fields.title.as_deref(), Some("New title"));
         assert_eq!(fields.year.as_deref(), Some("1999"));
-        assert_eq!(fields.comment.as_deref(), Some("Neu"));
+        assert_eq!(fields.comment.as_deref(), Some("New"));
         assert_eq!(fields.genre, None);
-        assert_eq!(fields.artist.as_deref(), Some("Künstler"));
+        assert_eq!(fields.artist.as_deref(), Some("Zoë Artist"));
         assert_eq!(fields.cover, Some(cover));
         assert_eq!(pictures.len(), 1);
         let ids: Vec<&[u8; 4]> = again.frames.iter().map(|f| &f.id).collect();
@@ -542,9 +545,9 @@ mod tests {
         let mut tag = Tag::new();
         tag.apply(&Changes {
             text: vec![
-                (Field::Title, Some("Größe".into())),
+                (Field::Title, Some("Crème brûlée".into())),
                 (Field::Year, Some("2001".into())),
-                (Field::Comment, Some("Ä".into())),
+                (Field::Comment, Some("É".into())),
             ],
             cover: None,
         })
@@ -554,9 +557,9 @@ mod tests {
         assert!(bytes.windows(4).any(|w| w == b"TYER"));
         let again = Tag::parse(&bytes).unwrap();
         let fields = again.tags().0;
-        assert_eq!(fields.title.as_deref(), Some("Größe"));
+        assert_eq!(fields.title.as_deref(), Some("Crème brûlée"));
         assert_eq!(fields.year.as_deref(), Some("2001"));
-        assert_eq!(fields.comment.as_deref(), Some("Ä"));
+        assert_eq!(fields.comment.as_deref(), Some("É"));
     }
 
     #[test]

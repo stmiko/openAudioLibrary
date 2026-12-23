@@ -59,7 +59,7 @@ pub fn claim(path: &Path) -> Claim {
 #[cfg(target_os = "windows")]
 #[allow(
     unsafe_code,
-    reason = "MessageBoxW ist nur über die Win32-API erreichbar"
+    reason = "MessageBoxW is only reachable through the Win32 API"
 )]
 pub fn show_already_running() {
     use windows::core::w;
@@ -77,6 +77,28 @@ pub fn show_already_running() {
             },
             w!("openAudioLibrary"),
             MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
+/// Shows that the app is already running, as a system dialog in front of other windows.
+#[cfg(target_os = "macos")]
+pub fn show_already_running() {
+    let text = crate::tr!(
+        "openAudioLibrary läuft bereits. Bitte das geöffnete Fenster verwenden.",
+        "openAudioLibrary is already running. Please use the open window."
+    );
+    let script = format!(
+        "display dialog \"{text}\" with title \"openAudioLibrary\" buttons {{\"OK\"}} default button 1 with icon note"
+    );
+    // The second instance ends right after this; a failed dialog leaves only the log entry.
+    if let Err(error) = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .status()
+    {
+        crate::app_log::info(
+            crate::app_log::Area::App,
+            format!("Notice about the running instance not shown: {error}"),
         );
     }
 }
@@ -99,10 +121,10 @@ mod tests {
     #[test]
     fn missing_folder_lets_the_app_start_with_a_reason() {
         let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join("fehlt").join("instance.lock");
+        let path = folder.path().join("missing").join("instance.lock");
         match claim(&path) {
-            Claim::Unavailable(reason) => assert!(reason.contains("geöffnet"), "{reason}"),
-            other => panic!("Unavailable erwartet, erhalten: {other:?}"),
+            Claim::Unavailable(reason) => assert!(reason.contains("opened"), "{reason}"),
+            other => panic!("Unavailable expected, got: {other:?}"),
         }
     }
 }

@@ -126,7 +126,7 @@ impl Listing {
         files.sort_by_key(|path| relative(folder, path).to_lowercase());
         app_log::debug(
             Area::Output,
-            format!("Tag-Editor: {} bearbeitbare Dateien gefunden", files.len()),
+            format!("Tag editor: {} editable files found", files.len()),
         );
         Self {
             folder: folder.to_owned(),
@@ -145,7 +145,7 @@ fn relative(folder: &Path, path: &Path) -> String {
 }
 
 fn is_editable(path: &Path) -> bool {
-    let temporary = file_name(path).starts_with(crate::convert::TEMP_PREFIX);
+    let temporary = crate::convert::is_temporary(&file_name(path));
     !temporary
         && path
             .extension()
@@ -467,9 +467,13 @@ fn empty_editor(ui: &mut egui::Ui, saving: bool, muted: egui::Color32) -> bool {
 }
 
 impl TagEditorPage {
-    fn set_status(&mut self, text: String, error: bool) {
-        app_log::info(Area::Output, format!("Tag-Editor: {text}"));
-        self.status = Some((text, error));
+    /// Shows a status line; `text` builds it, once in English for the log.
+    fn set_status<T: Into<String>>(&mut self, text: impl Fn() -> T, error: bool) {
+        app_log::info(
+            Area::Output,
+            format!("Tag editor: {}", crate::i18n::in_english(|| text().into())),
+        );
+        self.status = Some((text().into(), error));
     }
 
     fn dirty(&self) -> bool {
@@ -487,17 +491,17 @@ impl TagEditorPage {
     }
 
     fn open(&mut self, path: &Path) {
-        self.stop_playback("andere Datei geöffnet");
+        self.stop_playback("other file opened");
         app_log::info(
             Area::Output,
-            format!("Tag-Editor: {} wird geöffnet", file_name(path)),
+            format!("Tag editor: opening {}", file_name(path)),
         );
         match load(path) {
             Ok(loaded) => {
                 app_log::debug(
                     Area::Output,
                     format!(
-                        "Tag-Editor: {} gelesen, Format {}, {} Bild(er)",
+                        "Tag editor: {} read, format {}, {} picture(s)",
                         file_name(path),
                         loaded.format.label(),
                         loaded.picture_count()
@@ -510,11 +514,13 @@ impl TagEditorPage {
             }
             Err(error) => {
                 self.set_status(
-                    trf!(
-                        "{} lässt sich nicht bearbeiten: {error}",
-                        "{} cannot be edited: {error}",
-                        file_name(path)
-                    ),
+                    || {
+                        trf!(
+                            "{} lässt sich nicht bearbeiten: {error}",
+                            "{} cannot be edited: {error}",
+                            file_name(path)
+                        )
+                    },
                     true,
                 );
             }
@@ -530,10 +536,12 @@ impl TagEditorPage {
             Ok(None) => return,
             Err(error) => {
                 self.set_status(
-                    trf!(
-                        "Dateiauswahl fehlgeschlagen: {error}",
-                        "File selection failed: {error}"
-                    ),
+                    || {
+                        trf!(
+                            "Dateiauswahl fehlgeschlagen: {error}",
+                            "File selection failed: {error}"
+                        )
+                    },
                     true,
                 );
                 return;
@@ -544,18 +552,20 @@ impl TagEditorPage {
             Ok(picture) => {
                 app_log::info(
                     Area::Output,
-                    format!("Tag-Editor: neues Cover gewählt ({})", file_name(&path)),
+                    format!("Tag editor: new cover chosen ({})", file_name(&path)),
                 );
                 self.form.set_cover(Some(picture));
                 self.texture = None;
             }
             Err(error) => {
                 self.set_status(
-                    trf!(
-                        "{} ist als Cover nicht geeignet: {error}",
-                        "{} is not suitable as a cover: {error}",
-                        file_name(&path)
-                    ),
+                    || {
+                        trf!(
+                            "{} ist als Cover nicht geeignet: {error}",
+                            "{} is not suitable as a cover: {error}",
+                            file_name(&path)
+                        )
+                    },
                     true,
                 );
             }
@@ -583,7 +593,7 @@ impl TagEditorPage {
             return;
         };
         // The player keeps the file open; close it before the file is replaced or renamed.
-        self.stop_playback("vor dem Speichern");
+        self.stop_playback("before saving");
         let edited = self.form.fields();
         let stem = self
             .rename_stem()
@@ -650,32 +660,38 @@ impl TagEditorPage {
                 self.listing = Some(Listing::scan(&folder));
             }
         }
-        let mut text = match (&fields, &previous) {
-            (Some(_), Some(_)) => trf!(
-                "{} gespeichert, geprüft und in {} umbenannt.",
-                "{} saved, checked and renamed to {}.",
-                file_name(&path),
-                file_name(&current)
-            ),
-            (Some(_), None) => trf!(
-                "{} gespeichert und geprüft.",
-                "{} saved and checked.",
-                file_name(&path)
-            ),
-            (None, Some(_)) => {
-                trf!(
-                    "{} umbenannt in {}.",
-                    "{} renamed to {}.",
+        let failed = rename_error.is_some();
+        let text = || {
+            let text = match (&fields, &previous) {
+                (Some(_), Some(_)) => trf!(
+                    "{} gespeichert, geprüft und in {} umbenannt.",
+                    "{} saved, checked and renamed to {}.",
                     file_name(&path),
                     file_name(&current)
-                )
+                ),
+                (Some(_), None) => trf!(
+                    "{} gespeichert und geprüft.",
+                    "{} saved and checked.",
+                    file_name(&path)
+                ),
+                (None, Some(_)) => {
+                    trf!(
+                        "{} umbenannt in {}.",
+                        "{} renamed to {}.",
+                        file_name(&path),
+                        file_name(&current)
+                    )
+                }
+                (None, None) => tr!("Nichts geändert.", "Nothing changed.").to_owned(),
+            };
+            match &rename_error {
+                Some(error) => trf!(
+                    "{text} Nicht umbenannt: {error}",
+                    "{text} Not renamed: {error}"
+                ),
+                None => text,
             }
-            (None, None) => tr!("Nichts geändert.", "Nothing changed.").to_owned(),
         };
-        let failed = rename_error.is_some();
-        if let Some(error) = rename_error {
-            text = format!("{text} Nicht umbenannt: {error}");
-        }
         self.set_status(text, failed);
         if fields.is_none() && previous.is_none() {
             return None;
@@ -692,7 +708,7 @@ impl TagEditorPage {
         if self.player.take().is_some() {
             app_log::info(
                 Area::Output,
-                format!("Tag-Editor: Wiedergabe beendet ({reason})"),
+                format!("Tag editor: playback stopped ({reason})"),
             );
         }
         self.seeking = None;
@@ -807,16 +823,18 @@ impl TagEditorPage {
             self.form.set_cover(Some(picture));
             self.texture = None;
         }
-        let genre = details.genre.map_or_else(
-            || tr!("kein Genre", "no genre").to_owned(),
-            |(_, source)| trf!("Genre aus {source}", "genre from {source}"),
-        );
+        let genre = details.genre;
         self.set_status(
-            trf!(
+            || {
+                let genre = genre.as_ref().map_or_else(
+                    || tr!("kein Genre", "no genre").to_owned(),
+                    |(_, source)| trf!("Genre aus {source}", "genre from {source}"),
+                );
+                trf!(
                 "Angaben von {} übernommen ({genre}, {}). Noch nicht gespeichert; „Änderungen verwerfen“ stellt den alten Stand her.", "Details taken from {} ({genre}, {}). Not saved yet; “Discard changes” restores the previous state.",
                 candidate.source.label(),
                 if cover { tr!("Cover übernommen", "cover taken") } else { tr!("kein Cover gefunden", "no cover found") }
-            ),
+            )},
             false,
         );
     }
@@ -833,10 +851,12 @@ impl TagEditorPage {
             Ok(None) => {}
             Err(error) => {
                 self.set_status(
-                    trf!(
-                        "Dateiauswahl fehlgeschlagen: {error}",
-                        "File selection failed: {error}"
-                    ),
+                    || {
+                        trf!(
+                            "Dateiauswahl fehlgeschlagen: {error}",
+                            "File selection failed: {error}"
+                        )
+                    },
                     true,
                 );
             }
@@ -873,7 +893,7 @@ impl TagEditorPage {
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
                 if ui.button(tr!("Aktualisieren", "Refresh")).clicked() {
-                    app_log::info(Area::Output, "Tag-Editor: Dateiliste neu eingelesen");
+                    app_log::info(Area::Output, "Tag editor: file list read again");
                     self.listing = Some(Listing::scan(folder));
                 }
                 ui.add(
@@ -897,8 +917,9 @@ impl TagEditorPage {
             .filter(|(_, name)| needle.is_empty() || name.to_lowercase().contains(&needle))
             .collect();
         ui.label(
-            egui::RichText::new(format!(
+            egui::RichText::new(trf!(
                 "{} von {} Dateien",
+                "{} of {} files",
                 shown.len(),
                 listing.files.len()
             ))
@@ -1155,7 +1176,7 @@ impl TagEditorPage {
                 ))
                 .clicked()
             {
-                app_log::info(Area::Output, "Tag-Editor: Cover zum Entfernen vorgemerkt");
+                app_log::info(Area::Output, "Tag editor: cover marked for removal");
                 self.form.set_cover(None);
                 self.texture = None;
             }
@@ -1218,7 +1239,7 @@ impl TagEditorPage {
         muted: egui::Color32,
     ) {
         if recording {
-            self.stop_playback("Aufnahme läuft");
+            self.stop_playback("recording running");
         }
         let status = self
             .player
@@ -1292,7 +1313,7 @@ impl TagEditorPage {
                     {
                         app_log::info(
                             Area::Output,
-                            format!("Tag-Editor: Sprung auf {}", crate::clock_text(target)),
+                            format!("Tag editor: jump to {}", crate::clock_text(target)),
                         );
                         player.seek(status.frame_at(target));
                     }
@@ -1334,13 +1355,13 @@ impl TagEditorPage {
     ) {
         match status.map(|status| &status.state) {
             Some(PlayState::Playing) => {
-                app_log::info(Area::Output, "Tag-Editor: Wiedergabe angehalten");
+                app_log::info(Area::Output, "Tag editor: playback paused");
                 if let Some(player) = &self.player {
                     player.pause();
                 }
             }
             Some(PlayState::Paused | PlayState::Ended) => {
-                app_log::info(Area::Output, "Tag-Editor: Wiedergabe fortgesetzt");
+                app_log::info(Area::Output, "Tag editor: playback resumed");
                 if let Some(player) = &self.player {
                     player.play();
                 }
@@ -1349,7 +1370,7 @@ impl TagEditorPage {
             None | Some(PlayState::Failed(_)) => {
                 app_log::info(
                     Area::Output,
-                    format!("Tag-Editor: {} wird abgespielt", file_name(&loaded.path)),
+                    format!("Tag editor: playing {}", file_name(&loaded.path)),
                 );
                 self.player = None;
                 let repaint = ctx.clone();
@@ -1388,7 +1409,7 @@ impl TagEditorPage {
                     app_log::info(
                         Area::Output,
                         format!(
-                            "Tag-Editor: Speichern von {} angefordert",
+                            "Tag editor: saving {} requested",
                             file_name(&loaded.path)
                         ),
                     );
@@ -1398,7 +1419,7 @@ impl TagEditorPage {
                     .add_enabled(dirty && !saving, egui::Button::new(tr!("Änderungen verwerfen", "Discard changes")))
                     .clicked()
                 {
-                    app_log::info(Area::Output, "Tag-Editor: Änderungen verworfen");
+                    app_log::info(Area::Output, "Tag editor: changes discarded");
                     self.form = Form::from_fields(&loaded.fields);
                     self.texture = None;
                 }
@@ -1428,8 +1449,8 @@ impl TagEditorPage {
                         app_log::info(
                             Area::Output,
                             format!(
-                                "Tag-Editor: Beim Speichern umbenennen {}",
-                                if self.rename_on_save { "ein" } else { "aus" }
+                                "Tag editor: rename on save {}",
+                                if self.rename_on_save { "on" } else { "off" }
                             ),
                         );
                     }
@@ -1465,10 +1486,7 @@ impl TagEditorPage {
         match choice {
             Some(true) => {
                 self.discard_for = None;
-                app_log::info(
-                    Area::Output,
-                    "Tag-Editor: ungespeicherte Änderungen verworfen",
-                );
+                app_log::info(Area::Output, "Tag editor: unsaved changes discarded");
                 self.open(&path);
             }
             Some(false) => self.discard_for = None,
@@ -1493,7 +1511,7 @@ mod tests {
     /// the free height between them and one text row.
     fn status_gap(saving: bool) -> (f32, f32) {
         let page = TagEditorPage {
-            status: Some(("Angaben von MusicBrainz übernommen (Genre aus Aufnahme, Cover übernommen). Noch nicht gespeichert; „Änderungen verwerfen“ stellt den alten Stand her.".into(), false)),
+            status: Some(("Details taken from MusicBrainz (genre from the recording, cover from the release). Not saved yet; “Discard changes” restores the previous state of every field.".into(), false)),
             ..Default::default()
         };
         let ctx = egui::Context::default();
@@ -1507,9 +1525,9 @@ mod tests {
         };
         let mut output = ctx.run_ui(input, |ui| {
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                let below = ui.label("Neuer Name beim Speichern").rect;
+                let below = ui.label("New name on saving").rect;
                 page.show_status(ui, saving, egui::Color32::GRAY);
-                let above = ui.label("darüber").rect;
+                let above = ui.label("above").rect;
                 measured = (below.top() - above.bottom(), below.height());
             });
         });
@@ -1523,7 +1541,7 @@ mod tests {
             let (gap, row) = status_gap(saving);
             // The text needs several lines at 400 points; all of them must fit between the
             // two neighbouring labels.
-            assert!(gap >= 3.0 * row, "Abstand {gap} bei Zeilenhöhe {row}");
+            assert!(gap >= 3.0 * row, "gap {gap} at row height {row}");
         }
     }
 
@@ -1545,10 +1563,10 @@ mod tests {
     fn saving_with_rename_writes_the_tags_and_renames_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tag_editor/sine.flac");
-        let source = dir.path().join("Aufnahme 1.flac");
+        let source = dir.path().join("Recording 1.flac");
         std::fs::copy(&fixture, &source).unwrap();
         // The plain name is taken; the file must get ‘(2)’.
-        std::fs::write(dir.path().join("Vogue - AC_DC.flac"), b"andere Datei").unwrap();
+        std::fs::write(dir.path().join("Vogue - AC_DC.flac"), b"other file").unwrap();
         let audio_before = flac_samples(&source);
 
         let mut page = TagEditorPage::default();
@@ -1558,7 +1576,7 @@ mod tests {
         page.rename_on_save = true;
         let loaded = page.loaded.clone().unwrap();
         assert!(page.rename_pending(&loaded));
-        let saved = save_and_wait(&mut page).expect("gespeichert");
+        let saved = save_and_wait(&mut page).expect("saved");
 
         let expected = dir.path().join("Vogue - AC_DC (2).flac");
         assert_eq!(saved.path, expected);
@@ -1566,7 +1584,7 @@ mod tests {
         assert!(!source.exists());
         assert_eq!(
             std::fs::read(dir.path().join("Vogue - AC_DC.flac")).unwrap(),
-            b"andere Datei"
+            b"other file"
         );
         assert_eq!(flac_samples(&expected), audio_before);
         let reread = super::super::load(&expected).unwrap();
@@ -1594,15 +1612,11 @@ mod tests {
         assert!(!page.form.can_save(&loaded.fields));
         page.rename_on_save = true;
         assert!(page.rename_pending(&loaded));
-        let saved = save_and_wait(&mut page).expect("umbenannt");
+        let saved = save_and_wait(&mut page).expect("renamed");
         // Title and artist of the fixture.
-        let expected = dir.path().join("Testtitel - Künstler.flac");
+        let expected = dir.path().join("Test track - Zoë Artist.flac");
         assert_eq!(saved.path, expected);
-        assert_eq!(
-            std::fs::read(&expected).unwrap(),
-            bytes,
-            "Datei unverändert"
-        );
+        assert_eq!(std::fs::read(&expected).unwrap(), bytes, "file unchanged");
 
         // Without title the rename is not offered.
         *page.form.text_mut(Field::Title).unwrap() = String::new();
@@ -1629,13 +1643,14 @@ mod tests {
             "h.wav.part",
             "i.tags.part",
             ".flac-1-0.tmp",
-            "~konvertierung-1-0.mp3",
+            "~converting-1-0.mp3",
+            "~konvertierung-1-1.mp3",
         ] {
             std::fs::write(root.join(name), b"").unwrap();
         }
         // A level below the boundary and right on it.
-        std::fs::write(deep.parent().unwrap().join("tief.mp3"), b"").unwrap();
-        std::fs::write(deep.join("zu-tief.mp3"), b"").unwrap();
+        std::fs::write(deep.parent().unwrap().join("deep.mp3"), b"").unwrap();
+        std::fs::write(deep.join("too-deep.mp3"), b"").unwrap();
 
         let listing = Listing::scan(root);
         assert!(listing.error.is_none());
@@ -1648,8 +1663,8 @@ mod tests {
             .iter()
             .map(|name| format!("Playlist/{name}"))
             .collect();
-        let tief: Vec<String> = (0..MAX_DEPTH).map(|level| format!("e{level}")).collect();
-        expected.insert(0, format!("{}/tief.mp3", tief.join("/")));
+        let deep_path: Vec<String> = (0..MAX_DEPTH).map(|level| format!("e{level}")).collect();
+        expected.insert(0, format!("{}/deep.mp3", deep_path.join("/")));
         assert_eq!(names, expected);
     }
 }

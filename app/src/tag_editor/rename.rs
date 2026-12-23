@@ -101,7 +101,7 @@ pub fn rename(path: &Path, stem: &str, reserved: &[PathBuf]) -> io::Result<Optio
             app_log::debug(
                 Area::Output,
                 format!(
-                    "Tag-Editor: {} ist für die laufende Aufnahme reserviert",
+                    "Tag editor: {} is reserved for the running recording",
                     target.file_name().unwrap_or_default().to_string_lossy()
                 ),
             );
@@ -112,7 +112,7 @@ pub fn rename(path: &Path, stem: &str, reserved: &[PathBuf]) -> io::Result<Optio
                 app_log::info(
                     Area::Output,
                     format!(
-                        "Tag-Editor: {} umbenannt in {}",
+                        "Tag editor: {} renamed to {}",
                         path.file_name().unwrap_or_default().to_string_lossy(),
                         target.file_name().unwrap_or_default().to_string_lossy()
                     ),
@@ -123,7 +123,9 @@ pub fn rename(path: &Path, stem: &str, reserved: &[PathBuf]) -> io::Result<Optio
             Err(error) if target.symlink_metadata().is_ok() => {
                 app_log::debug(
                     Area::Output,
-                    format!("Tag-Editor: Zielname inzwischen belegt ({error}), nächster Versuch"),
+                    format!(
+                        "Tag editor: target name taken in the meantime ({error}), trying the next"
+                    ),
                 );
             }
             Err(error) => return Err(error),
@@ -159,7 +161,7 @@ mod tests {
     #[test]
     fn names_reserved_by_a_recording_are_skipped() {
         let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("Aufnahme.flac");
+        let source = dir.path().join("Recording.flac");
         std::fs::write(&source, b"audio").unwrap();
         // The recording will publish "Vogue - Madonna.flac" later; no file exists yet.
         let reserved = [
@@ -249,6 +251,6 @@ mod tests {
         std::fs::write(&source, b"x").unwrap();
         let renamed = rename(&source, "T - K", &[]).unwrap().unwrap();
         assert_eq!(renamed.file_name().unwrap(), "T - K.OPUS");
-        assert!(rename(&dir.path().join("fehlt.flac"), "T - K", &[]).is_err());
+        assert!(rename(&dir.path().join("missing.flac"), "T - K", &[]).is_err());
     }
 }

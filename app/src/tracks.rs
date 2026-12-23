@@ -84,6 +84,16 @@ pub enum Message {
         paused: bool,
         track: Option<Track>,
     },
+    /// Short description of every media element when there is not exactly one, only for the
+    /// log: which elements make the state `multiple_media`.
+    MediaElements {
+        elements: Vec<String>,
+    },
+    /// Buffered time ranges of the media element in seconds, only for the log.
+    MediaBuffered {
+        ranges: Vec<[f64; 2]>,
+        position: Option<f64>,
+    },
     RecognitionReady,
     AnalysisResult {
         id: u32,
@@ -239,6 +249,10 @@ pub struct InterruptionTrigger {
     pub event: String,
     pub position: Option<f64>,
     pub duration: Option<f64>,
+    /// Whether the media element was paused, and whether the page still showed the same
+    /// track; only for the log.
+    pub paused: Option<bool>,
+    pub same_track: Option<bool>,
 }
 
 /// Limit of a track that reports the page script.
@@ -276,7 +290,6 @@ pub enum InterruptionReason {
     Paused,
 }
 
-#[cfg(target_os = "windows")]
 impl InterruptionReason {
     /// German text for the advertisement.
     pub fn description(self) -> &'static str {
@@ -360,7 +373,6 @@ pub enum MediaEventKind {
     Ratechange,
 }
 
-#[cfg(target_os = "windows")]
 impl MediaEventKind {
     /// Name of the event as in the browser.
     pub fn name(self) -> &'static str {
@@ -396,7 +408,6 @@ pub enum PlaybackState {
     Playing,
 }
 
-#[cfg(target_os = "windows")]
 impl PlaybackState {
     /// German text for the advertisement.
     pub fn description(self) -> &'static str {
@@ -457,29 +468,29 @@ mod tests {
         };
         let id = "340a73f0-6e69-4e35-9b46-a214242451ac";
         assert_eq!(
-            playlist(Some(" Sommer "), id).folder_name().as_deref(),
-            Some("Sommer")
+            playlist(Some(" Summer "), id).folder_name().as_deref(),
+            Some("Summer")
         );
         assert_eq!(playlist(None, id).folder_name().as_deref(), Some(id));
         assert_eq!(playlist(Some("  "), id).folder_name().as_deref(), Some(id));
         assert_eq!(playlist(None, "../x").folder_name(), None);
         let message: Message = serde_json::from_str(
-            r#"{"type":"add","track":{"id":"B0A","title":"T"},"duration":null,"playlist":{"id":"abc","name":"Liste","source":"Kachel"}}"#,
+            r#"{"type":"add","track":{"id":"B0A","title":"T"},"duration":null,"playlist":{"id":"abc","name":"List","source":"tile"}}"#,
         )
         .unwrap();
         let Message::Add { playlist, .. } = message else {
-            panic!("Add erwartet");
+            panic!("Add expected");
         };
         assert_eq!(
             playlist.and_then(|p| p.folder_name()).as_deref(),
-            Some("Liste")
+            Some("List")
         );
     }
 
     #[test]
     fn analysis_result_carries_checked_details_and_covers() {
         let message: Message = serde_json::from_str(
-            r#"{"type":"analysis_result","id":3,"tracks":[{"id":"B0A","title":"Eins"}],
+            r#"{"type":"analysis_result","id":3,"tracks":[{"id":"B0A","title":"One"}],
                 "details":[{"id":"B0A","artist":"  Minuit   Machine ","album":"Infrarouge","duration":"04:22"}]}"#,
         )
         .unwrap();
@@ -490,7 +501,7 @@ mod tests {
             ..
         } = message
         else {
-            panic!("falscher Nachrichtentyp");
+            panic!("wrong message type");
         };
         assert_eq!((id, tracks.len()), (3, 1));
         assert_eq!(
@@ -583,7 +594,7 @@ mod tests {
     fn validates_and_deduplicates_tasks() {
         let track = Track {
             id: "B123".into(),
-            title: "Testtitel".into(),
+            title: "Test track".into(),
         };
         let mut tasks = Vec::new();
         assert!(add_unique(&mut tasks, track.clone()));
@@ -654,6 +665,12 @@ mod tests {
                 track: Some(_),
             })
         ));
+        let message = r#"{"type":"media_buffered","ranges":[[0,12.5],[30,40.25]],"position":2.1}"#;
+        assert!(matches!(
+            serde_json::from_str::<Message>(message),
+            Ok(Message::MediaBuffered { ranges, position: Some(_) })
+                if ranges == [[0.0, 12.5], [30.0, 40.25]]
+        ));
         let message = r#"{"type":"media_event","event":"loadstart","position":null,"duration":null,"paused":true,"track":null}"#;
         assert!(matches!(
             serde_json::from_str::<Message>(message),
@@ -695,6 +712,6 @@ mod tests {
         assert_eq!(year("2012"), Some("2012".into()));
         assert_eq!(year("12"), None);
         assert_eq!(year("20x2"), None);
-        assert_eq!(year("04. MAI 2012"), None);
+        assert_eq!(year("04 MAY 2012"), None);
     }
 }

@@ -1,0 +1,18 @@
+openAudioLibrary for macOS uses LAME for the MP3 conversion.
+
+LAME (https://lame.sourceforge.io) is built from the sources bundled in the Rust crate
+mp3lame-sys 0.2.1 (https://github.com/DoumanAsh/mp3lame-sys) and called through the crate
+mp3lame-encoder 0.3.0 (https://github.com/DoumanAsh/mp3lame-encoder). LAME is not modified.
+
+Licences:
+- LAME sources: GNU Library General Public License, version 2 (LAME-COPYING-LGPL-2.txt)
+- mp3lame-sys and mp3lame-encoder: GNU Lesser General Public License, version 3
+  (LGPL-3.0.txt), which refers to the GNU General Public License, version 3 (GPL-3.0.txt)
+
+LAME is linked statically into the app. The complete source code of openAudioLibrary is
+available under the Apache License 2.0 at https://github.com/stmiko/openAudioLibrary, so the
+app can be rebuilt and relinked with a modified LAME: replace mp3lame-sys with the modified
+version (for example with a [patch.crates-io] entry in app/Cargo.toml) and build with
+app/build-macos-remote.sh.
+
+The Windows build does not contain LAME; it encodes MP3 with Media Foundation.

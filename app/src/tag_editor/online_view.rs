@@ -117,10 +117,12 @@ impl OnlineSearch {
                 Some(Err(error)) => {
                     let message = error.to_string();
                     if let Some(activity) = &self.activity {
-                        activity.step(trf!(
-                            "Suche fehlgeschlagen: {message}",
-                            "Search failed: {message}"
-                        ));
+                        activity.step(|| {
+                            trf!(
+                                "Suche fehlgeschlagen: {message}",
+                                "Search failed: {message}"
+                            )
+                        });
                     }
                     self.state = State::Failed(Vec::new(), message);
                 }
@@ -138,21 +140,27 @@ impl OnlineSearch {
                         app_log::debug(
                             Area::Output,
                             format!(
-                                "Tag-Editor: Vorschau zu „{}“ geladen, Cover {}",
+                                "Tag editor: preview of \"{}\" loaded, cover {}",
                                 candidate.title,
-                                if view.is_some() { "vorhanden" } else { "fehlt" }
+                                if view.is_some() { "present" } else { "missing" }
                             ),
                         );
                         *preview = Preview::Ready(details, view);
                     }
                     Some(Err(error)) => {
-                        let message = trf!(
-                            "Genre und Cover nicht geladen: {error}",
-                            "Genre and cover not loaded: {error}"
+                        let text = || {
+                            trf!(
+                                "Genre und Cover nicht geladen: {error}",
+                                "Genre and cover not loaded: {error}"
+                            )
+                        };
+                        app_log::info(
+                            Area::Output,
+                            format!("Tag editor: {}", crate::i18n::in_english(text)),
                         );
-                        app_log::info(Area::Output, format!("Tag-Editor: {message}"));
+                        let message = text();
                         if let Some(activity) = &self.activity {
-                            activity.step(message.clone());
+                            activity.step(text);
                         }
                         *preview = Preview::Failed(message);
                     }
@@ -173,17 +181,13 @@ impl OnlineSearch {
         app_log::info(
             Area::Output,
             format!(
-                "Tag-Editor: Treffer „{}“ gewählt, Genre und Cover werden geladen",
+                "Tag editor: match \"{}\" chosen, loading genre and cover",
                 candidate.title
             ),
         );
         let job = candidate.clone();
         let progress = waking_progress(ctx);
-        progress.step(trf!(
-            "Treffer „{}“ gewählt",
-            "Hit “{}” chosen",
-            candidate.title
-        ));
+        progress.step(|| trf!("Treffer „{}“ gewählt", "Hit “{}” chosen", candidate.title));
         let steps = progress.clone();
         let receiver = spawn(ctx, move || online::details(&job, &steps));
         self.activity = Some(progress);
@@ -305,7 +309,7 @@ impl OnlineSearch {
                 app_log::info(
                     Area::Output,
                     format!(
-                        "Tag-Editor: Genre und Cover zu „{}“ erneut laden",
+                        "Tag editor: loading genre and cover of \"{}\" again",
                         candidate.title
                     ),
                 );

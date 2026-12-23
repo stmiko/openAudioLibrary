@@ -2,9 +2,17 @@
 //!
 //! The sleep mode runs over `SetSuspendState` with `bHibernate = TRUE`, whether it is
 //! available, says `IsPwrHibernateAllowed` (both powrprof.dll). It is shut down with
-//! `shutdown.exe /s /t 0` from the system folder.
+//! `shutdown.exe /s /t 0` from the system folder. On macOS only shutting down is offered: the
+//! app asks the System Events to shut down, as the Apple menu does; hibernation is not
+//! available.
+
+#![cfg_attr(
+    target_os = "windows",
+    allow(unsafe_code, reason = "Windows power management calls")
+)]
 
 use crate::tr;
+#[cfg(target_os = "windows")]
 use std::path::PathBuf;
 
 /// What to do after the last track.
@@ -28,10 +36,16 @@ impl AfterRun {
 }
 
 /// `true` if Windows allows sleep.
-#[cfg(not(test))]
+#[cfg(all(target_os = "windows", not(test)))]
 pub fn hibernate_available() -> bool {
     // SAFETY: The function has no parameters and only reads the system state.
     unsafe { windows::Win32::System::Power::IsPwrHibernateAllowed() }.as_bool()
+}
+
+/// macOS offers no hibernation that an app may start.
+#[cfg(all(target_os = "macos", not(test)))]
+pub fn hibernate_available() -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -39,12 +53,18 @@ pub fn hibernate_available() -> bool {
     true
 }
 
+#[cfg(target_os = "windows")]
 fn shutdown_program() -> Result<PathBuf, String> {
-    let root =
-        std::env::var_os("SystemRoot").ok_or_else(|| "SystemRoot ist nicht gesetzt".to_owned())?;
+    let root = std::env::var_os("SystemRoot").ok_or_else(|| {
+        crate::tr!("SystemRoot ist nicht gesetzt", "SystemRoot is not set").to_owned()
+    })?;
     let root = PathBuf::from(root);
     if !root.is_absolute() {
-        return Err("SystemRoot ist kein absoluter Pfad".into());
+        return Err(crate::tr!(
+            "SystemRoot ist kein absoluter Pfad",
+            "SystemRoot is not an absolute path"
+        )
+        .into());
     }
     Ok(root.join("System32").join("shutdown.exe"))
 }
@@ -54,7 +74,7 @@ fn shutdown_program() -> Result<PathBuf, String> {
 /// # Errors
 ///
 /// Windows rejects sleep or `shutdown.exe` does not start or reports an error.
-#[cfg(not(test))]
+#[cfg(all(target_os = "windows", not(test)))]
 pub fn perform(action: AfterRun) -> Result<(), String> {
     match action {
         AfterRun::Nothing => Ok(()),
@@ -70,17 +90,68 @@ pub fn perform(action: AfterRun) -> Result<(), String> {
                 )
             }
             .ok()
-            .map_err(|error| format!("Ruhezustand nicht möglich: {error}"))
+            .map_err(|error| {
+                crate::trf!(
+                    "Ruhezustand nicht möglich: {error}",
+                    "Hibernation not possible: {error}"
+                )
+            })
         }
         AfterRun::Shutdown => {
             let status = std::process::Command::new(shutdown_program()?)
                 .args(["/s", "/t", "0"])
                 .status()
-                .map_err(|error| format!("shutdown.exe nicht gestartet: {error}"))?;
+                .map_err(|error| {
+                    crate::trf!(
+                        "shutdown.exe nicht gestartet: {error}",
+                        "shutdown.exe not started: {error}"
+                    )
+                })?;
             if status.success() {
                 Ok(())
             } else {
-                Err(format!("shutdown.exe meldet {status}"))
+                Err(crate::trf!(
+                    "shutdown.exe meldet {status}",
+                    "shutdown.exe reports {status}"
+                ))
+            }
+        }
+    }
+}
+
+/// Executes `action`. `Nothing` does nothing.
+///
+/// # Errors
+///
+/// Hibernation is requested, or `osascript` does not start or reports an error, for example
+/// because the permission to control the System Events is missing.
+#[cfg(all(target_os = "macos", not(test)))]
+pub fn perform(action: AfterRun) -> Result<(), String> {
+    match action {
+        AfterRun::Nothing => Ok(()),
+        AfterRun::Hibernate => Err(tr!(
+            "Ruhezustand ist unter macOS nicht verfügbar",
+            "Hibernation is not available on macOS"
+        )
+        .into()),
+        AfterRun::Shutdown => {
+            let output = std::process::Command::new("/usr/bin/osascript")
+                .args(["-e", "tell application \"System Events\" to shut down"])
+                .output()
+                .map_err(|error| {
+                    crate::trf!(
+                        "osascript nicht gestartet: {error}",
+                        "osascript not started: {error}"
+                    )
+                })?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(crate::trf!(
+                    "Herunterfahren abgelehnt: {}",
+                    "Shutdown refused: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ))
             }
         }
     }
@@ -96,7 +167,7 @@ thread_local! {
 #[cfg(test)]
 #[expect(
     clippy::unnecessary_wraps,
-    reason = "Testfassung mit derselben Signatur wie die Windows-Fassung"
+    reason = "Test version with the same signature as the Windows version"
 )]
 pub fn perform(action: AfterRun) -> Result<(), String> {
     PERFORMED.with(|performed| performed.borrow_mut().push(action));
@@ -104,6 +175,7 @@ pub fn perform(action: AfterRun) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[cfg(target_os = "windows")]
 mod tests {
     use super::*;
 

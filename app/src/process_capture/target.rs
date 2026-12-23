@@ -1,5 +1,10 @@
 //! Verify that the target belongs to the app's process tree.
 
+#![allow(
+    unsafe_code,
+    reason = "Process handles and Send for the capture target"
+)]
+
 use std::collections::HashMap;
 
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_TIMEOUT};
@@ -29,7 +34,7 @@ impl Drop for Target {
         if let Err(e) = unsafe { CloseHandle(self.handle) } {
             crate::app_log::info(
                 crate::app_log::Area::Recording,
-                format!("Prozess-Handle des Aufnahmeziels nicht geschlossen: {e}"),
+                format!("Process handle of the capture target not closed: {e}"),
             );
         }
     }

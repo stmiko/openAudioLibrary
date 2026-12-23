@@ -15,7 +15,8 @@ mod flac;
 mod form;
 mod id3;
 mod mp3;
-mod mp4;
+/// Also used by the macOS conversion to move the media data in front of `moov`.
+pub(crate) mod mp4;
 mod ogg;
 mod online;
 mod online_view;
@@ -67,18 +68,20 @@ impl Format {
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"));
-        let format =
-            match head {
-                [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'A', b'V', b'E', ..] => Format::Wav,
-                [b'f', b'L', b'a', b'C', ..] => Format::Flac,
-                [b'O', b'g', b'g', b'S', ..] => Format::Ogg,
-                [_, _, _, _, b'f', b't', b'y', b'p', ..] => Format::Mp4,
-                [b'I', b'D', b'3', ..] if mp3_name => Format::Mp3,
-                [0xFF, second, ..] if mp3_name && second & 0xE0 == 0xE0 => Format::Mp3,
-                _ => return Err(invalid(
+        let format = match head {
+            [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'A', b'V', b'E', ..] => Format::Wav,
+            [b'f', b'L', b'a', b'C', ..] => Format::Flac,
+            [b'O', b'g', b'g', b'S', ..] => Format::Ogg,
+            [_, _, _, _, b'f', b't', b'y', b'p', ..] => Format::Mp4,
+            [b'I', b'D', b'3', ..] if mp3_name => Format::Mp3,
+            [0xFF, second, ..] if mp3_name && second & 0xE0 == 0xE0 => Format::Mp3,
+            _ => {
+                return Err(invalid(crate::tr!(
                     "Unbekanntes Format; unterstützt sind WAV, FLAC, MP3, M4A, Opus und Ogg Vorbis",
-                )),
-            };
+                    "Unknown format; supported are WAV, FLAC, MP3, M4A, Opus and Ogg Vorbis"
+                )))
+            }
+        };
         Ok(format)
     }
 }
@@ -223,9 +226,12 @@ pub enum Saved {
 
 /// Partial file next to the original.
 fn part_path(path: &Path) -> io::Result<PathBuf> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| invalid("Der Pfad nennt keine Datei"))?;
+    let name = path.file_name().ok_or_else(|| {
+        invalid(crate::tr!(
+            "Der Pfad nennt keine Datei",
+            "The path names no file"
+        ))
+    })?;
     let mut part = name.to_owned();
     part.push(".tags.part");
     Ok(path.with_file_name(part))
@@ -241,30 +247,25 @@ pub fn save(loaded: &Loaded, edited: &Fields) -> io::Result<Saved> {
     let changes = Changes::between(&loaded.fields, edited);
     let name = file_name(&loaded.path);
     if changes.is_empty() {
-        app_log::info(Area::Output, format!("Tag-Editor: {name}: nichts geändert"));
+        app_log::info(Area::Output, format!("Tag editor: {name}: nothing changed"));
         return Ok(Saved::Unchanged);
     }
     app_log::info(
         Area::Output,
-        format!(
-            "Tag-Editor: Speichern von {name} beginnt ({})",
-            changes.summary()
-        ),
+        format!("Tag editor: saving {name} starts ({})", changes.summary()),
     );
     let result = save_changes(loaded, &changes);
     match &result {
         Ok(_) => app_log::info(
             Area::Output,
             format!(
-                "Tag-Editor: {name} gespeichert und geprüft ({})",
+                "Tag editor: {name} saved and checked ({})",
                 changes.summary()
             ),
         ),
         Err(error) => app_log::info(
             Area::Output,
-            format!(
-                "Tag-Editor: Speichern von {name} fehlgeschlagen, Original unverändert: {error}"
-            ),
+            format!("Tag editor: saving {name} failed, original unchanged: {error}"),
         ),
     }
     result
@@ -273,15 +274,17 @@ pub fn save(loaded: &Loaded, edited: &Fields) -> io::Result<Saved> {
 fn save_changes(loaded: &Loaded, changes: &Changes) -> io::Result<Saved> {
     let path = &loaded.path;
     if Stamp::of(path)? != loaded.stamp {
-        return Err(invalid(
+        return Err(invalid(crate::tr!(
             "Die Datei wurde seit dem Laden geändert; bitte neu laden",
-        ));
+            "The file has changed since it was loaded; please load it again"
+        )));
     }
     let (mut source, format, parsed) = open_and_parse(path)?;
     if format != loaded.format || parsed.tags()?.0 != loaded.fields {
-        return Err(invalid(
+        return Err(invalid(crate::tr!(
             "Die Datei wurde seit dem Laden geändert; bitte neu laden",
-        ));
+            "The file has changed since it was loaded; please load it again"
+        )));
     }
     let plan = parsed.plan(changes)?;
     let part = part_path(path)?;
@@ -291,8 +294,7 @@ fn save_changes(loaded: &Loaded, changes: &Changes) -> io::Result<Saved> {
         .create_new(true)
         .open(&part)
         .map_err(|error| match error.kind() {
-            io::ErrorKind::AlreadyExists => invalid(&format!(
-                "Teildatei {} liegt noch von einem früheren Versuch dort; bitte prüfen und entfernen",
+            io::ErrorKind::AlreadyExists => invalid(&crate::trf!("Teildatei {} liegt noch von einem früheren Versuch dort; bitte prüfen und entfernen", "Partial file {} is still there from an earlier attempt; please check and remove it",
                 file_name(&part)
             )),
             _ => error,
@@ -307,7 +309,10 @@ fn save_changes(loaded: &Loaded, changes: &Changes) -> io::Result<Saved> {
             if cleanup.kind() != io::ErrorKind::NotFound {
                 return Err(io::Error::new(
                     error.kind(),
-                    format!("{error}; Teildatei konnte nicht entfernt werden: {cleanup}"),
+                    crate::trf!(
+                        "{error}; Teildatei konnte nicht entfernt werden: {cleanup}",
+                        "{error}; partial file could not be removed: {cleanup}"
+                    ),
                 ));
             }
         }
@@ -315,9 +320,10 @@ fn save_changes(loaded: &Loaded, changes: &Changes) -> io::Result<Saved> {
     }
     let fields = load(path)?.fields;
     if fields != loaded.expected(changes) {
-        return Err(invalid(
+        return Err(invalid(crate::tr!(
             "Nach dem Ersetzen stehen andere Angaben in der Datei als erwartet",
-        ));
+            "After replacing, the file holds other details than expected"
+        )));
     }
     Ok(Saved::Written(fields))
 }
@@ -339,9 +345,10 @@ fn write_and_check(
     file.seek(SeekFrom::Start(0))?;
     let again = Parsed::read(loaded.format, &mut file)?;
     if again.tags()?.0 != loaded.expected(changes) {
-        return Err(invalid(
+        return Err(invalid(crate::tr!(
             "Prüfung fehlgeschlagen: Die neue Datei enthält nicht die eingegebenen Angaben",
-        ));
+            "Check failed: the new file does not contain the entered details"
+        )));
     }
     if let (Parsed::Mp4(old), Parsed::Mp4(new)) = (parsed, &again) {
         let moved: Option<Vec<u64>> = old
@@ -350,22 +357,17 @@ fn write_and_check(
             .map(|offset| plan.moved(offset))
             .collect();
         if moved != Some(new.chunk_offsets()?) {
-            return Err(invalid(
+            return Err(invalid(crate::tr!(
                 "Prüfung fehlgeschlagen: Die Datenpositionen der M4A-Datei stimmen nicht",
-            ));
+                "Check failed: the data positions of the M4A file are wrong"
+            )));
         }
     }
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
 fn replace(part: &Path, path: &Path) -> io::Result<()> {
     crate::safe_fs::replace(part, path)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn replace(part: &Path, path: &Path) -> io::Result<()> {
-    fs::rename(part, path)
 }
 
 #[cfg(test)]
@@ -437,12 +439,12 @@ mod tests {
             } else {
                 assert_eq!(fields.track.as_deref(), Some("3/12"), "{name}");
             }
-            assert_eq!(fields.title.as_deref(), Some("Testtitel"), "{name}");
-            assert_eq!(fields.artist.as_deref(), Some("Künstler"), "{name}");
+            assert_eq!(fields.title.as_deref(), Some("Test track"), "{name}");
+            assert_eq!(fields.artist.as_deref(), Some("Zoë Artist"), "{name}");
             assert_eq!(fields.album.as_deref(), Some("Album"), "{name}");
             assert_eq!(fields.year.as_deref(), Some("2001"), "{name}");
             assert_eq!(fields.genre.as_deref(), Some("Pop"), "{name}");
-            assert_eq!(fields.comment.as_deref(), Some("Ein Kommentar"), "{name}");
+            assert_eq!(fields.comment.as_deref(), Some("A comment"), "{name}");
         }
         assert!(load(&fixture("cover.mp3")).unwrap().fields.cover.is_some());
     }
@@ -454,12 +456,12 @@ mod tests {
             let path = copy(name, dir.path());
             let loaded = load(&path).unwrap();
             let mut edited = loaded.fields.clone();
-            edited.set(Field::Title, Some("Neuer Titel mit Ümlaut".into()));
+            edited.set(Field::Title, Some("New title with a naïve café".into()));
             edited.set(Field::Genre, None);
             edited.set(Field::Track, Some("7/9".into()));
             edited.cover = Some(testdata::png());
             let Saved::Written(fields) = save(&loaded, &edited).unwrap() else {
-                panic!("{name}: nichts geschrieben");
+                panic!("{name}: nothing written");
             };
             assert_eq!(fields, edited, "{name}");
             assert!(!part_path(&path).unwrap().exists(), "{name}");
@@ -503,17 +505,20 @@ mod tests {
         let path = copy("sine.ogg", dir.path());
         let before = fs::read(&path).unwrap();
         let part = part_path(&path).unwrap();
-        fs::write(&part, b"alt").unwrap();
+        fs::write(&part, b"old").unwrap();
         let loaded = load(&path).unwrap();
         let mut edited = loaded.fields.clone();
         edited.set(Field::Title, Some("x".into()));
         let error = save(&loaded, &edited).unwrap_err();
-        assert!(error.to_string().contains("Teildatei"));
-        assert_eq!(fs::read(&part).unwrap(), b"alt");
+        assert!(error.to_string().contains("Partial file"), "{error}");
+        assert_eq!(fs::read(&part).unwrap(), b"old");
         assert_eq!(fs::read(&path).unwrap(), before);
     }
 
+    // On macOS a read-only file can still be replaced, because the rename only needs write
+    // access to the folder; the test needs the Windows behaviour.
     #[test]
+    #[cfg(target_os = "windows")]
     fn a_failed_replace_keeps_the_original_and_removes_the_part_file() {
         // A read-only file will make the replacement fail after partial file and
         // verification are complete.
@@ -538,8 +543,8 @@ mod tests {
     #[test]
     fn unknown_formats_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
-        let text = dir.path().join("liesmich.txt");
-        fs::write(&text, b"Hallo Welt, kein Audio").unwrap();
+        let text = dir.path().join("readme.txt");
+        fs::write(&text, b"Hello world, no audio").unwrap();
         assert!(load(&text).is_err());
         // ID3 at the beginning, but no ending .mp3.
         let odd = dir.path().join("a.bin");

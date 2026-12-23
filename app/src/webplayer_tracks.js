@@ -27,7 +27,7 @@
     if (media) {
       media.play = function () {
         this.pause();
-        return Promise.reject(new DOMException("Abspielen ist in dieser Ansicht gesperrt", "NotAllowedError"));
+        return Promise.reject(new DOMException("Playing is blocked in this view", "NotAllowedError"));
       };
     }
     // For elements that start without `play()`, for example, above `autoplay`.
@@ -257,9 +257,9 @@
       .filter(heading => heading.getClientRects().length)
       .map(heading => cleanName(heading.textContent))
       .filter(Boolean);
-    if (shown.length === 1) return { name: shown[0], source: "Überschrift" };
+    if (shown.length === 1) return { name: shown[0], source: "heading" };
     const remembered = cleanName(rememberedNames()[id]);
-    return remembered ? { name: remembered, source: "Kachel" } : null;
+    return remembered ? { name: remembered, source: "tile" } : null;
   }
   // The open playlist with the track IDs of their lines, otherwise zero.
   function currentPlaylist() {
@@ -301,8 +301,8 @@
     });
   }
   // Lines of a playlist link to the album, not to the track. They carry the track on the
-  // button for the line menu: `id` is the track ID, `aria-label` is "More options for
-  // <track>".
+  // button for the line menu: `id` is the track ID; on the German site, `aria-label` is
+  // "Weitere Optionen für <track>".
   const ROW_MENU = "button[data-testid*='PlaylistTrack_ContextMenu']";
   const ROW_MENU_LABEL = "Weitere Optionen für ";
   function allRowMenus(root, result) {
@@ -531,13 +531,13 @@
       const header = albumHeader();
       if (!header || !header.name) return null;
       const tracks = edgeRows().filter(row => row.album).map(row => row.track.id);
-      return tracks.length ? { id: match[1], name: header.name, source: "Albumkopf", tracks } : null;
+      return tracks.length ? { id: match[1], name: header.name, source: "album header", tracks } : null;
     }
     const track = path.match(TRACK_PATH);
     if (!track) return null;
     const rows = edgeRows().filter(row => row.tracklist);
     if (!rows.length) return null;
-    return { id: track[1], name: rows[0].details.album, source: "Titelseite", tracks: rows.map(row => row.track.id) };
+    return { id: track[1], name: rows[0].details.album, source: "track page", tracks: rows.map(row => row.track.id) };
   }
   // `skipped` collects on request, which button why does not give a track.
   function edgeRows(skipped) {
@@ -547,7 +547,7 @@
     const menus = allMenus.filter(element => /^[A-Z0-9]{10}$/.test(element.id || ""));
     if (skipped) {
       allMenus.filter(element => !menus.includes(element))
-        .forEach(element => skipped.push(`${(element.id || "-").slice(0, 20)} | ID nicht in Titel-ID-Form`));
+        .forEach(element => skipped.push(`${(element.id || "-").slice(0, 20)} | ID not in track ID form`));
     }
     if (!menus.length) return [];
     const years = { album: headerYear(), tracklist: tracklistYear() };
@@ -556,7 +556,7 @@
     menus.forEach(menu => {
       const entry = entryOf(menu);
       if (!entry) {
-        if (skipped) skipped.push(`${menu.id} | keine eindeutige Zeile zum Knopf`);
+        if (skipped) skipped.push(`${menu.id} | no unique row for the button`);
         return;
       }
       const row = entry.row;
@@ -573,11 +573,11 @@
       // the audio, the track that the web player reports to the ID applies anyway.
       const texts = own.filter(text => !/^\d+$/.test(text) && !DURATION_TEXT.test(text));
       if (!texts.length || texts[0].length > 1024) {
-        if (skipped) skipped.push(`${menu.id} | kein Titeltext | ${own.join(" / ").slice(0, 200)}`);
+        if (skipped) skipped.push(`${menu.id} | no title text | ${own.join(" / ").slice(0, 200)}`);
         return;
       }
       if (texts.length > 2 && skipped) {
-        skipped.push(`${menu.id} | nur der erste Text als Titel, ohne Künstler | ${own.join(" / ").slice(0, 200)}`);
+        skipped.push(`${menu.id} | only the first text as title, without artist | ${own.join(" / ").slice(0, 200)}`);
       }
       const rowArtist = texts.length === 2 && texts[1].length <= 512 ? texts[1] : null;
       const id = menu.id;
@@ -887,14 +887,14 @@
           const parent = node.parentNode;
           node = parent && parent.host && !parent.parentNode ? parent.host : node.parentElement;
           if (node && node.getAttribute) {
-            path.push(`${String(node.tagName || "").toLowerCase()}:${node.getAttribute("data-testid") || "-"}${parent && parent.host && !parent.parentNode ? " (Shadow-Host)" : ""}`);
+            path.push(`${String(node.tagName || "").toLowerCase()}:${node.getAttribute("data-testid") || "-"}${parent && parent.host && !parent.parentNode ? " (shadow host)" : ""}`);
           }
         }
         const stack = stackOf(menu);
         const inside = [];
         if (stack) allElements(stack, inside);
         const rows = inside.filter(element => /^ListItem,/.test(testidOfElement(element))).map(testidOfElement);
-        return `${path.join(" < ")} | Zeilen im ListItemStack: ${stack ? rows.join(", ") || "keine" : "kein Stapel"}`;
+        return `${path.join(" < ")} | rows in ListItemStack: ${stack ? rows.join(", ") || "none" : "no stack"}`;
       });
     // Environment of the first album menu button: from the button up to the first ancestor,
     // which also contains a line “ListItem,...”. It reports its level, the number of lines
@@ -911,7 +911,7 @@
         steps.unshift(describe(node));
         node = parentAcrossShadow(node);
       }
-      return node === ancestor ? steps.join(" > ") : "nicht erreichbar";
+      return node === ancestor ? steps.join(" > ") : "not reachable";
     };
     let menuContext = null;
     const firstMenu = elements.find(isMenu);
@@ -967,7 +967,7 @@
           }
           const alt = (element.getAttribute("alt") || "").replace(/\s+/g, " ").trim().slice(0, 80);
           header.push(`img ${element.naturalWidth}x${element.naturalHeight} | ${testid} | ${(element.currentSrc || element.src).split("/").pop()}` +
-            ` | alt=${alt || "-"} | über: ${chain.join(" < ") || "-"}`);
+            ` | alt=${alt || "-"} | above: ${chain.join(" < ") || "-"}`);
         }
         return;
       }
@@ -991,7 +991,7 @@
       seen.set(track.id, titles);
     });
     seen.forEach((titles, id) => {
-      if (titles.size > 1) skipped.push(`${id} | verschiedene Titel: ${Array.from(titles).join(" / ").slice(0, 200)}`);
+      if (titles.size > 1) skipped.push(`${id} | different titles: ${Array.from(titles).join(" / ").slice(0, 200)}`);
     });
     const top = map => Array.from(map, ([key, count]) => `${key} ×${count}`).slice(0, 20);
     const links = [];
@@ -1096,13 +1096,18 @@
   function interruptPlayback(reason, event) {
     if (activePlayback) {
       lastPlayback = { track: activePlayback.track, duration: activePlayback.duration };
+      const shown = currentTrack();
       reportBoundary("interrupted", activePlayback.track, {
         currentTime: activePlayback.lastPosition,
         duration: activePlayback.duration
       }, reason, {
         event: event.type,
         position: Number.isFinite(event.target.currentTime) ? event.target.currentTime : null,
-        duration: Number.isFinite(event.target.duration) ? event.target.duration : null
+        duration: Number.isFinite(event.target.duration) ? event.target.duration : null,
+        // For the log: why a correction of the length was not accepted.
+        paused: event.target.paused === true,
+        same_track: Boolean(shown) && shown.id === activePlayback.track.id
+          && shown.title === activePlayback.track.title
       });
     }
     activePlayback = undefined;
@@ -1130,23 +1135,71 @@
       paused: element.paused === true, track: currentTrack()
     }));
   }
+  // Buffered time ranges of the media element for the log, to compare short silences in a
+  // recording with the moments the player loads more of the track. Only the times are
+  // sent, nothing of the address or the data; a message goes out when the ranges change.
+  let lastBuffered;
+  function reportBuffered(event) {
+    const element = event.target;
+    if (!element || !element.buffered) return;
+    const ranges = [];
+    for (let index = 0; index < element.buffered.length && index < 16; index++) {
+      const start = element.buffered.start(index);
+      const end = element.buffered.end(index);
+      if (Number.isFinite(start) && Number.isFinite(end)) {
+        ranges.push([Math.round(start * 1000) / 1000, Math.round(end * 1000) / 1000]);
+      }
+    }
+    const key = JSON.stringify(ranges);
+    if (key === lastBuffered) return;
+    lastBuffered = key;
+    window.ipc.postMessage(JSON.stringify({
+      type: "media_buffered", ranges,
+      position: Number.isFinite(element.currentTime) && element.currentTime >= 0
+        ? element.currentTime : null
+    }));
+  }
+  // Media elements that can play something: an element without any source cannot.
+  function playable(elements) {
+    return Array.from(elements).filter(element => element.networkState !== 0
+      || element.readyState > 0 || element.srcObject || element.currentSrc
+      || (typeof element.getAttribute === "function" && element.getAttribute("src"))
+      || (typeof element.querySelector === "function" && element.querySelector("source")));
+  }
+  // Elements that make sound now: neither paused nor ended.
+  function sounding(media) {
+    return media.filter(element => !element.paused && !element.ended);
+  }
   function observeBoundary(event) {
     reportMediaEvent(event);
+    if (event.type === "timeupdate" || event.type === "loadstart") reportBuffered(event);
     const element = event.target;
-    const media = document.querySelectorAll("audio,video");
-    if (!Array.from(media).includes(element)) {
+    const media = playable(document.querySelectorAll("audio,video"));
+    if (!media.includes(element)) {
       if (activePlayback && activePlayback.element === element) interruptPlayback("element_removed", event);
+      return;
+    }
+    // Since 23-12-2026 the web player page holds two players: a video element that plays the
+    // track and the audio element "montana-audio-element", which stays paused next to it
+    // (measured with "Midnight Man" and "The Phantom Of The Opera (Live)"). A paused player
+    // that is neither the running nor the starting one makes no sound; its events are left
+    // out, because they would otherwise drop the start of the playing one. With a single
+    // player nothing changes.
+    const otherSounding = sounding(media).filter(other => other !== element);
+    if (media.length > 1 && (element.paused || element.ended)
+        && !(activePlayback && activePlayback.element === element)
+        && !(pendingStart && pendingStart.element === element)) {
       return;
     }
     const track = currentTrack();
     const matches = observation => track && observation && observation.element === element
       && observation.track.id === track.id && observation.track.title === track.title;
-    if (media.length !== 1 || element.seeking || element.loop
+    if (otherSounding.length > 0 || element.seeking || element.loop
         || element.playbackRate !== 1
         || !Number.isFinite(element.currentTime) || !Number.isFinite(element.duration)
         || element.currentTime < 0 || element.duration <= 0
         || ["seeking", "emptied", "error", "loadstart"].includes(event.type)) {
-      const reason = media.length !== 1 ? "multiple_media"
+      const reason = otherSounding.length > 0 ? "multiple_media"
         : element.seeking || event.type === "seeking" ? "seeking"
         : element.loop ? "loop"
         : element.playbackRate !== 1 ? "playback_rate"
@@ -1156,24 +1209,52 @@
       interruptPlayback(reason, event);
       return;
     }
-    if (["waiting", "stalled"].includes(event.type)) {
+    if (event.type === "waiting") {
       if (activePlayback) interruptPlayback(event.type, event);
       return;
     }
+    // "stalled" only says that no new data came from the network for a while; WebKit sends it
+    // while the buffered sound keeps playing. If the playback really stops, "waiting" follows
+    // or the clock check below notices that the position stands still.
+    if (event.type === "stalled") return;
     const now = performance.now();
     const sameMedia = activePlayback && activePlayback.element === element
       && activePlayback.source === element.currentSrc;
     if (activePlayback && sameMedia) {
       const elapsed = (now - activePlayback.lastWall) / 1000;
       const progress = element.currentTime - activePlayback.lastPosition;
+      // WebKit on macOS reports "playing" before the sound starts: the first position update
+      // lags the wall clock by about 0.17 s. A delay before the position first moves loses no
+      // part of the track, so the clock is anchored where the position starts to advance.
+      // The video element that plays the tracks since 23-12-2026 also starts slower than
+      // the clock: in the first second after the position moved it lagged by up to 0.2 s
+      // more (0.194 s after 0.23 s, then 0.275 s after 0.48 s) and then ran in step with
+      // the clock. So during that second the clock is anchored again whenever the position
+      // lags it; a position ahead of the clock is still a jump.
+      if (!activePlayback.advanced && element.currentTime > activePlayback.startPosition) {
+        activePlayback.advanced = true;
+        activePlayback.settleEnd = element.currentTime + 1;
+      }
+      if (activePlayback.advanced && element.currentTime < activePlayback.settleEnd
+          && element.currentTime - activePlayback.startPosition <= (now - activePlayback.startWall) / 1000) {
+        activePlayback.startWall = now;
+        activePlayback.startPosition = element.currentTime;
+      }
       const totalElapsed = (now - activePlayback.startWall) / 1000;
       const totalProgress = element.currentTime - activePlayback.startPosition;
       const durationDecrease = activePlayback.duration - element.duration;
-      const durationUpdate = matches(activePlayback) && !element.paused
-        && element.currentTime <= element.duration && durationDecrease >= 0
-        && (event.type === "durationchange"
-          || (event.type === "timeupdate" && durationDecrease > 0.05
-            && durationDecrease <= 0.1 && !activePlayback.inferredDurationUpdate));
+      // One correction of up to 0.1 s without "durationchange" is accepted in both
+      // directions: WebView2 shortened tracks this way, WebKit on macOS lengthened one by
+      // 0.067 s just before its end (21-12-2026). WebKit reports such a lengthening with
+      // the last "timeupdate" of the track, which it sends already paused and with the
+      // position at the new end (240.447 to 240.526 s), so paused is accepted there only.
+      const durationCorrection = Math.abs(durationDecrease);
+      const durationUpdate = matches(activePlayback)
+        && (!element.paused || element.currentTime === element.duration)
+        && element.currentTime <= element.duration
+        && ((event.type === "durationchange" && durationDecrease >= 0)
+          || (event.type === "timeupdate" && durationCorrection > 0.05
+            && durationCorrection <= 0.1 && !activePlayback.inferredDurationUpdate));
       if (elapsed < 0 || progress < -0.05 || progress > elapsed + 0.15
           || Math.abs(totalProgress - totalElapsed) > 0.15
           || (Math.abs(element.duration - activePlayback.duration) > 0.05 && !durationUpdate)) {
@@ -1226,7 +1307,8 @@
         activePlayback = {
           element, track, duration: element.duration, source: element.currentSrc,
           startPosition: element.currentTime, startWall: now,
-          lastPosition: element.currentTime, lastWall: now, inferredDurationUpdate: false
+          lastPosition: element.currentTime, lastWall: now, inferredDurationUpdate: false,
+          advanced: false, settleEnd: 0
         };
         reportBoundary("start", track, element);
       }
@@ -1239,14 +1321,21 @@
   for (const event of ["play", "playing", "pause", "ended", "seeking", "emptied", "error", "loadstart", "timeupdate", "durationchange", "waiting", "stalled", "ratechange"]) {
     document.addEventListener(event, observeBoundary, true);
   }
+  document.addEventListener("progress", reportBuffered, true);
   let lastPlaybackState;
   function reportPlayback() {
-    const media = document.querySelectorAll("audio,video");
+    const all = document.querySelectorAll("audio,video");
+    const media = playable(all);
+    const playing = sounding(media);
+    // The player that counts: the one that makes sound, otherwise the only one there is.
+    const element = playing.length === 1 ? playing[0]
+      : playing.length === 0 && media.length === 1 ? media[0] : undefined;
     let state;
     if (media.length === 0) state = "no_media";
-    else if (media.length !== 1) state = "multiple_media";
+    else if (playing.length > 1) state = "multiple_media";
+    // Several players, none of them making sound.
+    else if (!element) state = "paused";
     else {
-      const element = media[0];
       if (element.ended) state = "ended";
       else if (element.seeking) state = "seeking";
       else if (element.paused) state = "paused";
@@ -1258,6 +1347,44 @@
       lastPlaybackState = state;
       window.ipc.postMessage(JSON.stringify({ type: "playback", state }));
     }
+    // Diagnostics must never stop the state report.
+    try { reportMediaElements(all); } catch (error) { /* only for the log */ }
+  }
+  // Only for the log: which elements make the state "multiple_media". The address is reduced
+  // to scheme and host, so no stream address reaches the log.
+  let lastMediaElements = "";
+  function reportMediaElements(media) {
+    if (media.length <= 1) {
+      lastMediaElements = "";
+      return;
+    }
+    const elements = Array.from(media).slice(0, 8).map(element => {
+      let source = "-";
+      try {
+        const address = element.currentSrc || element.src;
+        if (address) {
+          const url = new URL(address);
+          source = url.protocol === "blob:" ? "blob:" + new URL(url.pathname).origin : url.origin;
+        }
+      } catch (error) { source = "?"; }
+      const holder = typeof element.closest === "function" ? element.closest("[data-testid]") : null;
+      const time = value => Number.isFinite(value) ? value.toFixed(3) : String(value);
+      return [
+        String(element.tagName || "?").toLowerCase() + (element.id ? "#" + element.id : ""),
+        "src " + source,
+        element.paused ? "paused" : "playing",
+        "ready " + element.readyState,
+        "dur " + time(element.duration),
+        element.muted ? "muted" : "unmuted",
+        "vol " + time(element.volume),
+        element.isConnected ? "in page" : "detached",
+        "in " + (holder ? holder.getAttribute("data-testid") : "-")
+      ].join(", ");
+    });
+    const text = JSON.stringify(elements);
+    if (text === lastMediaElements) return;
+    lastMediaElements = text;
+    window.ipc.postMessage(JSON.stringify({ type: "media_elements", elements }));
   }
   document.addEventListener("pointerover", event => {
     if (!recognitionEnabled) return;

@@ -280,7 +280,7 @@ impl Parsed {
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
-    reason = "Testdaten mit im Test festgelegten, kleinen Werten"
+    reason = "Test data with small values fixed in the tests"
 )]
 mod tests {
     use super::*;
@@ -312,7 +312,7 @@ mod tests {
         let frames: Vec<u8> = (0..500u32).map(|n| (n * 13) as u8).collect();
         let mut comments = Comments::empty("Lavf", Vec::new());
         comments.apply_text(&Changes {
-            text: vec![(Field::Title, Some("Alt".into()))],
+            text: vec![(Field::Title, Some("Old".into()))],
             cover: None,
         });
         let back = picture_block(4, &testdata::jpeg()).unwrap();
@@ -330,14 +330,14 @@ mod tests {
             .unwrap()
             .tags()
             .unwrap();
-        assert_eq!(fields.title.as_deref(), Some("Alt"));
+        assert_eq!(fields.title.as_deref(), Some("Old"));
         assert_eq!(pictures.len(), 1);
         assert!(fields.cover.is_some());
 
         let out = save(
             &original,
             &Changes {
-                text: vec![(Field::Title, Some("Neu".into()))],
+                text: vec![(Field::Title, Some("New".into()))],
                 cover: Some(Some(testdata::jpeg())),
             },
         );
@@ -346,7 +346,7 @@ mod tests {
         let kinds: Vec<u8> = parsed.blocks.iter().map(|b| b.kind).collect();
         assert_eq!(kinds, [STREAMINFO, VORBIS_COMMENT, PICTURE, 1]);
         let (fields, pictures) = parsed.tags().unwrap();
-        assert_eq!(fields.title.as_deref(), Some("Neu"));
+        assert_eq!(fields.title.as_deref(), Some("New"));
         assert_eq!(pictures, [(FRONT_COVER, testdata::jpeg())]);
 
         // Remove cover: The image block is removed, padding remains last block.

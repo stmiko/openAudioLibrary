@@ -5,6 +5,11 @@
 //! overwritten. The original is preserved until the user explicitly deletes it after the
 //! conversion.
 
+#![cfg_attr(
+    target_os = "windows",
+    allow(unsafe_code, reason = "Media Foundation calls for MP3 and AAC")
+)]
+
 use crate::{app_log, audio_tags, flac, history_store, numeric};
 use crate::{tr, trf};
 use std::{
@@ -17,6 +22,7 @@ use std::{
         Arc, Mutex,
     },
 };
+#[cfg(target_os = "windows")]
 use windows::{
     core::HSTRING,
     Win32::{
@@ -33,10 +39,17 @@ use windows::{
     },
 };
 
+/// MP3 through LAME and AAC through AudioToolbox; the macOS build has no Media Foundation.
+#[cfg(target_os = "macos")]
+#[path = "macos/convert_encoders.rs"]
+mod mac_encoders;
+
 /// Frames per read and write block.
 const CHUNK_FRAMES: usize = 4800;
 /// Prefix of the intermediate files; they do not appear in the file list.
-pub(crate) const TEMP_PREFIX: &str = "~konvertierung-";
+const TEMP_PREFIX: &str = "~converting-";
+/// Prefix that earlier versions gave the intermediate files; left-over files stay hidden.
+const LEGACY_TEMP_PREFIX: &str = "~konvertierung-";
 static NEXT_TEMP: AtomicU32 = AtomicU32::new(0);
 
 /// Target format of a conversion.
@@ -322,6 +335,7 @@ impl Sink for WavSink {
     }
 }
 
+#[cfg(target_os = "windows")]
 /// MP3 and AAC via the encoders included in Windows.
 struct MediaFoundationSink {
     writer: IMFSinkWriter,
@@ -332,6 +346,7 @@ struct MediaFoundationSink {
     pcm: Vec<i16>,
 }
 
+#[cfg(target_os = "windows")]
 impl MediaFoundationSink {
     fn new(path: &Path, target: Target, info: &SourceInfo) -> io::Result<Self> {
         let (subtype, bytes_per_second) = match target {
@@ -400,6 +415,7 @@ impl MediaFoundationSink {
     }
 }
 
+#[cfg(target_os = "windows")]
 /// 16-bit PCM as the input of the Windows encoders.
 ///
 /// # Safety
@@ -422,6 +438,7 @@ unsafe fn pcm_type(rate: u32, channels: u16) -> windows::core::Result<IMFMediaTy
     }
 }
 
+#[cfg(target_os = "windows")]
 impl Sink for MediaFoundationSink {
     fn write(&mut self, samples: &Samples) -> io::Result<()> {
         samples.to_i16(&mut self.pcm);
@@ -677,7 +694,10 @@ impl Sink for OpusSink {
 /// Read back a generated lossy file and deliver frame number and peak value.
 fn decode_lossy(path: &Path, target: Target, info: &SourceInfo) -> io::Result<(u64, f32)> {
     match target {
+        #[cfg(target_os = "windows")]
         Target::Mp3 | Target::M4a => decode_media_foundation(path, info),
+        #[cfg(target_os = "macos")]
+        Target::Mp3 | Target::M4a => mac_encoders::decode(path, info),
         Target::Vorbis => {
             let mut decoder = vorbis_rs::VorbisDecoder::new(BufReader::new(File::open(path)?))
                 .map_err(|error| invalid(error.to_string()))?;
@@ -714,21 +734,26 @@ fn decode_lossy(path: &Path, target: Target, info: &SourceInfo) -> io::Result<(u
 /// The longest path that Media Foundation opens. Measured on 11-12-2026: up to 259
 /// characters succeed writing and reading, from 260 both fail with "path not found", also as
 /// `\\?\` path (then "network path not found").
+#[cfg(target_os = "windows")]
 const MEDIA_FOUNDATION_MAX_PATH: usize = 259;
 
+#[cfg(target_os = "windows")]
 /// Path for Media Foundation; too long a path is rejected in advance with a clear message.
 pub(crate) fn media_foundation_url(path: &Path) -> io::Result<HSTRING> {
     let url = HSTRING::from(path.as_os_str());
     if url.len() > MEDIA_FOUNDATION_MAX_PATH {
-        return Err(invalid(format!(
+        return Err(invalid(crate::trf!(
             "Pfad mit {} Zeichen ist für MP3 und M4A zu lang (höchstens {MEDIA_FOUNDATION_MAX_PATH}); \
              bitte einen kürzeren Ordner oder Dateinamen wählen",
+            "Path with {} characters is too long for MP3 and M4A (at most {MEDIA_FOUNDATION_MAX_PATH}); \
+             please choose a shorter folder or file name",
             url.len()
         )));
     }
     Ok(url)
 }
 
+#[cfg(target_os = "windows")]
 fn decode_media_foundation(path: &Path, info: &SourceInfo) -> io::Result<(u64, f32)> {
     // SAFETY: Read access to the just written file via self-generated media foundation
     // objects.
@@ -833,7 +858,10 @@ fn decode_opus(path: &Path, info: &SourceInfo) -> io::Result<(u64, f32)> {
             let Some([b'O', b'p', b'u', b's', b'H', b'e', b'a', b'd', _, _, low, high, ..]) =
                 packet.data.get(..19)
             else {
-                return Err(invalid("Opus-Kopf fehlt"));
+                return Err(invalid(crate::tr!(
+                    "Opus-Kopf fehlt",
+                    "Opus header missing"
+                )));
             };
             pre_skip = u64::from(u16::from_le_bytes([*low, *high]));
             continue;
@@ -965,12 +993,17 @@ fn run(sources: Vec<PathBuf>, target: Target, shared: &Mutex<Shared>, cancel: &A
     };
     // SAFETY: COM and Media Foundation are started for this thread and ended again at the
     // end.
+    #[cfg(target_os = "windows")]
     let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() };
+    #[cfg(target_os = "windows")]
     let started = match &com {
         // SAFETY: COM is launched for this thread.
         Ok(()) => unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) },
         Err(error) => Err(error.clone()),
     };
+    // The macOS encoders need no start-up.
+    #[cfg(target_os = "macos")]
+    let started: Result<(), io::Error> = Ok(());
     for (index, source) in sources.into_iter().enumerate() {
         {
             let mut state = lock();
@@ -997,14 +1030,14 @@ fn run(sources: Vec<PathBuf>, target: Target, shared: &Mutex<Shared>, cancel: &A
             Ok(output) => {
                 app_log::info(
                     app_log::Area::Output,
-                    format!("Umgewandelt: {} → {}", source.display(), output.display()),
+                    format!("Converted: {} → {}", source.display(), output.display()),
                 );
                 FileResult::Done { source, output }
             }
             Err(error) => {
                 app_log::info(
                     app_log::Area::Output,
-                    format!("Umwandlung fehlgeschlagen: {}: {error}", source.display()),
+                    format!("Conversion failed: {}: {error}", source.display()),
                 );
                 FileResult::Failed {
                     source,
@@ -1015,6 +1048,7 @@ fn run(sources: Vec<PathBuf>, target: Target, shared: &Mutex<Shared>, cancel: &A
         lock().results.push(entry);
     }
     // SAFETY: Counterparts to the successful calls above.
+    #[cfg(target_os = "windows")]
     unsafe {
         if started.is_ok() {
             let _ = MFShutdown();
@@ -1159,7 +1193,15 @@ fn encode_and_verify(
                     .map_err(|error| invalid(error.to_string()))?,
             ))
         }
+        #[cfg(target_os = "windows")]
         Target::Mp3 | Target::M4a => Box::new(MediaFoundationSink::new(temp, target, info)?),
+        #[cfg(target_os = "macos")]
+        Target::Mp3 => {
+            let file = File::options().write(true).create_new(true).open(temp)?;
+            Box::new(mac_encoders::Mp3Sink::new(file, info)?)
+        }
+        #[cfg(target_os = "macos")]
+        Target::M4a => Box::new(mac_encoders::AacSink::new(temp, info)?),
         Target::Vorbis => {
             let file = File::options().write(true).create_new(true).open(temp)?;
             Box::new(VorbisSink::new(file, info, serial, tags)?)
@@ -1280,9 +1322,14 @@ impl Default for ConvertPage {
     }
 }
 
+/// `true` for an intermediate file of a conversion, also one written by an earlier version.
+pub(crate) fn is_temporary(name: &str) -> bool {
+    name.starts_with(TEMP_PREFIX) || name.starts_with(LEGACY_TEMP_PREFIX)
+}
+
 fn is_audio_source(path: &Path) -> bool {
     let name = file_name(path);
-    !name.starts_with(TEMP_PREFIX)
+    !is_temporary(&name)
         && path
             .extension()
             .and_then(|ext| ext.to_str())
@@ -1382,7 +1429,11 @@ impl ConvertPage {
             .iter()
             .filter(|result| matches!(result, FileResult::Done { .. }))
             .count();
-        self.status = format!("{done} von {} Dateien umgewandelt.", results.len());
+        self.status = crate::trf!(
+            "{done} von {} Dateien umgewandelt.",
+            "{done} of {} files converted.",
+            results.len()
+        );
         self.delete_prompt = results
             .iter()
             .filter_map(|result| match result {
@@ -1399,7 +1450,7 @@ impl ConvertPage {
     /// Draw the page. Without an output folder, only an indication appears.
     #[expect(
         clippy::too_many_lines,
-        reason = "Baut eine zusammenhängende egui-Ansicht von oben nach unten; Teilfunktionen müssten nur Zustand durchreichen"
+        reason = "Builds one egui view from top to bottom; parts would only pass state around"
     )]
     pub fn show(
         &mut self,
@@ -1499,7 +1550,7 @@ impl ConvertPage {
                 app_log::info(
                     app_log::Area::Output,
                     format!(
-                        "Umwandlung von {} Dateien nach {} gestartet",
+                        "Conversion of {} files to {} started",
                         sources.len(),
                         target.label()
                     ),
@@ -1518,6 +1569,7 @@ impl ConvertPage {
                 .color(muted),
             );
         }
+        #[cfg(target_os = "windows")]
         if target == Target::Mp3 {
             ui.label(
                 egui::RichText::new(tr!(
@@ -1659,11 +1711,11 @@ impl ConvertPage {
                             );
                         }
                         Some(RowState::Waiting) => {
-                            ui.label(egui::RichText::new("wartet").color(muted));
+                            ui.label(egui::RichText::new(tr!("wartet", "waiting")).color(muted));
                         }
                         Some(RowState::Done) => {
                             ui.label(
-                                egui::RichText::new("fertig")
+                                egui::RichText::new(tr!("fertig", "done"))
                                     .color(egui::Color32::from_rgb(120, 200, 140)),
                             );
                         }
@@ -1727,19 +1779,23 @@ impl ConvertPage {
                     Err(error) => errors.push(format!("{}: {error}", file_name(&path))),
                 }
             }
-            self.status = trf!(
-                "{removed} Original(e) gelöscht.",
-                "{removed} original(s) deleted."
-            );
-            if let Some(first) = errors.first() {
-                self.status = trf!(
-                    "{} {} Fehler, zuerst: {first}",
-                    "{} {} error(s), first: {first}",
-                    self.status,
-                    errors.len()
+            let status = || {
+                let deleted = trf!(
+                    "{removed} Original(e) gelöscht.",
+                    "{removed} original(s) deleted."
                 );
-            }
-            app_log::info(app_log::Area::Output, &self.status);
+                match errors.first() {
+                    Some(first) => trf!(
+                        "{} {} Fehler, zuerst: {first}",
+                        "{} {} error(s), first: {first}",
+                        deleted,
+                        errors.len()
+                    ),
+                    None => deleted,
+                }
+            };
+            app_log::info(app_log::Area::Output, crate::i18n::in_english(status));
+            self.status = status();
             self.rescan(folder);
         } else if close {
             self.delete_prompt.clear();
@@ -1754,7 +1810,7 @@ impl ConvertPage {
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
     clippy::items_after_statements,
-    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+    reason = "Test signals and measurements with value ranges fixed in the tests; helpers stay next to their use"
 )]
 mod tests {
     use super::*;
@@ -1795,6 +1851,7 @@ mod tests {
     fn convert(source: &Path, target: Target) -> io::Result<PathBuf> {
         let cancel = AtomicBool::new(false);
         // SAFETY: COM and Media Foundation for the test thread.
+        #[cfg(target_os = "windows")]
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
@@ -1805,7 +1862,7 @@ mod tests {
     #[test]
     fn tags_of_the_source_reach_every_target() {
         let dir = tempfile::tempdir().unwrap();
-        let wav = dir.path().join("Titel.wav");
+        let wav = dir.path().join("Track.wav");
         write_wav(&wav, 48_000, 48_000);
         let mut cover = Vec::new();
         image::RgbImage::from_pixel(4, 4, image::Rgb([200, 10, 10]))
@@ -1821,7 +1878,7 @@ mod tests {
             year: Some("2019".into()),
             track: Some("3/12".into()),
             genre: Some("Darkwave".into()),
-            comment: Some("Live, zweite Zugabe".into()),
+            comment: Some("Live, second encore".into()),
             cover: Some(cover.clone()),
         };
         audio_tags::append_to_wav(&wav, &tags).unwrap();
@@ -1878,7 +1935,7 @@ mod tests {
         std::fs::remove_file(&ogg).unwrap();
 
         // An ID3 tag that cannot be read (unsynchronization set).
-        let broken = dir.path().join("Defekt.wav");
+        let broken = dir.path().join("Broken.wav");
         write_wav(&broken, 48_000, 4800);
         audio_tags::append_to_wav(&broken, &tags).unwrap();
         let mut bytes = std::fs::read(&broken).unwrap();
@@ -1888,7 +1945,7 @@ mod tests {
         for target in [Target::Mp3, Target::Flac, Target::Opus] {
             let error = convert(&broken, target).unwrap_err();
             assert!(
-                error.to_string().contains("nicht lesbar"),
+                error.to_string().contains("not readable"),
                 "{target:?}: {error}"
             );
         }
@@ -1906,18 +1963,31 @@ mod tests {
         for target in [Target::Opus, Target::Vorbis, Target::Flac] {
             convert(&wav, target).unwrap();
         }
+        // Media Foundation opens at most 259 characters; LAME and AudioToolbox on macOS have
+        // no such limit.
+        #[cfg(target_os = "windows")]
         for target in [Target::Mp3, Target::M4a] {
             let error = convert(&wav, target).unwrap_err();
-            assert!(error.to_string().contains("zu lang"), "{target:?}: {error}");
+            assert!(
+                error.to_string().contains("too long"),
+                "{target:?}: {error}"
+            );
         }
-        // Only the three results and the source, no intermediate files.
+        #[cfg(target_os = "macos")]
+        for target in [Target::Mp3, Target::M4a] {
+            convert(&wav, target).unwrap();
+        }
+        // Only the results and the source, no intermediate files.
+        #[cfg(target_os = "windows")]
         assert_eq!(std::fs::read_dir(&deep).unwrap().count(), 4);
+        #[cfg(target_os = "macos")]
+        assert_eq!(std::fs::read_dir(&deep).unwrap().count(), 6);
     }
 
     #[test]
     fn every_target_round_trips_and_never_overwrites() {
         let dir = tempfile::tempdir().unwrap();
-        let wav = dir.path().join("Titel.wav");
+        let wav = dir.path().join("Track.wav");
         write_wav(&wav, 48_000, 48_000 * 2);
         let original = std::fs::read(&wav).unwrap();
         for target in [
@@ -1930,16 +2000,16 @@ mod tests {
             let output = convert(&wav, target).unwrap();
             assert_eq!(
                 output,
-                dir.path().join(format!("Titel.{}", target.extension()))
+                dir.path().join(format!("Track.{}", target.extension()))
             );
             assert!(output.metadata().unwrap().len() > 0, "{target:?}");
         }
         // A second run writes next to the existing file.
         let second = convert(&wav, Target::Opus).unwrap();
-        assert_eq!(second, dir.path().join("Titel (2).opus"));
+        assert_eq!(second, dir.path().join("Track (2).opus"));
         // FLAC back to WAV is sample accurate and lands under a new name.
-        let back = convert(&dir.path().join("Titel.flac"), Target::Wav).unwrap();
-        assert_eq!(back, dir.path().join("Titel (2).wav"));
+        let back = convert(&dir.path().join("Track.flac"), Target::Wav).unwrap();
+        assert_eq!(back, dir.path().join("Track (2).wav"));
         let mut a = hound::WavReader::open(&wav).unwrap();
         let mut b = hound::WavReader::open(&back).unwrap();
         assert!(a
@@ -1950,13 +2020,13 @@ mod tests {
         // No intermediate files remain.
         assert!(std::fs::read_dir(dir.path())
             .unwrap()
-            .all(|entry| !file_name(&entry.unwrap().path()).starts_with(TEMP_PREFIX)));
+            .all(|entry| !is_temporary(&file_name(&entry.unwrap().path()))));
     }
 
     #[test]
     fn rejects_same_format_and_opus_without_48_khz() {
         let dir = tempfile::tempdir().unwrap();
-        let wav = dir.path().join("Titel.wav");
+        let wav = dir.path().join("Track.wav");
         write_wav(&wav, 44_100, 4410);
         assert!(convert(&wav, Target::Wav).is_err());
         let error = convert(&wav, Target::Opus).unwrap_err();
@@ -1965,16 +2035,34 @@ mod tests {
             .unwrap()
             .map(|entry| file_name(&entry.unwrap().path()))
             .collect();
-        assert_eq!(names, ["Titel.wav"]);
+        assert_eq!(names, ["Track.wav"]);
+    }
+
+    /// LAME writes 320 kbit/s only as MPEG-1, which has 32, 44.1 and 48 kHz.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mp3_rejects_rates_outside_mpeg_1() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("Track.wav");
+        write_wav(&wav, 22_050, 2205);
+        let error = convert(&wav, Target::Mp3).unwrap_err();
+        assert!(error.to_string().contains("22050"), "{error}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
     fn listing_skips_temporary_and_other_files() {
         let dir = tempfile::tempdir().unwrap();
-        for name in ["b.WAV", "a.flac", "~konvertierung-1-2.wav", "c.mp3"] {
+        for name in [
+            "b.WAV",
+            "a.flac",
+            "~converting-1-2.wav",
+            "~konvertierung-1-3.wav",
+            "c.mp3",
+        ] {
             std::fs::write(dir.path().join(name), b"x").unwrap();
         }
-        std::fs::create_dir(dir.path().join("ordner.wav")).unwrap();
+        std::fs::create_dir(dir.path().join("folder.wav")).unwrap();
         let names: Vec<String> = list_sources(dir.path())
             .unwrap()
             .into_iter()
@@ -1988,15 +2076,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let day = dir.path().join("Playlist").join("07-12-2026");
         std::fs::create_dir_all(&day).unwrap();
-        std::fs::write(day.join("Titel.wav"), b"x").unwrap();
-        std::fs::write(day.join("Titel.mp3"), b"x").unwrap();
-        std::fs::write(dir.path().join("Oben.flac"), b"x").unwrap();
+        std::fs::write(day.join("Track.wav"), b"x").unwrap();
+        std::fs::write(day.join("Track.mp3"), b"x").unwrap();
+        std::fs::write(dir.path().join("Above.flac"), b"x").unwrap();
         let mut deep = dir.path().to_path_buf();
         for level in 0..=MAX_DEPTH {
             deep = deep.join(format!("e{level}"));
         }
         std::fs::create_dir_all(&deep).unwrap();
-        std::fs::write(deep.join("zu-tief.wav"), b"x").unwrap();
+        std::fs::write(deep.join("too-deep.wav"), b"x").unwrap();
         let relative: Vec<PathBuf> = list_sources(dir.path())
             .unwrap()
             .into_iter()
@@ -2005,10 +2093,10 @@ mod tests {
         assert_eq!(
             relative,
             [
-                PathBuf::from("Oben.flac"),
+                PathBuf::from("Above.flac"),
                 PathBuf::from("Playlist")
                     .join("07-12-2026")
-                    .join("Titel.wav"),
+                    .join("Track.wav"),
             ]
         );
     }
@@ -2021,17 +2109,18 @@ mod sample_check {
     use super::*;
 
     #[test]
-    #[ignore = "braucht AUDIO_CONVERT_SAMPLE"]
+    #[ignore = "needs AUDIO_CONVERT_SAMPLE"]
     fn converts_a_real_recording_into_every_format() {
         let source = PathBuf::from(std::env::var("AUDIO_CONVERT_SAMPLE").unwrap());
         let cancel = AtomicBool::new(false);
         // SAFETY: COM and Media Foundation for the test thread.
+        #[cfg(target_os = "windows")]
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
         }
         let info = source_info(&source).unwrap();
-        println!("Quelle: {info:?}");
+        println!("Source: {info:?}");
         for target in [
             Target::Mp3,
             Target::M4a,
@@ -2054,11 +2143,11 @@ mod sample_check {
     /// In `AUDIO_TAG_SAMPLE_DIR`, drop a red-cover tagged WAV and its conversions to check
     /// the preview images in Explorer.
     #[test]
-    #[ignore = "braucht AUDIO_TAG_SAMPLE_DIR"]
+    #[ignore = "needs AUDIO_TAG_SAMPLE_DIR"]
     fn writes_tagged_files_for_the_explorer() {
         let folder = PathBuf::from(std::env::var("AUDIO_TAG_SAMPLE_DIR").unwrap());
-        let wav = folder.join("Cover-Probe.wav");
-        assert!(!wav.exists(), "{} gibt es schon", wav.display());
+        let wav = folder.join("Cover-test.wav");
+        assert!(!wav.exists(), "{} already exists", wav.display());
         let spec = hound::WavSpec {
             channels: 2,
             sample_rate: 48_000,
@@ -2088,6 +2177,7 @@ mod sample_check {
         audio_tags::append_to_wav(&wav, &tags).unwrap();
         let cancel = AtomicBool::new(false);
         // SAFETY: COM and Media Foundation for the test thread.
+        #[cfg(target_os = "windows")]
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();

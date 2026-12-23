@@ -4,6 +4,9 @@
 //! messages are in the recording (frames from the start of the recording, i.e. before a
 //! cut). This allows a recording to be checked afterwards, such as how much silence was in
 //! front of the track or whether a supplemented gap falls in the track beginning.
+//!
+//! New reports are written in English. Reports from earlier versions use German labels;
+//! [`track_for_output`] reads both.
 
 #![forbid(unsafe_code)]
 
@@ -14,6 +17,23 @@ use std::path::{Path, PathBuf};
 
 /// sampling rate of the process input in Hz.
 pub const SAMPLE_RATE: u32 = 48_000;
+
+/// Value of a line whose content the web player did not report.
+const NOT_REPORTED: &str = "not reported";
+
+/// Folder of the reports in the app data folder.
+pub const FOLDER: &str = "Recording reports";
+
+/// Folder of the reports of earlier versions; only read.
+pub const LEGACY_FOLDER: &str = "Aufnahmeprotokolle";
+
+/// The value “not reported” in reports of earlier versions; only read.
+const LEGACY_NOT_REPORTED: &str = "nicht gemeldet";
+
+/// Labels of reports of earlier versions; only read.
+const LEGACY_FILE: &str = "Datei: ";
+const LEGACY_TRACK_ID: &str = "Titel-ID: ";
+const LEGACY_TITLE: &str = "Titel: ";
 
 /// Reported track limit: Media position in seconds and WAV frame at which the message
 /// arrived in the app.
@@ -32,7 +52,7 @@ pub struct MediaOriginFrames {
     pub samples: u64,
 }
 
-/// Content of a log. Missing values appear as ‘not reported’.
+/// Content of a report. Missing values appear as “not reported”.
 #[derive(Debug, Default)]
 pub struct Report {
     /// Time of writing, already formatted (UTC).
@@ -66,17 +86,17 @@ fn seconds(frames: u64) -> String {
 
 fn frame_text(frame: Option<u64>) -> String {
     frame.map_or_else(
-        || "nicht bekannt".to_owned(),
-        |frame| format!("Frame {frame} ({})", seconds(frame)),
+        || "not known".to_owned(),
+        |frame| format!("frame {frame} ({})", seconds(frame)),
     )
 }
 
 fn mark_text(mark: Option<Mark>) -> String {
     mark.map_or_else(
-        || "nicht gemeldet".to_owned(),
+        || NOT_REPORTED.to_owned(),
         |mark| {
             format!(
-                "Position {:.3} s, empfangen bei {}",
+                "position {:.3} s, received at {}",
                 mark.position,
                 frame_text(mark.received_frame)
             )
@@ -88,53 +108,53 @@ impl Report {
     /// Minutes as text, one indication per line.
     #[must_use]
     pub fn text(&self) -> String {
-        let missing = "nicht gemeldet";
-        let mut text = String::from("Aufnahmeprotokoll openAudioLibrary\n");
+        let missing = NOT_REPORTED;
+        let mut text = String::from("Recording report openAudioLibrary\n");
         let mut line = |label: &str, value: String| {
             // Writing in a string does not fail.
             let _ = writeln!(text, "{label}: {value}");
         };
-        line("Geschrieben", self.written_utc.clone());
+        line("Written", self.written_utc.clone());
         line(
-            "Titel-ID",
+            "Track ID",
             self.track_id.clone().unwrap_or_else(|| missing.into()),
         );
         line(
-            "Titel",
+            "Title",
             self.title.clone().unwrap_or_else(|| missing.into()),
         );
         line(
-            "Datei",
+            "File",
             self.output
                 .as_ref()
-                .map_or_else(|| "keine".to_owned(), |path| path.display().to_string()),
+                .map_or_else(|| "none".to_owned(), |path| path.display().to_string()),
         );
-        line("Ergebnis", self.outcome.clone());
+        line("Outcome", self.outcome.clone());
         line(
-            "Warnung",
-            self.warning.clone().unwrap_or_else(|| "keine".into()),
+            "Warning",
+            self.warning.clone().unwrap_or_else(|| "none".into()),
         );
-        line("Abtastrate", format!("{SAMPLE_RATE} Hz"));
+        line("Sample rate", format!("{SAMPLE_RATE} Hz"));
         line(
-            "Länge der Aufnahme",
+            "Length of the recording",
             self.frames.map_or_else(
-                || "nicht bekannt".to_owned(),
-                |frames| format!("{frames} Frames ({})", seconds(frames)),
+                || "not known".to_owned(),
+                |frames| format!("{frames} frames ({})", seconds(frames)),
             ),
         );
         line(
-            "Titellänge laut Webplayer",
+            "Track length according to the web player",
             self.duration
                 .map_or_else(|| missing.to_owned(), |value| format!("{value:.3} s")),
         );
-        line("Titelstart", mark_text(self.start));
+        line("Track start", mark_text(self.start));
         line(
-            "Medienzeit 0 laut Rückrechnung",
+            "Media time 0 by back-calculation",
             self.media_origin.map_or_else(
                 || missing.to_owned(),
                 |origin| {
                     format!(
-                        "Frame {} bis {} ({} bis {}, {} Werte)",
+                        "frame {} to {} ({} to {}, {} values)",
                         origin.earliest,
                         origin.latest,
                         seconds(origin.earliest),
@@ -145,20 +165,20 @@ impl Report {
             ),
         );
         line(
-            "Erstes Signal in der Aufnahme",
+            "First signal in the recording",
             frame_text(self.first_signal_frame),
         );
         line(
-            "Am Anfang entfernt",
+            "Removed at the start",
             self.trimmed_frames.map_or_else(
-                || "nichts".to_owned(),
-                |frames| format!("{frames} Frames ({})", seconds(frames)),
+                || "nothing".to_owned(),
+                |frames| format!("{frames} frames ({})", seconds(frames)),
             ),
         );
-        line("Titelende", mark_text(self.end));
+        line("Track end", mark_text(self.end));
         line(
-            "Unterbrechung",
-            self.interruption.clone().unwrap_or_else(|| "keine".into()),
+            "Interruption",
+            self.interruption.clone().unwrap_or_else(|| "none".into()),
         );
         text
     }
@@ -180,18 +200,20 @@ pub fn track_for_output(folder: &Path, output: &Path) -> Option<(String, Option<
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
-        let value = |label: &str| {
+        // The English label of new reports or the German one of earlier versions.
+        let value = |labels: [&str; 2]| {
             text.lines()
-                .find_map(|line| line.strip_prefix(label))
+                .find_map(|line| labels.iter().find_map(|label| line.strip_prefix(label)))
+                .filter(|value| *value != NOT_REPORTED && *value != LEGACY_NOT_REPORTED)
                 .map(str::to_owned)
         };
-        if value("Datei: ").as_deref() != Some(wanted.as_str()) {
+        if value(["File: ", LEGACY_FILE]).as_deref() != Some(wanted.as_str()) {
             continue;
         }
-        let Some(id) = value("Titel-ID: ").filter(|id| id != "nicht gemeldet") else {
+        let Some(id) = value(["Track ID: ", LEGACY_TRACK_ID]) else {
             continue;
         };
-        let title = value("Titel: ").filter(|title| title != "nicht gemeldet");
+        let title = value(["Title: ", LEGACY_TITLE]);
         match &found {
             Some((known, _)) if *known != id => return None,
             Some(_) => {}
@@ -220,7 +242,7 @@ pub fn save(folder: &Path, name: &str, report: &Report) -> io::Result<PathBuf> {
         })
         .collect();
     let clean = clean.trim().trim_end_matches('.');
-    let base = if clean.is_empty() { "Aufnahme" } else { clean };
+    let base = if clean.is_empty() { "Recording" } else { clean };
     let text = report.text();
     for number in 1..=999_u32 {
         let file = if number == 1 {
@@ -240,7 +262,7 @@ pub fn save(folder: &Path, name: &str, report: &Report) -> io::Result<PathBuf> {
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
-        "kein freier Dateiname für das Protokoll",
+        "no free file name for the report",
     ))
 }
 
@@ -253,9 +275,9 @@ mod tests {
         let report = Report {
             written_utc: "06-12-2026 18:30:00 UTC".into(),
             track_id: Some("B0TEST".into()),
-            title: Some("Testtitel".into()),
-            output: Some(PathBuf::from(r"C:\Musik\Testtitel.wav")),
-            outcome: "Gespeichert".into(),
+            title: Some("Test track".into()),
+            output: Some(PathBuf::from(r"C:\Music\Test track.wav")),
+            outcome: "Saved".into(),
             frames: Some(480_000),
             duration: Some(262.1),
             start: Some(Mark {
@@ -273,14 +295,14 @@ mod tests {
         };
         let text = report.text();
         for expected in [
-            "Titel-ID: B0TEST",
-            "Länge der Aufnahme: 480000 Frames (10.000 s)",
-            "Titelstart: Position 0.012 s, empfangen bei Frame 240000 (5.000 s)",
-            "Medienzeit 0 laut Rückrechnung: Frame 239424 bis 239472 (4.988 s bis 4.989 s, 573 Werte)",
-            "Erstes Signal in der Aufnahme: Frame 239500 (4.990 s)",
-            "Am Anfang entfernt: 239500 Frames (4.990 s)",
-            "Titelende: nicht gemeldet",
-            "Warnung: keine",
+            "Track ID: B0TEST",
+            "Length of the recording: 480000 frames (10.000 s)",
+            "Track start: position 0.012 s, received at frame 240000 (5.000 s)",
+            "Media time 0 by back-calculation: frame 239424 to 239472 (4.988 s to 4.989 s, 573 values)",
+            "First signal in the recording: frame 239500 (4.990 s)",
+            "Removed at the start: 239500 frames (4.990 s)",
+            "Track end: not reported",
+            "Warning: none",
         ] {
             assert!(text.contains(expected), "{expected}\n{text}");
         }
@@ -297,7 +319,7 @@ mod tests {
         assert_eq!(second.file_name().unwrap(), "AC_DC_ Live_ (2).txt");
         assert_eq!(
             save(dir, " .. ", &report).unwrap().file_name().unwrap(),
-            "Aufnahme.txt"
+            "Recording.txt"
         );
     }
 
@@ -309,7 +331,7 @@ mod tests {
             std::thread::current().id()
         ));
         let _ = fs::remove_dir_all(&folder);
-        let output = PathBuf::from(r"C:\Musik\Walking In The Air.wav");
+        let output = PathBuf::from(r"C:\Music\Walking In The Air.wav");
         let report = Report {
             track_id: Some("B0TEST".into()),
             title: Some("Walking In The Air".into()),
@@ -321,22 +343,49 @@ mod tests {
             track_id: Some("B0OTHER".into()),
             ..Report::default()
         };
-        save(&folder, "Ohne Datei", &without).unwrap();
+        save(&folder, "Without file", &without).unwrap();
         assert_eq!(
             track_for_output(&folder, &output),
             Some(("B0TEST".into(), Some("Walking In The Air".into())))
         );
         assert_eq!(
-            track_for_output(&folder, Path::new(r"C:\Musik\Andere.wav")),
+            track_for_output(&folder, Path::new(r"C:\Music\Other.wav")),
             None
         );
         let other = Report {
-            track_id: Some("B0ZWEI".into()),
+            track_id: Some("B0TWO".into()),
             output: Some(output.clone()),
             ..Report::default()
         };
         save(&folder, "Walking In The Air", &other).unwrap();
         assert_eq!(track_for_output(&folder, &output), None);
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn reports_of_earlier_versions_with_german_labels_are_still_found() {
+        let folder = tempfile::tempdir().unwrap();
+        let output = PathBuf::from(r"C:\Music\Old.wav");
+        fs::write(
+            folder.path().join("Old.txt"),
+            format!(
+                "Aufnahmeprotokoll openAudioLibrary\nTitel-ID: B0OLD\nTitel: nicht gemeldet\nDatei: {}\n",
+                output.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            track_for_output(folder.path(), &output),
+            Some(("B0OLD".into(), None))
+        );
+        fs::write(
+            folder.path().join("Without ID.txt"),
+            format!("Titel-ID: nicht gemeldet\nDatei: {}\n", output.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            track_for_output(folder.path(), &output),
+            Some(("B0OLD".into(), None))
+        );
     }
 }

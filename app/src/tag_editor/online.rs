@@ -99,10 +99,13 @@ impl Progress {
         }
     }
 
-    /// Hang on one step.
-    pub fn step(&self, text: impl Into<String>) {
-        let text = text.into();
-        app_log::debug(Area::Output, format!("Tag-Editor: {text}"));
+    /// Hang on one step; `text` builds it, once in English for the log.
+    pub fn step<T: Into<String>>(&self, text: impl Fn() -> T) {
+        app_log::debug(
+            Area::Output,
+            format!("Tag editor: {}", crate::i18n::in_english(|| text().into())),
+        );
+        let text = text().into();
         self.steps
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -389,11 +392,13 @@ fn musicbrainz(path: &str, progress: &Progress) -> io::Result<Vec<u8>> {
                     .retry_after
                     .is_none_or(|seconds| u64::from(seconds) <= RETRY_PAUSE.as_secs()) =>
             {
-                progress.step(trf!(
-                    "MusicBrainz ausgelastet, Versuch {} von {ATTEMPTS} …",
-                    "MusicBrainz busy, attempt {} of {ATTEMPTS} …",
-                    attempt + 1
-                ));
+                progress.step(|| {
+                    trf!(
+                        "MusicBrainz ausgelastet, Versuch {} von {ATTEMPTS} …",
+                        "MusicBrainz busy, attempt {} of {ATTEMPTS} …",
+                        attempt + 1
+                    )
+                });
                 std::thread::sleep(RETRY_PAUSE);
             }
             503 => break,
@@ -406,7 +411,7 @@ fn musicbrainz(path: &str, progress: &Progress) -> io::Result<Vec<u8>> {
         }
     }
     Err(io::Error::other(tr!(
-        "MusicBrainz ist gerade ausgelastet",
+        "MusicBrainz is busy right now",
         "MusicBrainz is busy right now"
     )))
 }
@@ -585,19 +590,21 @@ fn search_with(
             tr!("Titel oder Künstler angeben", "Enter title or artist"),
         )
     })?;
-    app_log::info(Area::Output, "Tag-Editor: Suche bei MusicBrainz");
-    progress.step(tr!("Suche bei MusicBrainz …", "Searching MusicBrainz …"));
+    app_log::info(Area::Output, "Tag editor: searching MusicBrainz");
+    progress.step(|| tr!("Suche bei MusicBrainz …", "Searching MusicBrainz …"));
     let failure = match musicbrainz(&path).and_then(|body| parse_search(&body)) {
         Ok(candidates) => {
             app_log::info(
                 Area::Output,
-                format!("Tag-Editor: {} Treffer von MusicBrainz", candidates.len()),
+                format!("Tag editor: {} hits from MusicBrainz", candidates.len()),
             );
-            progress.step(trf!(
-                "{} Treffer von MusicBrainz",
-                "{} hits from MusicBrainz",
-                candidates.len()
-            ));
+            progress.step(|| {
+                trf!(
+                    "{} Treffer von MusicBrainz",
+                    "{} hits from MusicBrainz",
+                    candidates.len()
+                )
+            });
             return Ok(Hits {
                 candidates,
                 fallback: None,
@@ -607,12 +614,14 @@ fn search_with(
     };
     app_log::info(
         Area::Output,
-        format!("Tag-Editor: MusicBrainz nicht verfügbar ({failure}), Suche bei iTunes"),
+        format!("Tag editor: MusicBrainz not available ({failure}), searching iTunes"),
     );
-    progress.step(trf!(
-        "{failure}. Suche bei iTunes …",
-        "{failure}. Searching iTunes …"
-    ));
+    progress.step(|| {
+        trf!(
+            "{failure}. Suche bei iTunes …",
+            "{failure}. Searching iTunes …"
+        )
+    });
     let path = itunes_path(title, artist).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -623,13 +632,15 @@ fn search_with(
         Ok(candidates) => {
             app_log::info(
                 Area::Output,
-                format!("Tag-Editor: {} Treffer von iTunes", candidates.len()),
+                format!("Tag editor: {} hits from iTunes", candidates.len()),
             );
-            progress.step(trf!(
-                "{} Treffer von iTunes",
-                "{} hits from iTunes",
-                candidates.len()
-            ));
+            progress.step(|| {
+                trf!(
+                    "{} Treffer von iTunes",
+                    "{} hits from iTunes",
+                    candidates.len()
+                )
+            });
             Ok(Hits {
                 candidates,
                 fallback: Some(failure.to_string()),
@@ -638,7 +649,7 @@ fn search_with(
         Err(error) => {
             app_log::info(
                 Area::Output,
-                format!("Tag-Editor: iTunes-Suche fehlgeschlagen: {error}"),
+                format!("Tag editor: iTunes search failed: {error}"),
             );
             Err(io::Error::other(format!(
                 "MusicBrainz: {failure} – iTunes: {error}"
@@ -675,10 +686,12 @@ fn musicbrainz_genre(
         let Some(id) = id.filter(|id| is_mbid(id)) else {
             continue;
         };
-        progress.step(trf!(
-            "Frage Genre bei MusicBrainz ab ({label}) …",
-            "Asking MusicBrainz for the genre ({label}) …"
-        ));
+        progress.step(|| {
+            trf!(
+                "Frage Genre bei MusicBrainz ab ({label}) …",
+                "Asking MusicBrainz for the genre ({label}) …"
+            )
+        });
         let body = musicbrainz(
             &format!("/ws/2/{entity}/{id}?inc=genres&fmt=json"),
             progress,
@@ -700,22 +713,21 @@ fn musicbrainz_genre(
 pub fn details(candidate: &Candidate, progress: &Progress) -> io::Result<Details> {
     if candidate.source == Source::Itunes {
         // The text came with the search; only the cover is still missing.
-        progress.step(tr!(
-            "Lade Cover von iTunes …",
-            "Loading cover from iTunes …"
-        ));
+        progress.step(|| tr!("Lade Cover von iTunes …", "Loading cover from iTunes …"));
         let cover = itunes_cover(candidate)?;
         app_log::info(
             Area::Output,
             format!(
-                "Tag-Editor: Details von iTunes, Cover {}",
-                if cover.is_some() { "gefunden" } else { "keins" }
+                "Tag editor: details from iTunes, cover {}",
+                if cover.is_some() { "found" } else { "none" }
             ),
         );
-        progress.step(if cover.is_some() {
-            tr!("Cover von iTunes geladen", "Cover loaded from iTunes")
-        } else {
-            tr!("iTunes hat kein Cover", "iTunes has no cover")
+        progress.step(|| {
+            if cover.is_some() {
+                tr!("Cover von iTunes geladen", "Cover loaded from iTunes")
+            } else {
+                tr!("iTunes hat kein Cover", "iTunes has no cover")
+            }
         });
         return Ok(Details {
             genre: candidate.genre.clone().map(|name| (name, "iTunes")),
@@ -731,15 +743,17 @@ pub fn details(candidate: &Candidate, progress: &Progress) -> io::Result<Details
         let Some(id) = id.filter(|id| is_mbid(id)) else {
             continue;
         };
-        progress.step(trf!(
-            "Lade Cover vom Cover Art Archive ({}) …",
-            "Loading cover from the Cover Art Archive ({}) …",
-            if entity == "release" {
-                "Release"
-            } else {
-                tr!("Release-Gruppe", "release group")
-            }
-        ));
+        progress.step(|| {
+            trf!(
+                "Lade Cover vom Cover Art Archive ({}) …",
+                "Loading cover from the Cover Art Archive ({}) …",
+                if entity == "release" {
+                    "Release"
+                } else {
+                    tr!("Release-Gruppe", "release group")
+                }
+            )
+        });
         let path = format!("/{entity}/{id}/front-{COVER_SIZE}");
         let response = crate::https::get(COVER_ARCHIVE, &path, USER_AGENT, MAX_RESPONSE)?;
         match response.status {
@@ -760,24 +774,26 @@ pub fn details(candidate: &Candidate, progress: &Progress) -> io::Result<Details
     app_log::info(
         Area::Output,
         format!(
-            "Tag-Editor: Details von MusicBrainz, Genre {}, Cover {}",
-            if genre.is_some() { "gefunden" } else { "keins" },
-            if cover.is_some() { "gefunden" } else { "keins" }
+            "Tag editor: details from MusicBrainz, genre {}, cover {}",
+            if genre.is_some() { "found" } else { "none" },
+            if cover.is_some() { "found" } else { "none" }
         ),
     );
-    progress.step(trf!(
-        "Fertig: {}, {}",
-        "Done: {}, {}",
-        genre.as_ref().map_or_else(
-            || tr!("kein Genre", "no genre").to_owned(),
-            |(name, _)| trf!("Genre {name}", "genre {name}")
-        ),
-        if cover.is_some() {
-            tr!("Cover geladen", "cover loaded")
-        } else {
-            tr!("kein Cover", "no cover")
-        }
-    ));
+    progress.step(|| {
+        trf!(
+            "Fertig: {}, {}",
+            "Done: {}, {}",
+            genre.as_ref().map_or_else(
+                || tr!("kein Genre", "no genre").to_owned(),
+                |(name, _)| trf!("Genre {name}", "genre {name}")
+            ),
+            if cover.is_some() {
+                tr!("Cover geladen", "cover loaded")
+            } else {
+                tr!("kein Cover", "no cover")
+            }
+        )
+    });
     Ok(Details { genre, cover })
 }
 
@@ -977,7 +993,7 @@ mod tests {
 
     #[test]
     fn itunes_is_asked_only_when_musicbrainz_fails() {
-        let busy = || Err(io::Error::other("MusicBrainz ist gerade ausgelastet"));
+        let busy = || Err(io::Error::other("MusicBrainz is busy right now"));
         let progress = Progress::new(|| {});
         let hits = search_with(
             "Empty Shell",
@@ -993,14 +1009,14 @@ mod tests {
         assert_eq!(hits.candidates.len(), 2);
         assert_eq!(
             hits.fallback.as_deref(),
-            Some("MusicBrainz ist gerade ausgelastet")
+            Some("MusicBrainz is busy right now")
         );
         assert_eq!(
             progress.steps(),
             [
-                "Suche bei MusicBrainz …",
-                "MusicBrainz ist gerade ausgelastet. Suche bei iTunes …",
-                "2 Treffer von iTunes"
+                "Searching MusicBrainz …",
+                "MusicBrainz is busy right now. Searching iTunes …",
+                "2 hits from iTunes"
             ]
         );
 
@@ -1009,7 +1025,7 @@ mod tests {
             "Minuit Machine",
             &Progress::new(|| {}),
             |_| Ok(fixture("musicbrainz-search.json")),
-            |_| panic!("iTunes darf nicht gefragt werden"),
+            |_| panic!("iTunes must not be asked"),
         )
         .unwrap();
         assert!(hits.fallback.is_none());
@@ -1023,14 +1039,11 @@ mod tests {
             "",
             &Progress::new(|| {}),
             |_| busy(),
-            |_| Err(io::Error::other("iTunes antwortet mit Status 403")),
+            |_| Err(io::Error::other("iTunes answers with status 403")),
         )
         .unwrap_err()
         .to_string();
-        assert!(
-            error.contains("ausgelastet") && error.contains("403"),
-            "{error}"
-        );
+        assert!(error.contains("busy") && error.contains("403"), "{error}");
     }
 
     #[test]
@@ -1042,7 +1055,7 @@ mod tests {
 
     /// Ask the real services; just start by hand.
     #[test]
-    #[ignore = "braucht Netzzugang zu MusicBrainz und dem Cover Art Archive"]
+    #[ignore = "needs network access to MusicBrainz and the Cover Art Archive"]
     fn live_search_and_details() {
         let candidates = search("Empty Shell", "Minuit Machine", &Progress::new(|| {}))
             .unwrap()
@@ -1061,7 +1074,7 @@ mod tests {
 
     /// Asks for the real iTunes search; just start by hand.
     #[test]
-    #[ignore = "braucht Netzzugang zu itunes.apple.com"]
+    #[ignore = "needs network access to itunes.apple.com"]
     fn live_itunes_search() {
         let path = itunes_path("Empty Shell", "Minuit Machine").unwrap();
         let candidates = parse_itunes(&itunes(&path).unwrap()).unwrap();

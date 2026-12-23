@@ -1,9 +1,10 @@
 //! Log files in the subfolder `log` of the output folder.
 //!
-//! Each app launch creates a new `Protokoll DD-MM-YYYY HH-MM-SS.log` file, or
-//! `Log DD-MM-YYYY HH-MM-SS.log` when the interface is English. After that, only the latest
-//! [`KEEP`] files of either pattern will remain; older ones will be removed. Other files in
-//! the folder are never touched.
+//! Each app launch creates a new `Log DD-MM-YYYY HH-MM-SS.log` file; the log is English in
+//! every interface language, so is its name. Files of earlier versions named
+//! `Protokoll DD-MM-YYYY HH-MM-SS.log` count for the rotation as well. After that, only the
+//! latest [`KEEP`] files of either pattern will remain; older ones will be removed. Other
+//! files in the folder are never touched.
 
 #![forbid(unsafe_code)]
 
@@ -15,8 +16,10 @@ use std::path::{Path, PathBuf};
 /// Maximum number of log files including new ones.
 pub const KEEP: usize = 5;
 
-/// Name prefixes of log files, German and English; both count for the rotation.
-const PREFIXES: [&str; 2] = ["Protokoll ", "Log "];
+/// Name prefix of new log files.
+const PREFIX: &str = "Log ";
+/// Name prefix of log files written by earlier versions; only read for the rotation.
+const LEGACY_PREFIX: &str = "Protokoll ";
 const SUFFIX: &str = ".log";
 
 /// Newly created log file and the result of the rotation.
@@ -86,11 +89,10 @@ pub fn open(dir: &Path, stamp: &str) -> io::Result<Opened> {
 
 fn create_unique(dir: &Path, stamp: &str) -> io::Result<(File, PathBuf)> {
     for index in 1u32..=100 {
-        let prefix = tr!("Protokoll ", "Log ");
         let name = if index == 1 {
-            format!("{prefix}{stamp}{SUFFIX}")
+            format!("{PREFIX}{stamp}{SUFFIX}")
         } else {
-            format!("{prefix}{stamp} ({index}){SUFFIX}")
+            format!("{PREFIX}{stamp} ({index}){SUFFIX}")
         };
         let path = dir.join(name);
         match File::options().write(true).create_new(true).open(&path) {
@@ -113,9 +115,9 @@ type Key = (u32, u32, u32, u32, u32, u32, u32);
 
 /// Key to a filename of this pattern, otherwise `None`.
 fn parse_name(name: &str) -> Option<Key> {
-    let inner = PREFIXES
-        .iter()
-        .find_map(|prefix| name.strip_prefix(prefix))?
+    let inner = name
+        .strip_prefix(PREFIX)
+        .or_else(|| name.strip_prefix(LEGACY_PREFIX))?
         .strip_suffix(SUFFIX)?;
     let (stamp, index) = match inner.split_once(" (") {
         Some((stamp, rest)) => {
@@ -176,40 +178,38 @@ mod tests {
         ] {
             drop(open(&log, stamp).unwrap());
         }
-        fs::write(log.join("notiz.txt"), b"bleibt").unwrap();
-        fs::write(log.join("Protokoll kaputt.log"), b"bleibt").unwrap();
+        fs::write(log.join("note.txt"), b"stays").unwrap();
+        fs::write(log.join("Log broken.log"), b"stays").unwrap();
 
         let opened = open(&log, "07-12-2026 11-00-00").unwrap();
-        assert_eq!(opened.path, log.join("Protokoll 07-12-2026 11-00-00.log"));
-        assert_eq!(
-            opened.removed,
-            [log.join("Protokoll 15-11-2026 08-00-00.log")]
-        );
+        assert_eq!(opened.path, log.join("Log 07-12-2026 11-00-00.log"));
+        assert_eq!(opened.removed, [log.join("Log 15-11-2026 08-00-00.log")]);
         assert!(opened.failed.is_empty());
         assert_eq!(
             names(&log),
             [
-                "Protokoll 01-12-2026 10-00-00.log",
-                "Protokoll 02-12-2026 09-00-00.log",
-                "Protokoll 02-12-2026 09-00-01.log",
-                "Protokoll 03-12-2026 07-00-00.log",
-                "Protokoll 07-12-2026 11-00-00.log",
-                "Protokoll kaputt.log",
-                "notiz.txt",
+                "Log 01-12-2026 10-00-00.log",
+                "Log 02-12-2026 09-00-00.log",
+                "Log 02-12-2026 09-00-01.log",
+                "Log 03-12-2026 07-00-00.log",
+                "Log 07-12-2026 11-00-00.log",
+                "Log broken.log",
+                "note.txt",
             ]
         );
     }
 
     #[test]
-    fn english_names_rotate_together_with_german_ones() {
+    fn files_of_earlier_versions_rotate_together_with_new_ones() {
         let dir = tempfile::tempdir().unwrap();
         for day in 1..=4 {
-            drop(open(dir.path(), &format!("{day:02}-12-2026 10-00-00")).unwrap());
+            let name = format!("{LEGACY_PREFIX}{day:02}-12-2026 10-00-00{SUFFIX}");
+            fs::write(dir.path().join(name), b"").unwrap();
         }
-        crate::i18n::use_for_test(crate::i18n::Language::English);
+        // The interface language does not change the name.
+        crate::i18n::use_for_test(crate::i18n::Language::German);
         let opened = open(dir.path(), "07-12-2026 11-00-00").unwrap();
         let again = open(dir.path(), "07-12-2026 11-00-00").unwrap();
-        crate::i18n::use_for_test(crate::i18n::Language::German);
         assert_eq!(opened.path, dir.path().join("Log 07-12-2026 11-00-00.log"));
         assert_eq!(
             again.path,
@@ -226,13 +226,13 @@ mod tests {
     fn same_second_gets_a_counter_and_never_overwrites() {
         let dir = tempfile::tempdir().unwrap();
         let first = open(dir.path(), "07-12-2026 11-00-00").unwrap();
-        fs::write(&first.path, b"alt").unwrap();
+        fs::write(&first.path, b"old").unwrap();
         let second = open(dir.path(), "07-12-2026 11-00-00").unwrap();
         assert_eq!(
             second.path,
-            dir.path().join("Protokoll 07-12-2026 11-00-00 (2).log")
+            dir.path().join("Log 07-12-2026 11-00-00 (2).log")
         );
-        assert_eq!(fs::read(&first.path).unwrap(), b"alt");
+        assert_eq!(fs::read(&first.path).unwrap(), b"old");
     }
 
     #[test]
@@ -245,7 +245,7 @@ mod tests {
         assert!(opened.path.exists());
         assert_eq!(
             opened.removed,
-            [dir.path().join("Protokoll 01-12-2026 10-00-00.log")]
+            [dir.path().join("Log 01-12-2026 10-00-00.log")]
         );
         assert_eq!(names(dir.path()).len(), KEEP);
     }
@@ -255,10 +255,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(open(dir.path(), "2026-12-07 11:00:00").is_err());
         assert_eq!(names(dir.path()), Vec::<String>::new());
-        assert_eq!(parse_name("Protokoll 07-12-2026 11-00-00 (x).log"), None);
-        assert_eq!(parse_name("Protokoll 07-12-2026 11-00.log"), None);
+        assert_eq!(parse_name("Log 07-12-2026 11-00-00 (x).log"), None);
+        assert_eq!(parse_name("Log 07-12-2026 11-00.log"), None);
         assert_eq!(
-            parse_name("Protokoll 07-12-2026 11-00-00 (3).log"),
+            parse_name("Log 07-12-2026 11-00-00 (3).log"),
             Some((2026, 12, 7, 11, 0, 0, 3))
         );
     }

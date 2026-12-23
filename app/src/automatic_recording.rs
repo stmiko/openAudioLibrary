@@ -222,8 +222,8 @@ mod tests {
         let mut run = Run::new(vec![track("A")]).unwrap();
         assert_eq!(run.retitle("A"), None);
         assert_eq!(run.retitle(" "), None);
-        assert_eq!(run.retitle("Neu"), Some("A".into()));
-        assert_eq!(run.track().title, "Neu");
+        assert_eq!(run.retitle("New"), Some("A".into()));
+        assert_eq!(run.track().title, "New");
         assert_eq!(run.track().id, "A");
     }
 
@@ -255,7 +255,7 @@ mod tests {
         assert!(!run.playback_ended(&track("A")));
         let renamed = Track {
             id: "A".into(),
-            title: "Andere Anzeige".into(),
+            title: "Other display".into(),
         };
         assert!(run.playback_started(&renamed, now, 10.0));
         assert!(!run.playback_ended(&track("B")));

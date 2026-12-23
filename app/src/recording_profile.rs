@@ -1,14 +1,17 @@
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "windows")]
+use std::os::windows::fs::OpenOptionsExt;
 use std::{
     fs::{self, File, OpenOptions},
     io,
-    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
 /// `WebView2` profile for recording. As long as the value lives, it keeps the lock file open
-/// without sharing, thus excluding other instances.
+/// without sharing, thus excluding other instances. On macOS an exclusive file lock
+/// (`File::try_lock`) does the same; `WKWebView` keeps its data in its own data store, the
+/// folder only marks the lease.
 pub struct RecordingProfile {
     path: PathBuf,
     _lock: File,
@@ -22,13 +25,13 @@ impl RecordingProfile {
     /// Another instance holds the lock file, or a folder cannot be created.
     pub fn acquire(base: &Path) -> io::Result<Self> {
         fs::create_dir_all(base)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .share_mode(0)
-            .open(base.join("recording-profile.lock"))?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(target_os = "windows")]
+        options.share_mode(0);
+        let lock = options.open(base.join("recording-profile.lock"))?;
+        #[cfg(target_os = "macos")]
+        lock.try_lock().map_err(io::Error::from)?;
         let path = base.join("WebView2-Recording");
         fs::create_dir_all(&path)?;
         Ok(Self { path, _lock: lock })

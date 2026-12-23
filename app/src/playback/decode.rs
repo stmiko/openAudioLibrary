@@ -362,7 +362,7 @@ impl OpusDecoder {
             packets
                 .read_packet()
                 .map_err(|error| invalid(error.to_string()))?
-                .ok_or_else(|| invalid("Opus-Kopf fehlt"))
+                .ok_or_else(|| invalid(crate::tr!("Opus-Kopf fehlt", "Opus header missing")))
         };
         // Identification header (RFC 7845, section 5.1): magic, version,
         // channel count at 9, pre-skip at 10..12, mapping family at 18.
@@ -370,7 +370,10 @@ impl OpusDecoder {
         let Some([b'O', b'p', b'u', b's', b'H', b'e', b'a', b'd', _, count, low, high, ..]) =
             head.data.get(..19)
         else {
-            return Err(invalid("Opus-Kopf fehlt"));
+            return Err(invalid(crate::tr!(
+                "Opus-Kopf fehlt",
+                "Opus header missing"
+            )));
         };
         let channels = check_channels(u16::from(*count))?;
         if head.data.get(18) != Some(&0) {
@@ -535,7 +538,7 @@ mod tests {
             let frames = samples.len() as u64 / 2;
             let amplitude = amplitude_440(&samples, 48_000);
             println!(
-                "{name}: {frames} Frames, Länge laut Datei {:?}, Amplitude {amplitude:.4} (ffmpeg {level:.4})",
+                "{name}: {frames} frames, length according to the file {:?}, Amplitude {amplitude:.4} (ffmpeg {level:.4})",
                 decoder.frames()
             );
             assert!((amplitude - level).abs() < 0.0006, "{name}: {amplitude}");
@@ -550,10 +553,10 @@ mod tests {
         assert_eq!(
             opus.len(),
             2 * 24_000,
-            "Opus endet an der letzten Granule-Position"
+            "Opus ends at the last granule position"
         );
         let flac = decode_all(open(&fixture("sine.flac")).unwrap().as_mut());
-        assert_eq!(flac, reference, "FLAC ist verlustfrei");
+        assert_eq!(flac, reference, "FLAC is lossless");
     }
 
     #[test]
@@ -584,7 +587,7 @@ mod tests {
             // decoder drops samples up to the requested frame.
             let expected = all.len() - 20_000;
             println!(
-                "{name}: {} statt {expected} Samples nach dem Sprung",
+                "{name}: {} instead of {expected} samples after the seek",
                 rest.len()
             );
             assert!(rest.len().abs_diff(expected) <= 2 * 2 * 2048, "{name}");

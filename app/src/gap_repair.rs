@@ -313,7 +313,7 @@ fn verify(target: &Path, patches: &[Patch]) -> io::Result<()> {
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
     clippy::items_after_statements,
-    reason = "Testsignale und Messwerte mit im Test festgelegten Wertebereichen; Hilfsfunktionen stehen bei ihrer Verwendung"
+    reason = "Test signals and measurements with value ranges fixed in the tests; helpers stay next to their use"
 )]
 mod tests {
     use super::*;
@@ -374,7 +374,7 @@ mod tests {
         donor_gaps: Option<Vec<Gap>>,
     ) -> (Outcome, Vec<Frame>) {
         let dir = tempfile::tempdir().unwrap();
-        let (path, first) = (dir.path().join("neu.part"), dir.path().join("erste.wav"));
+        let (path, first) = (dir.path().join("new.part"), dir.path().join("first.wav"));
         save(&path, target);
         save(&first, donor);
         let outcome = Plan {
@@ -410,7 +410,7 @@ mod tests {
             }
         );
         assert_eq!(result.len(), clean.len());
-        assert!(alike(&result, &clean), "überall wieder die Musik");
+        assert!(alike(&result, &clean), "the music is back everywhere");
         // Outside the damaged areas, each sample remains unchanged.
         assert_eq!(result[..20_000], target[..20_000]);
         assert_eq!(result[21_504..50_000], target[21_504..50_000]);
@@ -444,16 +444,26 @@ mod tests {
         // Other version: a single sample above the border is sufficient.
         let mut other = clean.clone();
         other[19_000][1] += 4;
-        refused(&other, known(), Some(Vec::new()), "stimmen neben der Lücke");
+        refused(
+            &other,
+            known(),
+            Some(Vec::new()),
+            "do not match next to the gap",
+        );
         // After the gap differently offset: Time was inserted there.
         let mut shifted = clean.clone();
         shifted.drain(20_100..20_200);
-        refused(&shifted, known(), Some(Vec::new()), "verschieden");
+        refused(&shifted, known(), Some(Vec::new()), "offset differently");
         // Both recordings are damaged in the same place.
-        refused(&target, known(), known(), "an derselben Stelle");
-        refused(&clean, None, Some(Vec::new()), "nicht vollständig bekannt");
-        refused(&clean, known(), None, "ersten Aufnahme sind nicht");
-        refused(&clean[..21_000], known(), Some(Vec::new()), "stimmen neben");
+        refused(&target, known(), known(), "at the same place");
+        refused(&clean, None, Some(Vec::new()), "not fully known");
+        refused(&clean, known(), None, "first recording are not");
+        refused(
+            &clean[..21_000],
+            known(),
+            Some(Vec::new()),
+            "do not match next",
+        );
     }
 
     #[test]
@@ -465,7 +475,7 @@ mod tests {
             Some(vec![gap(20_000, 480)]),
             Some(Vec::new()),
         );
-        assert!(matches!(outcome, Outcome::Refused(text) if text.contains("nicht eindeutig")));
+        assert!(matches!(outcome, Outcome::Refused(text) if text.contains("not unique")));
         assert_eq!(result, quiet);
     }
 
@@ -473,28 +483,28 @@ mod tests {
     fn gaps_at_the_edges_and_unreadable_takes_are_refused() {
         let clean = music(30_000);
         for (g, reason) in [
-            (gap(100, 480), "Titelanfang"),
-            (gap(29_000, 480), "Titelende"),
+            (gap(100, 480), "start of the track"),
+            (gap(29_000, 480), "end of the track"),
         ] {
             let (outcome, _) = run(&clean, &clean, Some(vec![g]), Some(Vec::new()));
             assert!(matches!(outcome, Outcome::Refused(text) if text.contains(reason)));
         }
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("neu.part");
+        let path = dir.path().join("new.part");
         save(&path, &clean);
         let outcome = Plan {
-            donor: dir.path().join("gelöscht.flac"),
+            donor: dir.path().join("deleted.flac"),
             donor_gaps: Some(Vec::new()),
             gaps: Some(vec![gap(20_000, 480)]),
         }
         .apply(&path);
-        assert!(matches!(outcome, Outcome::Refused(text) if text.contains("nicht lesbar")));
+        assert!(matches!(outcome, Outcome::Refused(text) if text.contains("not readable")));
     }
 
     /// Real recordings: `GAP_REPAIR_DIR` includes `God Is a DJ.flac` and `Empty Shell.flac`
     /// (with gap) and both as "(2)" (with no gap in the track). The files are only read.
     #[test]
-    #[ignore = "braucht echte Aufnahmen in GAP_REPAIR_DIR"]
+    #[ignore = "needs real recordings in GAP_REPAIR_DIR"]
     fn real_recordings_are_repaired_sample_by_sample() {
         let folder = PathBuf::from(std::env::var_os("GAP_REPAIR_DIR").unwrap());
         for (name, hole) in [
@@ -504,7 +514,7 @@ mod tests {
             let broken = load(&folder.join(format!("{name}.flac")));
             let donor = folder.join(format!("{name} (2).flac"));
             let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("neu.part");
+            let path = dir.path().join("new.part");
             save(&path, &broken);
             let outcome = Plan {
                 donor: donor.clone(),

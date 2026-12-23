@@ -39,6 +39,10 @@ pub struct Entry {
     /// Year of publication from the page analysis, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub year: Option<String>,
+    /// Playlist folder of the task; queued again, the track goes back into this folder.
+    /// Entries written before 23-12-2026 have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist: Option<String>,
     /// Note on recording, such as unchecked track boundaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -99,6 +103,7 @@ impl Entry {
             artist: None,
             album: None,
             year: None,
+            playlist: None,
             note: None,
             file: PathBuf::new(),
         };
@@ -330,7 +335,7 @@ mod tests {
     #[test]
     fn removes_only_entries_inside_the_history_folder() {
         let dir = tempfile::tempdir().unwrap();
-        let audio = dir.path().join("Aufnahme.wav");
+        let audio = dir.path().join("Recording.wav");
         fs::write(&audio, [0; 46]).unwrap();
         let summary = RecordingSummary {
             info: RecordingInfo {
@@ -364,9 +369,9 @@ mod tests {
     #[test]
     fn removes_only_existing_wav_or_flac_files() {
         let dir = tempfile::tempdir().unwrap();
-        let wav = dir.path().join("Aufnahme.WAV");
-        let flac = dir.path().join("Aufnahme.flac");
-        let other = dir.path().join("Notiz.txt");
+        let wav = dir.path().join("Recording.WAV");
+        let flac = dir.path().join("Recording.flac");
+        let other = dir.path().join("Note.txt");
         for path in [&wav, &flac, &other] {
             fs::write(path, b"x").unwrap();
         }
@@ -375,8 +380,8 @@ mod tests {
         assert!(!remove_audio_file(&wav).unwrap());
         assert!(remove_audio_file(&other).is_err());
         assert!(other.is_file());
-        assert!(remove_audio_file(Path::new("relativ.wav")).is_err());
-        let folder = dir.path().join("Ordner.wav");
+        assert!(remove_audio_file(Path::new("relative.wav")).is_err());
+        let folder = dir.path().join("Folder.wav");
         fs::create_dir(&folder).unwrap();
         assert!(remove_audio_file(&folder).is_err());
         assert!(folder.is_dir());
@@ -423,19 +428,19 @@ mod tests {
         };
         save_to(dir.path(), &Entry::from_summary(&summary).unwrap()).unwrap();
         let mut entry = load_from(dir.path()).unwrap().remove(0);
-        entry.title = Some("Neu".into());
+        entry.title = Some("New".into());
         entry.year = None;
         update_in(dir.path(), &entry).unwrap();
         let loaded = load_from(dir.path()).unwrap();
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].title.as_deref(), Some("Neu"));
+        assert_eq!(loaded[0].title.as_deref(), Some("New"));
         assert_eq!(loaded[0].file, entry.file);
         // No file outside the history folder, no missing entry.
         let mut outside = entry.clone();
         outside.file = audio.clone();
         assert!(update_in(dir.path(), &outside).is_err());
         let mut missing = entry.clone();
-        missing.file = dir.path().join("fehlt.json");
+        missing.file = dir.path().join("missing.json");
         assert!(update_in(dir.path(), &missing).is_err());
         let names: Vec<_> = fs::read_dir(dir.path())
             .unwrap()

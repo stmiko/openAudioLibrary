@@ -1,4 +1,10 @@
-//! Opens a recorded file in the program that Windows has set for its file type.
+//! Opens a recorded file in the program that the system has set for its file type: on
+//! Windows through `ShellExecuteW`, on macOS through `/usr/bin/open`.
+
+#![cfg_attr(
+    target_os = "windows",
+    allow(unsafe_code, reason = "ShellExecuteW call")
+)]
 
 use std::path::Path;
 
@@ -15,7 +21,7 @@ thread_local! {
 ///
 /// Windows reports that the file cannot be opened, for example because no program is set for
 /// the file type.
-#[cfg(not(test))]
+#[cfg(all(target_os = "windows", not(test)))]
 pub fn open(path: &Path) -> Result<(), String> {
     use windows::core::{w, HSTRING, PCWSTR};
     use windows::Win32::Foundation::HWND;
@@ -40,8 +46,36 @@ pub fn open(path: &Path) -> Result<(), String> {
     if code > 32 {
         Ok(())
     } else {
-        Err(format!(
-            "Windows konnte die Datei nicht öffnen (Code {code})"
+        Err(crate::trf!(
+            "Windows konnte die Datei nicht öffnen (Code {code})",
+            "Windows could not open the file (code {code})"
+        ))
+    }
+}
+
+/// Passes `path` to `open`, which starts the program set for the file type.
+///
+/// # Errors
+///
+/// `open` does not start or reports an error, for example because no program is set.
+#[cfg(all(target_os = "macos", not(test)))]
+pub fn open(path: &Path) -> Result<(), String> {
+    let output = std::process::Command::new("/usr/bin/open")
+        .arg(path)
+        .output()
+        .map_err(|error| {
+            crate::trf!(
+                "open wurde nicht gestartet: {error}",
+                "open was not started: {error}"
+            )
+        })?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(crate::trf!(
+            "macOS konnte die Datei nicht öffnen: {}",
+            "macOS could not open the file: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
         ))
     }
 }
@@ -49,7 +83,7 @@ pub fn open(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 #[expect(
     clippy::unnecessary_wraps,
-    reason = "Testfassung mit derselben Signatur wie die Windows-Fassung"
+    reason = "Test version with the same signature as the Windows version"
 )]
 pub fn open(path: &Path) -> Result<(), String> {
     OPENED.with(|opened| opened.borrow_mut().push(path.to_path_buf()));

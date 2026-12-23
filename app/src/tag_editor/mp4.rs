@@ -205,7 +205,10 @@ impl Parsed {
                 }
                 b"moov" => {
                     if moov.is_some() {
-                        return Err(invalid("MP4 mit mehreren moov-Boxen"));
+                        return Err(invalid(crate::tr!(
+                            "MP4 mit mehreren moov-Boxen",
+                            "MP4 with several moov boxes"
+                        )));
                     }
                     moov = Some((at, size, header_len));
                 }
@@ -545,11 +548,25 @@ impl Parsed {
     }
 }
 
+/// Body of a `moov` box with every entry in `stco`/`co64` moved by `delta`. The macOS
+/// conversion uses it when it moves the media data of an AAC file in front of `moov`.
+///
+/// # Errors
+///
+/// Damaged boxes or data positions that no longer fit.
+#[cfg(target_os = "macos")]
+pub(crate) fn shift_all_chunk_offsets(moov_body: &[u8], delta: i64) -> io::Result<Vec<u8>> {
+    let mut atoms = children(moov_body)?;
+    // Positions are never 0 (`ftyp` is there), so `from = 0` moves all of them.
+    Parsed::shift_offsets(&mut atoms, 0, delta)?;
+    Ok(join(&atoms))
+}
+
 #[cfg(test)]
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
-    reason = "Testdaten mit im Test festgelegten, kleinen Werten"
+    reason = "Test data with small values fixed in the tests"
 )]
 mod tests {
     use super::*;
@@ -608,8 +625,8 @@ mod tests {
     fn ffmpeg_items() -> Vec<u8> {
         let mut items = Vec::new();
         for (kind, text) in [
-            (b"\xA9nam", "Testtitel"),
-            (b"\xA9ART", "Künstler"),
+            (b"\xA9nam", "Test track"),
+            (b"\xA9ART", "Artist"),
             (b"\xA9too", "Lavf63.16.100"),
             (b"\xA9gen", "Pop"),
         ] {
@@ -633,8 +650,8 @@ mod tests {
         file.extend(mdat);
         file.extend(moov(&[mdat_at + 8, mdat_at + 58], Some(&ffmpeg_items())));
         let (fields, _) = Parsed::read(&mut Cursor::new(&file)).unwrap().tags();
-        assert_eq!(fields.title.as_deref(), Some("Testtitel"));
-        assert_eq!(fields.artist.as_deref(), Some("Künstler"));
+        assert_eq!(fields.title.as_deref(), Some("Test track"));
+        assert_eq!(fields.artist.as_deref(), Some("Artist"));
         assert_eq!(fields.genre.as_deref(), Some("Pop"));
         assert_eq!(fields.track.as_deref(), Some("3/12"));
 
@@ -642,20 +659,20 @@ mod tests {
             &file,
             &Changes {
                 text: vec![
-                    (Field::Title, Some("Ein viel längerer Titel".into())),
+                    (Field::Title, Some("A much longer title".into())),
                     (Field::Track, Some("4".into())),
                     (Field::Genre, None),
-                    (Field::Comment, Some("Kommentar".into())),
+                    (Field::Comment, Some("Comment".into())),
                 ],
                 cover: Some(Some(testdata::jpeg())),
             },
         );
         let again = Parsed::read(&mut Cursor::new(&out)).unwrap();
         let (fields, pictures) = again.tags();
-        assert_eq!(fields.title.as_deref(), Some("Ein viel längerer Titel"));
+        assert_eq!(fields.title.as_deref(), Some("A much longer title"));
         assert_eq!(fields.track.as_deref(), Some("4"));
         assert_eq!(fields.genre, None);
-        assert_eq!(fields.comment.as_deref(), Some("Kommentar"));
+        assert_eq!(fields.comment.as_deref(), Some("Comment"));
         assert_eq!(pictures.len(), 1);
         assert_eq!(
             again.chunk_offsets().unwrap(),

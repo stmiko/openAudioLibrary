@@ -1,5 +1,6 @@
-# Build the Windows executable. Tags such as v0.1.80 use the version from app/Cargo.toml and
-# publish a GitHub release. Manual runs only provide a downloadable artifact.
+# Build the Windows executable and the macOS app. Tags such as v0.1.80 use the version from
+# app/Cargo.toml and publish a GitHub release with the Windows executable. The macOS app is
+# only a downloadable artifact of the run while its build is partial.
 name: Release
 
 on:
@@ -16,7 +17,7 @@ concurrency:
 
 jobs:
   windows:
-    name: Windows-EXE
+    name: Windows EXE
     runs-on: windows-latest
     defaults:
       run:
@@ -31,13 +32,13 @@ jobs:
       - name: CMake
         run: cmake --version
       # check.ps1 needs cargo audit and cargo-deny.
-      - name: Pruefwerkzeuge
+      - name: Check tools
         run: cargo install --locked cargo-audit cargo-deny
       # Package only after all checks pass.
-      - name: Codepruefung
+      - name: Code check
         run: ./check.ps1
       # package.ps1 builds the release EXE (C runtime integrated) to app/dist.
-      - name: Paket
+      - name: Package
         run: ./package.ps1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -45,8 +46,35 @@ jobs:
           if-no-files-found: error
           path: app/dist/openAudioLibrary-v*.exe
 
+  # Apple's SDK license allows building only on Apple hardware; GitHub's macOS runners are
+  # Macs. The job builds for the runner's architecture.
+  macos:
+    name: macOS-App
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: app
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Installs the toolchain set in app/rust-toolchain.toml.
+      - name: Toolchain
+        run: rustup show active-toolchain
+      - name: Codepruefung
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          RUSTFLAGS=-Dwarnings cargo test --locked --all-targets
+      - name: Paket
+        run: bash build-macos-remote.sh org.openaudiolibrary.app
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: openAudioLibrary-macos
+          if-no-files-found: error
+          path: app/target/macos/openAudioLibrary-macos-*.zip
+
   publish:
-    name: GitHub-Release
+    name: GitHub release
     needs: [windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -54,18 +82,20 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Tag mit der Version vergleichen
+      - name: Compare tag with the version
         run: |
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml | head -1)"
           if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME passt nicht zur Version in app/Cargo.toml (v$version)."
+            echo "::error::Tag $GITHUB_REF_NAME does not match the version in app/Cargo.toml (v$version)."
             exit 1
           fi
+      # Only the Windows executable goes into the release.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          pattern: openAudioLibrary-windows
           path: packages
           merge-multiple: true
-      - name: Release anlegen oder aktualisieren
+      - name: Create or update the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
@@ -75,5 +105,5 @@ jobs:
             gh release upload "$TAG" packages/* --clobber
           else
             gh release create "$TAG" packages/* --target "$GITHUB_SHA" --title "openAudioLibrary $TAG" \
-              --notes "Windows 10/11 (64 Bit), ohne Installation lauffaehig. Benoetigt die Microsoft Edge WebView2 Runtime."
+              --notes "Windows 10/11 (64-bit), runs without installation. Requires the Microsoft Edge WebView2 Runtime."
           fi

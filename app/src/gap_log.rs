@@ -122,13 +122,14 @@ impl Report {
                 } else {
                     trf!("bei etwa {time} im Titel", "at about {time} in the track")
                 };
-                format!(
+                trf!(
                     "{place_text} · {} ms Stille · {}",
+                    "{place_text} · {} ms silence · {}",
                     place.gap.frames * 1000 / rate,
                     if place.found_in_content {
-                        "am Inhalt erkannt"
+                        tr!("am Inhalt erkannt", "detected in the content")
                     } else {
-                        "beim Aufnehmen erkannt"
+                        tr!("beim Aufnehmen erkannt", "detected while recording")
                     }
                 )
             })
@@ -258,7 +259,7 @@ mod tests {
         let mut report = report("A", false);
         assert_eq!(
             report.lines(),
-            ["bei 2:11,276 (Frame 6301275 der Datei) · 30 ms Stille · beim Aufnehmen erkannt"]
+            ["at 2:11,276 (frame 6301275 of the file) · 30 ms silence · detected while recording"]
         );
         report.trimmed = None;
         report.places[0].found_in_content = true;
@@ -266,13 +267,13 @@ mod tests {
         assert_eq!(
             report.lines(),
             [
-                "bei etwa 2:15,160 im Titel · 30 ms Stille · am Inhalt erkannt",
-                "Die Aufnahme meldet weitere Störungen ohne genaue Stelle"
+                "at about 2:15,160 in the track · 30 ms silence · detected in the content",
+                "The recording reports further disturbances without exact position"
             ]
         );
         report.complete = true;
         report.places = vec![report.places[0]; 23];
-        assert_eq!(report.lines().last().unwrap(), "und 3 weitere");
+        assert_eq!(report.lines().last().unwrap(), "and 3 more");
     }
 
     #[test]
@@ -307,9 +308,6 @@ mod tests {
         let all = outcomes(&log);
         assert_eq!(all.len(), KEPT);
         assert!(all.iter().all(|outcome| !outcome.fixed()));
-        assert_eq!(
-            all[0].text(),
-            "Nicht behoben: Die Aufnahme wird nicht wiederholt"
-        );
+        assert_eq!(all[0].text(), "Not fixed: The recording is not repeated");
     }
 }

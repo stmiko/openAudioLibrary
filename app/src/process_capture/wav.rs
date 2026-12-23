@@ -113,7 +113,10 @@ impl WavFile {
         if self.data_bytes + bytes.len() as u64 > MAX_DATA_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::FileTooLarge,
-                "WAV-Grenze von 4 GiB erreicht",
+                crate::tr!(
+                    "WAV-Grenze von 4 GiB erreicht",
+                    "WAV limit of 4 GiB reached"
+                ),
             ));
         }
         self.sink.write_all(&bytes)?;
@@ -283,15 +286,12 @@ impl Drop for SealedWav {
         match std::fs::remove_file(&self.temp) {
             Ok(()) => crate::app_log::debug(
                 crate::app_log::Area::Recording,
-                format!(
-                    "Nicht veröffentlichte Aufnahme entfernt: {}",
-                    self.temp.display()
-                ),
+                format!("Unpublished recording removed: {}", self.temp.display()),
             ),
             Err(error) => crate::app_log::info(
                 crate::app_log::Area::Recording,
                 format!(
-                    "Nicht veröffentlichte Aufnahme konnte nicht entfernt werden ({}): {error}",
+                    "Unpublished recording could not be removed ({}): {error}",
                     self.temp.display()
                 ),
             ),
