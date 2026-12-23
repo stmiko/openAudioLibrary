@@ -1,6 +1,6 @@
 # Build the Windows executable and the macOS app. Tags such as v0.1.80 use the version from
 # app/Cargo.toml and publish a GitHub release with the Windows executable. The macOS app is
-# only a downloadable artifact of the run while its build is partial.
+# a downloadable artifact of the run and is not part of the release.
 name: Release
 
 on:
