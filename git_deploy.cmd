@@ -4,7 +4,7 @@ setlocal
 set "GIT_BASH=%ProgramFiles%\Git\bin\bash.exe"
 if not exist "%GIT_BASH%" set "GIT_BASH=%ProgramFiles(x86)%\Git\bin\bash.exe"
 if not exist "%GIT_BASH%" (
-    echo Fehler: Git Bash wurde nicht gefunden. Bitte Git fuer Windows installieren. 1>&2
+    echo Error: Git Bash was not found. Please install Git for Windows. 1>&2
     exit /b 1
 )
 

@@ -125,13 +125,6 @@ pub fn saturating_i32(value: f64) -> i32 {
     clippy::cast_possible_truncation,
     reason = "Saturating conversion, see module docs"
 )]
-#[cfg_attr(
-    target_os = "macos",
-    allow(
-        dead_code,
-        reason = "Used by the playback and the conversion, which the macOS build does not include yet"
-    )
-)]
 pub fn saturating_i16(value: f64) -> i16 {
     value as i16
 }

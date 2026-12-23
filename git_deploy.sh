@@ -12,7 +12,7 @@ fi
 
 for cmd in git cargo; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
-        printf 'Fehler: %s ist nicht im PATH verfuegbar.\n' "$cmd" >&2
+        printf 'Error: %s is not available in PATH.\n' "$cmd" >&2
         exit 1
     fi
 done
@@ -22,22 +22,22 @@ if command -v powershell.exe >/dev/null 2>&1; then
 elif command -v pwsh >/dev/null 2>&1; then
     powershell=pwsh
 else
-    printf 'Fehler: Weder powershell.exe noch pwsh ist im PATH verfuegbar.\n' >&2
+    printf 'Error: neither powershell.exe nor pwsh is available in PATH.\n' >&2
     exit 1
 fi
 
 if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    printf 'Fehler: Dieses Verzeichnis ist noch kein Git-Repository.\n' >&2
+    printf 'Error: this folder is not a Git repository yet.\n' >&2
     exit 1
 fi
 
 if ! branch=$(git symbolic-ref --quiet --short HEAD); then
-    printf 'Fehler: Es ist kein Branch ausgecheckt.\n' >&2
+    printf 'Error: no branch is checked out.\n' >&2
     exit 1
 fi
 
 if ! remote=$(git remote get-url --push origin); then
-    printf 'Fehler: Git-Remote "origin" ist nicht eingerichtet.\n' >&2
+    printf 'Error: Git remote "origin" is not set up.\n' >&2
     exit 1
 fi
 
@@ -47,78 +47,78 @@ git status --short
 # app/build.cmd counts up the build number only in app/builds. Before committing, the version
 # of the most recently built EXE comes to Cargo.toml and Cargo.lock, so that commit, release
 # tag and GitHub build have the same version.
-printf '\nSetze die Release-Version...\n'
+printf '\nSetting the release version...\n'
 "$powershell" -NoProfile -ExecutionPolicy Bypass -File app/set-release-version.ps1
 
-printf '\nMerke alle nicht ignorierten Aenderungen und neuen Dateien vor...\n'
+printf '\nStaging all changes and new files that are not ignored...\n'
 git add -A
 
 if git diff --cached --quiet; then
     if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
-        printf 'Fehler: Keine Dateien vorgemerkt und noch kein Commit vorhanden.\n' >&2
+        printf 'Error: no files staged and no commit yet.\n' >&2
         exit 1
     fi
-    printf '\nKeine vorgemerkten Aenderungen; vorhandene Commits koennen erneut hochgeladen werden.\n'
+    printf '\nNo staged changes; existing commits can be pushed again.\n'
 else
-    printf '\nVorgemerkte Aenderungen:\n'
+    printf '\nStaged changes:\n'
     git --no-pager diff --cached --stat
     git diff --cached --check
 fi
 
-printf '\nFuehre die Codepruefung aus (app/check.ps1 -Full)...\n'
+printf '\nRunning the code check (app/check.ps1 -Full)...\n'
 "$powershell" -NoProfile -ExecutionPolicy Bypass -File app/check.ps1 -Full
 
 # Changes made during tests or in another program remain unstaged and are excluded from the
 # push.
 if [[ -n "$(git status --porcelain)" && -n "$(git status --porcelain | grep -v '^[MADRC] ')" ]]; then
-    printf '\nWARNUNG: Es gibt Aenderungen, die nicht vorgemerkt sind und nicht committet werden:\n'
+    printf '\nWARNING: there are changes that are not staged and will not be committed:\n'
     git status --short | grep -v '^[MADRC] ' || true
 fi
 
 if ! git diff --cached --quiet; then
-    printf '\nVorgemerkte Inhalte bitte vorab pruefen.\n'
-    printf 'Commit-Nachricht (Branch ist %s; leer = Abbruch): ' "$branch"
+    printf '\nPlease review the staged content first.\n'
+    printf 'Commit message (branch is %s; empty = cancel): ' "$branch"
     # Without Readline (-e): There is no pre-loaded text, and the input also works in
     # terminals where Readline does not cleanly handle the input.
     IFS= read -r message
     message="${message#$'\xef\xbb\xbf'}"
     if [[ -z "${message//[[:space:]]/}" ]]; then
-        printf 'Abgebrochen: keine Commit-Nachricht.\n' >&2
+        printf 'Cancelled: no commit message.\n' >&2
         exit 1
     fi
     git commit -m "$message"
 fi
 
-printf '\nLetzte Commits auf %s:\n' "$branch"
+printf '\nLast commits on %s:\n' "$branch"
 git --no-pager log -5 --oneline
-printf '\nLade %s nach origin hoch...\n' "$branch"
+printf '\nPushing %s to origin...\n' "$branch"
 git push --set-upstream origin "$branch"
-printf '\nUpload abgeschlossen. Stand danach:\n'
+printf '\nPush finished. State afterwards:\n'
 git status -sb
 
-# Optional: the tag v<Version> starts the release workflow (Windows-EXE) on GitHub.
+# Optional: the tag v<Version> starts the release workflow (Windows EXE) on GitHub.
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml | head -1)"
 if [[ -z "$version" ]]; then
-    printf '\nHinweis: Version in app/Cargo.toml nicht gefunden; kein Release-Tag moeglich.\n'
+    printf '\nNote: version not found in app/Cargo.toml; no release tag possible.\n'
     exit 0
 fi
 tag="v$version"
-printf '\nRelease-Tag %s anlegen und hochladen (GitHub baut und veroeffentlicht dann das Release)? [j/N]: ' "$tag"
+printf '\nCreate and push release tag %s (GitHub then builds and publishes the release)? [y/N]: ' "$tag"
 IFS= read -r answer
 answer="${answer#$'\xef\xbb\xbf'}"
 if [[ ! "$answer" =~ ^[jJyY]$ ]]; then
-    printf 'Kein Release-Tag.\n'
+    printf 'No release tag.\n'
     exit 0
 fi
 
 if git rev-parse --verify --quiet "refs/tags/$tag" >/dev/null || [[ -n "$(git ls-remote --tags origin "refs/tags/$tag")" ]]; then
-    printf 'Fehler: Der Tag %s existiert schon. Erst mit app\\build.cmd eine neue Version bauen.\n' "$tag" >&2
+    printf 'Error: tag %s already exists. Build a new version with app\\build.cmd first.\n' "$tag" >&2
     exit 1
 fi
 if [[ "$branch" != "main" ]]; then
-    printf 'Hinweis: Der Tag kommt auf Branch %s, nicht auf main.\n' "$branch"
+    printf 'Note: the tag goes on branch %s, not on main.\n' "$branch"
 fi
 
 git tag "$tag"
 git push origin "$tag"
-printf '\nRelease-Tag %s hochgeladen. Das Release erscheint nach dem Build unter Releases auf GitHub.\n' "$tag"
+printf '\nRelease tag %s pushed. The release appears under Releases on GitHub after the build.\n' "$tag"
