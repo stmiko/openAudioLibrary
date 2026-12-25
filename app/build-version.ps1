@@ -3,7 +3,7 @@
 # With $true, build.ps1 replaces the build for the version in Cargo.toml and
 # set-release-version.ps1 leaves it unchanged. With $false, each build increments the patch
 # number. Set this to $true before a release and back to $false afterwards.
-$HoldPackageVersion = $true
+$HoldPackageVersion = $false
 
 # Upper limit of the patch number of a build, the same for Windows and macOS. At the limit a
 # build keeps that number and replaces its build file until the next release.
