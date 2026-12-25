@@ -61,7 +61,17 @@ Silent recording (ADR 0006) mutes the default output device through
 - The assignment depends on an undocumented function. If a later macOS removes or changes
   it, the app stops recording; playback and everything else keep working.
 - All `WKWebView`s of the app share the same `WebKit` processes, so the tap cannot tell them
-  apart. The browsing view and the details view are therefore not opened on macOS.
+  apart. The details view is therefore not opened on macOS.
+- The browsing view is opened on macOS since 25-12-2026, silenced before its first page
+  loads: `_setPageMuted:` (undocumented) and `setAllMediaPlaybackSuspended`. If the mute is
+  missing or not confirmed by `_mediaMutedState`, the view stays closed. Measured on
+  25-12-2026 with a test program: two views, a process tap on the program's own audio
+  processes, quiet test tones. Without the locks the second view's tones were in the
+  capture. With `setAllMediaPlaybackSuspended` alone its media element was silent, but Web
+  Audio still reached the capture. With both, media element, Web Audio and Web Audio in a
+  frame stayed at the level measured without the second view, also after a reload, a
+  change of origin and `history.back()`; the first view's tone kept its level in every
+  50 ms window.
 - A GPU process that ends during a recording ends it like a target exit on Windows. A new
   GPU process is only picked up by the next recording.
 - Muting the output device leaves the tap complete: on 21-12-2026 an automatic recording

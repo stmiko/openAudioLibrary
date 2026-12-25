@@ -86,10 +86,8 @@ build. Your audio output must run at 48 kHz.
 
 Differences from Windows:
 
-- No second view for browsing while a run is recording.
-- The tag editor cannot play files yet.
-- Links that would open a new window open in the web player itself (not
-  during a recording).
+- While a run is recording, links that would open a new window do nothing.
+- Otherwise, links that would open a new window open in the web player itself.
 - After a run, the Mac can be shut down but not hibernated.
 - The buttons use similar, but not identical, symbols.
 

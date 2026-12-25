@@ -156,23 +156,27 @@ pub fn open(
     Ok(view)
 }
 
-/// The details view is not opened on macOS, for the same reason as the browsing view
-/// ([`browse_view::open`]).
+/// The details view is not opened on macOS: so far only the browsing view has been measured
+/// next to a running recording (ADR 0010).
 ///
 /// # Errors
 ///
 /// Always, with the reason.
 #[cfg(target_os = "macos")]
 pub fn open(
-    frame: &eframe::Frame,
-    context: &mut wry::WebContext,
-    environment: &crate::exclusive_webview::Environment,
-    url: &str,
-    bounds: wry::Rect,
-    sender: Sender<Result<Message, String>>,
-    repaint: egui::Context,
+    _frame: &eframe::Frame,
+    _context: &mut wry::WebContext,
+    _environment: &crate::exclusive_webview::Environment,
+    _url: &str,
+    _bounds: wry::Rect,
+    _sender: Sender<Result<Message, String>>,
+    _repaint: egui::Context,
 ) -> Result<wry::WebView, String> {
-    browse_view::open(frame, context, environment, url, bounds, sender, repaint)
+    Err(crate::tr!(
+        "Unter macOS werden Titelseiten nicht im Hintergrund gelesen",
+        "Track pages are not read in the background on macOS"
+    )
+    .into())
 }
 
 #[cfg(test)]

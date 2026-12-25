@@ -1625,7 +1625,7 @@ struct PlayerSlot {
     track_receiver: std::sync::mpsc::Receiver<Result<tracks::Message, String>>,
     /// Addresses the page wanted to open in a new window. `WKWebView` drops such a request
     /// without a handler, so the web player opens it in its own view (see
-    /// `open_new_window_requests`); there is no second web view on macOS.
+    /// `open_new_window_requests`).
     #[cfg(target_os = "macos")]
     new_window_sender: std::sync::mpsc::Sender<String>,
     #[cfg(target_os = "macos")]
