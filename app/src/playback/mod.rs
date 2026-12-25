@@ -4,18 +4,24 @@
 //! device. The page sends commands and reads [`Status`]; nothing here
 //! touches the recording, which captures only the web view's process tree.
 //!
-//! Decoding and output use Media Foundation and WASAPI; on macOS playback is not available
-//! yet and the player reports that as its state.
+//! On Windows MP3 and M4A are decoded by Media Foundation and the output is WASAPI; on macOS
+//! `AudioToolbox` decodes them and the default output audio unit plays. Both outputs offer the
+//! same interface, so the player itself is the same on both systems.
 
 #![deny(unsafe_code)]
 
-#[cfg(target_os = "windows")]
+#[cfg(target_os = "macos")]
+#[path = "../macos/playback_decoder.rs"]
+mod audio_toolbox;
 mod decode;
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code, reason = "Media Foundation calls")]
 mod media_foundation;
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code, reason = "COM and WASAPI calls")]
+mod output;
+#[cfg(target_os = "macos")]
+#[path = "../macos/playback_output.rs"]
 mod output;
 
 use std::{
@@ -28,7 +34,6 @@ use std::{
     thread::JoinHandle,
 };
 
-#[cfg(target_os = "windows")]
 use std::{
     sync::mpsc::{RecvTimeoutError, TryRecvError},
     time::Duration,
@@ -38,10 +43,6 @@ use crate::app_log::{self, Area};
 use crate::trf;
 
 /// What the player is doing.
-#[cfg_attr(
-    target_os = "macos",
-    allow(dead_code, reason = "The macOS build only reports opening and failure")
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
     /// File and device are being opened.
@@ -91,13 +92,6 @@ fn to_seconds(frames: u64, rate: u32) -> f64 {
     }
 }
 
-#[cfg_attr(
-    target_os = "macos",
-    allow(
-        dead_code,
-        reason = "The macOS build has no playback thread that reads commands"
-    )
-)]
 enum Command {
     Play,
     Pause,
@@ -216,11 +210,9 @@ fn lock(status: &Mutex<Status>) -> std::sync::MutexGuard<'_, Status> {
 
 /// How often the thread looks at the buffer while playing; the buffer holds
 /// 200 ms, as in the render helper of the capture runtime tests.
-#[cfg(target_os = "windows")]
 const FILL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// How long a paused thread waits for a command before looking again.
-#[cfg(target_os = "windows")]
 const IDLE_WAIT: Duration = Duration::from_millis(100);
 
 fn run(path: &Path, commands: &Receiver<Command>, status: &Mutex<Status>, repaint: &dyn Fn()) {
@@ -245,14 +237,12 @@ fn run(path: &Path, commands: &Receiver<Command>, status: &Mutex<Status>, repain
 }
 
 /// Samples taken from the decoder but not yet queued.
-#[cfg(target_os = "windows")]
 struct Pending {
     samples: Vec<f32>,
     offset: usize,
     ended: bool,
 }
 
-#[cfg(target_os = "windows")]
 impl Pending {
     fn clear(&mut self) {
         self.samples.clear();
@@ -262,7 +252,6 @@ impl Pending {
 }
 
 /// Fills the output buffer from the decoder; returns the frames queued.
-#[cfg(target_os = "windows")]
 fn fill(
     decoder: &mut dyn decode::Decoder,
     output: &mut output::Output,
@@ -297,7 +286,6 @@ fn fill(
     clippy::too_many_lines,
     reason = "One loop over commands and buffer; split up, the state would have to be passed around"
 )]
-#[cfg(target_os = "windows")]
 fn play(
     path: &Path,
     commands: &Receiver<Command>,
@@ -433,25 +421,7 @@ fn play(
     }
 }
 
-/// Playback on macOS is not implemented yet; the page shows the reason.
-#[cfg(target_os = "macos")]
-fn play(
-    _path: &Path,
-    _commands: &Receiver<Command>,
-    _status: &Mutex<Status>,
-    _repaint: &dyn Fn(),
-) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        crate::tr!(
-            "Wiedergabe ist unter macOS noch nicht verfügbar",
-            "playback is not available on macOS yet"
-        ),
-    ))
-}
-
 #[cfg(test)]
-#[cfg(target_os = "windows")]
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -491,6 +461,7 @@ mod tests {
 
     /// Not a test of its own: plays `OAL_PLAYER_FILE` once a line arrives on
     /// stdin and prints the final status.
+    #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "only started by other tests as a helper process"]
     fn helper_player() {
@@ -528,6 +499,7 @@ mod tests {
     /// records exactly that process with the app's own process capture. The
     /// recording must hold the 440 Hz tone at the file's level × gain and
     /// for the file's length.
+    #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "Windows runtime test: plays the test files very quietly (about -60 dBFS) on the default output"]
     fn player_output_matches_the_file() {
@@ -628,6 +600,7 @@ mod tests {
     /// Plays a sweep twice through the player in a child process, records
     /// that process and finds where the second pass starts and ends in the
     /// file. The sweep never repeats, so every position is unambiguous.
+    #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "Windows runtime test: plays a very quiet sweep on the default output"]
     fn player_plays_every_frame_of_the_file() {
@@ -744,6 +717,118 @@ mod tests {
             (tail.0 + piece - 1).abs_diff(source_last) <= 1,
             "end missing: {}",
             tail.0 + piece - 1
+        );
+    }
+
+    /// Waits up to 10 s until `player` reports one of `states`; returns the status then.
+    #[cfg(target_os = "macos")]
+    fn wait_for(player: &Player, done: impl Fn(&State) -> bool) -> Status {
+        let started = std::time::Instant::now();
+        loop {
+            let status = player.status();
+            if done(&status.state) || started.elapsed() > Duration::from_secs(10) {
+                return status;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The macOS tap records only the app's own `WebKit` processes, not a test process, so on
+    /// macOS the player is checked by its own account: every fixture plays to the end in real
+    /// time, and the position then stands at the decoded length.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "macOS runtime test: plays the test files very quietly (about -60 dBFS) on the default output"]
+    fn player_plays_every_file_to_the_end_in_real_time() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tag_editor");
+        for name in [
+            "sine.wav",
+            "sine.flac",
+            "sine.mp3",
+            "sine.m4a",
+            "sine.ogg",
+            "sine.opus",
+        ] {
+            let player = Player::start(&fixtures.join(name), QUIET, || {});
+            let playing = wait_for(&player, |state| {
+                matches!(state, State::Playing | State::Failed(_))
+            });
+            assert_eq!(playing.state, State::Playing, "{name}");
+            let started = std::time::Instant::now();
+            let status = wait_for(&player, |state| {
+                matches!(state, State::Ended | State::Failed(_))
+            });
+            let elapsed = started.elapsed().as_secs_f64();
+            println!(
+                "{name}: {status:?}, {elapsed:.3} s for {:.3} s of audio",
+                status.seconds()
+            );
+            assert_eq!(status.state, State::Ended, "{name}");
+            // The fixtures are 0.5 s long; lossy formats add up to two encoder frames.
+            assert!(
+                status.position.abs_diff(24_000) <= 2 * 2048,
+                "{name}: {status:?}"
+            );
+            // Not faster than real time, and not much slower than the device's latency allows.
+            assert!(elapsed >= status.seconds() - 0.05, "{name}: {elapsed}");
+            assert!(elapsed <= status.seconds() + 0.5, "{name}: {elapsed}");
+        }
+    }
+
+    /// Pause holds the position, play continues from there, and after the end play starts
+    /// again from the beginning, as on Windows.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "macOS runtime test: plays a test file very quietly (about -60 dBFS) on the default output"]
+    fn pause_holds_the_position_and_play_continues() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tag_editor/sine.wav");
+        let player = Player::start(&file, QUIET, || {});
+        assert_eq!(
+            wait_for(&player, |state| matches!(
+                state,
+                State::Playing | State::Failed(_)
+            ))
+            .state,
+            State::Playing
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        player.pause();
+        let paused = wait_for(&player, |state| *state == State::Paused);
+        assert_eq!(paused.state, State::Paused);
+        std::thread::sleep(Duration::from_millis(300));
+        let still = player.status();
+        println!("paused at {} frames", still.position);
+        assert_eq!(still.position, paused.position);
+        assert!(still.position > 0 && still.position < 24_000, "{still:?}");
+        let resumed = std::time::Instant::now();
+        player.play();
+        let ended = wait_for(&player, |state| *state == State::Ended);
+        let rest = resumed.elapsed().as_secs_f64();
+        let expected = to_seconds(24_000 - still.position, 48_000);
+        println!("rest {rest:.3} s, expected about {expected:.3} s");
+        assert_eq!(ended.position, 24_000);
+        assert!(rest >= expected - 0.05 && rest <= expected + 0.5, "{rest}");
+        // Play after the end starts again from the start.
+        player.play();
+        let again = wait_for(&player, |state| *state == State::Playing);
+        assert_eq!(again.state, State::Playing);
+        assert!(player.status().position < 12_000);
+        // Seeking while playing continues at the new frame.
+        let before = player.status().position;
+        let seeking = std::time::Instant::now();
+        player.seek(20_000);
+        while player.status().position < 20_000 && seeking.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let after = player.status().position;
+        println!(
+            "seek from {before} to {after} frames took {:.3} s",
+            seeking.elapsed().as_secs_f64()
+        );
+        assert!((20_000..24_000).contains(&after), "{after}");
+        assert_eq!(
+            wait_for(&player, |state| *state == State::Ended).position,
+            24_000
         );
     }
 

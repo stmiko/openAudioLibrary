@@ -9,7 +9,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::media_foundation::MediaFoundationDecoder;
+#[cfg(target_os = "macos")]
+use super::audio_toolbox::AudioToolboxDecoder as SystemDecoder;
+#[cfg(target_os = "windows")]
+use super::media_foundation::MediaFoundationDecoder as SystemDecoder;
 use crate::numeric;
 use crate::{tr, trf};
 
@@ -58,7 +61,8 @@ fn check_channels(channels: u16) -> io::Result<u16> {
 }
 
 /// Opens `path` with the decoder for its extension. MP3 and M4A go through
-/// Media Foundation, which needs COM and `MFStartup` on the calling thread.
+/// Media Foundation on Windows, which needs COM and `MFStartup` on the calling
+/// thread, and through `AudioToolbox` on macOS.
 ///
 /// # Errors
 ///
@@ -68,7 +72,7 @@ pub fn open(path: &Path) -> io::Result<Box<dyn Decoder>> {
     match extension(path).as_str() {
         "wav" => Ok(Box::new(WavDecoder::open(path)?)),
         "flac" => Ok(Box::new(FlacDecoder::open(path, 0)?)),
-        "mp3" | "m4a" => Ok(Box::new(MediaFoundationDecoder::open(path)?)),
+        "mp3" | "m4a" => Ok(Box::new(SystemDecoder::open(path)?)),
         "ogg" => Ok(Box::new(VorbisDecoder::open(path, 0)?)),
         "opus" => Ok(Box::new(OpusDecoder::open(path, 0)?)),
         other => Err(invalid(trf!(
@@ -470,6 +474,10 @@ impl Decoder for OpusDecoder {
 )]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    use crate::playback::audio_toolbox::start_for_tests;
+    #[cfg(target_os = "windows")]
+    use crate::playback::media_foundation::start_for_tests;
 
     fn fixture(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -527,7 +535,7 @@ mod tests {
     // there).
     #[test]
     fn every_format_decodes_the_test_sine() {
-        super::super::media_foundation::start_for_tests();
+        start_for_tests();
         let reference = decode_all(open(&fixture("sine.wav")).unwrap().as_mut());
         assert_eq!(reference.len(), 2 * 24_000);
         for (name, level) in LEVELS {
@@ -561,7 +569,7 @@ mod tests {
 
     #[test]
     fn seeking_continues_at_the_same_sample() {
-        super::super::media_foundation::start_for_tests();
+        start_for_tests();
         for name in ["sine.wav", "sine.flac", "sine.ogg", "sine.opus"] {
             let all = decode_all(open(&fixture(name)).unwrap().as_mut());
             let mut decoder = open(&fixture(name)).unwrap();
@@ -576,15 +584,15 @@ mod tests {
     }
 
     #[test]
-    fn media_foundation_seeks_to_the_requested_frame() {
-        super::super::media_foundation::start_for_tests();
+    fn system_decoder_seeks_to_the_requested_frame() {
+        start_for_tests();
         for name in ["sine.mp3", "sine.m4a"] {
             let all = decode_all(open(&fixture(name)).unwrap().as_mut());
             let mut decoder = open(&fixture(name)).unwrap();
             decoder.seek(10_000).unwrap();
             let rest = decode_all(decoder.as_mut());
-            // Media Foundation seeks to a packet before the target; the
-            // decoder drops samples up to the requested frame.
+            // Media Foundation seeks to a packet before the target and the decoder drops
+            // samples up to the requested frame; AudioToolbox seeks to the frame itself.
             let expected = all.len() - 20_000;
             println!(
                 "{name}: {} instead of {expected} samples after the seek",
