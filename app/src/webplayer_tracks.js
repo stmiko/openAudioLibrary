@@ -1248,13 +1248,18 @@
       // 0.067 s just before its end (21-12-2026). WebKit reports such a lengthening with
       // the last "timeupdate" of the track, which it sends already paused and with the
       // position at the new end (240.447 to 240.526 s), so paused is accepted there only.
+      // There the track is over and nothing can be missing, so up to 0.2 s are accepted
+      // (242.900 to 243.013 s on 25-12-2026); the clock check below still applies.
       const durationCorrection = Math.abs(durationDecrease);
+      const lengthenedAtEnd = durationDecrease < 0 && element.paused
+        && element.currentTime === element.duration;
+      const correctionLimit = lengthenedAtEnd ? 0.2 : 0.1;
       const durationUpdate = matches(activePlayback)
         && (!element.paused || element.currentTime === element.duration)
         && element.currentTime <= element.duration
         && ((event.type === "durationchange" && durationDecrease >= 0)
           || (event.type === "timeupdate" && durationCorrection > 0.05
-            && durationCorrection <= 0.1 && !activePlayback.inferredDurationUpdate));
+            && durationCorrection <= correctionLimit && !activePlayback.inferredDurationUpdate));
       if (elapsed < 0 || progress < -0.05 || progress > elapsed + 0.15
           || Math.abs(totalProgress - totalElapsed) > 0.15
           || (Math.abs(element.duration - activePlayback.duration) > 0.05 && !durationUpdate)) {

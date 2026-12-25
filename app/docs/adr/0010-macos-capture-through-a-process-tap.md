@@ -86,6 +86,9 @@ Silent recording (ADR 0006) mutes the default output device through
   that the page script accepted for shorter tracks now applies to longer ones as well.
   The last `timeupdate` of a track arrives already paused with the position at the new
   end (240.447 to 240.526 s, 21-12-2026); a correction is accepted while paused only there.
+  On 25-12-2026 a complete recording was cancelled because its track grew by 0.113 s
+  (242.900 to 243.013 s). A lengthening of up to 0.2 s is therefore accepted when the track
+  is paused exactly at its new end; the limit is a chosen margin above the measured value.
 - Two takes of the same track are not equal sample by sample, so the gap repair, which
   fills a gap only from an earlier take that matches within 3 PCM levels, never applies
   on macOS. Measured on 21-12-2026 with "Innocent Love": the takes are offset by a

@@ -415,35 +415,41 @@ for (const state of [false, true]) {
 
 {
   // WebKit sends the last "timeupdate" already paused, with the position at the lengthened
-  // end (21-12-2026: 240.447 to 240.526 s). Paused before the end still ends the track.
-  for (const [position, expected] of [
-    [240.526, [["start", 240.447], ["end", 240.526]]],
-    [240.4, [["start", 240.447], ["interrupted", 240.447]]]
+  // end (21-12-2026: 240.447 to 240.526 s; 25-12-2026: 242.900 to 243.013 s). Paused before
+  // the end, more than 0.2 s, or more than 0.1 s while playing still ends the track.
+  for (const [initial, lengthened, position, paused, expected] of [
+    [240.447, 240.526, 240.526, true, "end"],
+    [240.447, 240.526, 240.4, true, "interrupted"],
+    [242.9, 243.013, 243.013, true, "end"],
+    [242.9, 243.013, 242.95, true, "interrupted"],
+    [242.9, 243.013, 242.95, false, "interrupted"],
+    [242.9, 243.11, 243.11, true, "interrupted"]
   ]) {
     const { messages, media, currentTracks, documentEvents, advance } = setup();
     currentTracks.push({
       href: "https://music.amazon.de/tracks/A1", innerText: "A1", textContent: "A1",
       getAttribute: () => null, getClientRects: () => [1]
     });
-    const element = { currentTime: 0, duration: 240.447, paused: false, ended: false, playbackRate: 1, currentSrc: "https://example.test/a" };
+    const element = { currentTime: 0, duration: initial, paused: false, ended: false, playbackRate: 1, currentSrc: "https://example.test/a" };
     media.push(element);
     const fire = type => documentEvents[type]({ type, target: element });
     fire("play");
     fire("playing");
-    advance(240346);
-    element.currentTime = 240.346;
+    advance(Math.round((initial - 0.1) * 1000));
+    element.currentTime = initial - 0.1;
     fire("timeupdate");
-    advance(Math.round((position - 240.346) * 1000));
+    advance(Math.round((position - initial + 0.1) * 1000));
     element.currentTime = position;
-    element.duration = 240.526;
-    element.paused = true;
+    element.duration = lengthened;
+    element.paused = paused;
     element.ended = position === element.duration;
     fire("timeupdate");
     fire("pause");
     fire("ended");
     const boundaries = messages.filter(message => message.type === "track_boundary");
-    assert.deepEqual(boundaries.map(message => [message.boundary, message.duration]), expected);
-    if (expected[1][0] === "interrupted") assert.equal(boundaries[1].reason, "duration_changed");
+    assert.deepEqual(boundaries.map(message => [message.boundary, message.duration]),
+      [["start", initial], [expected, expected === "end" ? lengthened : initial]]);
+    if (expected === "interrupted") assert.equal(boundaries[1].reason, "duration_changed");
   }
 }
 
